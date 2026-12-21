@@ -1,0 +1,89 @@
+// 前后端共享的枚举与中文标签（无依赖，可被 Worker 与前端同时引用）。
+
+export const PAPER_STATUSES = ['uploaded', 'text_ready', 'triaged', 'theory_done', 'style_done', 'reviewed'] as const;
+export type PaperStatus = (typeof PAPER_STATUSES)[number];
+export const PAPER_STATUS_LABELS: Record<PaperStatus, string> = {
+  uploaded: '已上传',
+  text_ready: '文本就绪',
+  triaged: '已分拣',
+  theory_done: '理论已抽取',
+  style_done: '文法卡片已抽取',
+  reviewed: '已审核',
+};
+
+export const FACETS = ['subfield', 'paradigm', 'methodology', 'rhetorical_move', 'region', 'topic'] as const;
+export type Facet = (typeof FACETS)[number];
+export const FACET_LABELS: Record<Facet, string> = {
+  subfield: '子领域',
+  paradigm: '理论流派',
+  methodology: '研究方法',
+  rhetorical_move: '修辞动作',
+  region: '区域国别',
+  topic: '议题',
+};
+
+export const SECTION_TYPES = [
+  'abstract',
+  'introduction',
+  'literature_review',
+  'theory_framework',
+  'research_design',
+  'case_tracing',
+  'quantitative_discussion',
+  'conclusion',
+  'footnote_debate',
+] as const;
+export type SectionType = (typeof SECTION_TYPES)[number];
+export const SECTION_LABELS: Record<SectionType, string> = {
+  abstract: '摘要',
+  introduction: '引言',
+  literature_review: '文献综述',
+  theory_framework: '理论框架',
+  research_design: '研究设计',
+  case_tracing: '案例分析',
+  quantitative_discussion: '定量分析',
+  conclusion: '结论',
+  footnote_debate: '脚注商榷',
+};
+
+export const REVIEW_STATUSES = ['draft', 'approved', 'rejected'] as const;
+export type ReviewStatus = (typeof REVIEW_STATUSES)[number];
+export const REVIEW_LABELS: Record<ReviewStatus, string> = { draft: '草稿', approved: '已认可', rejected: '已驳回' };
+
+export const NOTE_TARGETS = ['paper', 'theory_model', 'style_card', 'journal', 'term', 'session', 'general'] as const;
+export type NoteTarget = (typeof NOTE_TARGETS)[number];
+export const NOTE_KINDS = ['opinion', 'correction', 'question', 'insight'] as const;
+export type NoteKind = (typeof NOTE_KINDS)[number];
+export const NOTE_KIND_LABELS: Record<NoteKind, string> = {
+  opinion: '意见',
+  correction: '更正',
+  question: '疑问',
+  insight: '洞见',
+};
+
+export const JOURNAL_TIERS = ['CSSCI', 'CSSCI_EXT', 'SSCI', 'OTHER'] as const;
+export type JournalTier = (typeof JOURNAL_TIERS)[number];
+export const TIER_LABELS: Record<JournalTier, string> = {
+  CSSCI: 'CSSCI',
+  CSSCI_EXT: 'CSSCI 扩展版',
+  SSCI: 'SSCI',
+  OTHER: '其他',
+};
+export const JOURNAL_GROUPS = ['theory', 'policy', 'area', 'adjacent'] as const;
+export type JournalGroup = (typeof JOURNAL_GROUPS)[number];
+export const GROUP_LABELS: Record<JournalGroup, string> = {
+  theory: '理论/综合',
+  policy: '综合/政策',
+  area: '区域国别',
+  adjacent: '相关学科',
+};
+
+export const PAGE_QUALITIES = ['ok', 'garbled', 'ocr_low', 'empty'] as const;
+export type PageQuality = (typeof PAGE_QUALITIES)[number];
+export const TEXT_SOURCES = ['pdfjs', 'ocr', 'manual'] as const;
+export type TextSource = (typeof TEXT_SOURCES)[number];
+
+/** 单次 read_paper_pages 的最大页数，避免撑爆客户端上下文。 */
+export const MAX_PAGES_PER_READ = 10;
+/** 上传 PDF 大小上限（Workers 请求体上限 100 MB，留余量）。 */
+export const MAX_PDF_BYTES = 90 * 1024 * 1024;

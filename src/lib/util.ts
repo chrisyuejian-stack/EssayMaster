@@ -1,0 +1,77 @@
+import { ulid } from 'ulid';
+
+export const newId = (prefix: string): string => `${prefix}_${ulid()}`;
+export const nowIso = (): string => new Date().toISOString();
+
+export function parseJson<T>(value: unknown, fallback: T): T {
+  if (typeof value !== 'string' || value === '') return fallback;
+  try {
+    return JSON.parse(value) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+const enc = new TextEncoder();
+
+export function bytesToB64(bytes: ArrayBuffer | Uint8Array): string {
+  const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  let s = '';
+  for (const b of u8) s += String.fromCharCode(b);
+  return btoa(s);
+}
+
+export function b64ToBytes(b64: string): Uint8Array {
+  const s = atob(b64);
+  const out = new Uint8Array(s.length);
+  for (let i = 0; i < s.length; i++) out[i] = s.charCodeAt(i);
+  return out;
+}
+
+export const b64url = (b64: string): string => b64.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+export const unb64url = (s: string): string => {
+  const b = s.replace(/-/g, '+').replace(/_/g, '/');
+  return b + '='.repeat((4 - (b.length % 4)) % 4);
+};
+
+export async function sha256Hex(input: string | ArrayBuffer): Promise<string> {
+  const data = typeof input === 'string' ? enc.encode(input) : input;
+  const digest = await crypto.subtle.digest('SHA-256', data);
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+/** 常数时间比较，避免时序侧信道。 */
+export function timingSafeEqual(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= (a[i] ?? 0) ^ (b[i] ?? 0);
+  return diff === 0;
+}
+
+export function randomToken(bytes = 32): string {
+  const buf = new Uint8Array(bytes);
+  crypto.getRandomValues(buf);
+  return b64url(bytesToB64(buf));
+}
+
+export async function hmacSign(secret: string, data: string): Promise<string> {
+  const key = await crypto.subtle.importKey('raw', enc.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const sig = await crypto.subtle.sign('HMAC', key, enc.encode(data));
+  return b64url(bytesToB64(sig));
+}
+
+/** 校验 pbkdf2$sha256$<iter>$<saltB64>$<hashB64> 格式的密码哈希。 */
+export async function verifyPassword(password: string, stored: string): Promise<boolean> {
+  const parts = stored.split('$');
+  if (parts.length !== 5 || parts[0] !== 'pbkdf2' || parts[1] !== 'sha256') return false;
+  const iterations = Number(parts[2]);
+  const salt = b64ToBytes(parts[3] ?? '');
+  const expected = b64ToBytes(parts[4] ?? '');
+  if (!Number.isFinite(iterations) || iterations < 1) return false;
+  const key = await crypto.subtle.importKey('raw', enc.encode(password), 'PBKDF2', false, ['deriveBits']);
+  const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt, iterations }, key, expected.length * 8);
+  return timingSafeEqual(new Uint8Array(bits), expected);
+}
+
+/** 将任意值裁剪为指定长度的字符串（用于日志摘要）。 */
+export const clip = (s: string, n = 120): string => (s.length > n ? `${s.slice(0, n)}…` : s);

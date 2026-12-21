@@ -1,8 +1,8 @@
-# EssayMaster 设计文档（v0.1 草案）
+# EssayMaster 设计文档（v0.2）
 
 > 个人自用的学术文献库 + 远程 MCP 服务器，服务于中文国际关系 CSSCI 论文（兼容英文 SSCI）的深度阅读、分类标注与协同写作。
 >
-> 状态：设计评审中，尚未开始编码。
+> 状态：**P1 已实现并部署**（见 §15、§17）。P2 起的内容仍为设计。
 
 ---
 
@@ -14,7 +14,7 @@
 | **人在回路** | AI 在关键节点必须征询用户意见；所有 AI 写入默认是"草稿"，经用户认可后才算定稿。 |
 | **期刊是一等公民** | 期刊之间的结构、文法、修辞偏好差异是核心资产，所有卡片和档案都按期刊组织、可跨期刊对比。 |
 | **引文可核查** | 原文按页存储并记录期刊印刷页码；AI 写入的原文摘录必须能在原文中逐字匹配到。 |
-| **代码与数据分离** | 代码在 GitHub；PDF、文本、卡片、笔记等全部数据只存在 Cloudflare（R2 + D1 + KV），绝不进入 Git。 |
+| **代码与数据分离** | 代码在 GitHub；PDF、文本、卡片、笔记等全部数据只存在 Cloudflare（R2 + D1；P2 起 OAuth 状态用 KV），绝不进入 Git。 |
 | **简单优先** | 不使用 Workflows、AI Search、Vectorize；语义检索留作后续可选项。 |
 
 ---
@@ -34,7 +34,7 @@ flowchart LR
   end
   W --> R2["R2：原始 PDF"]
   W --> D1["D1：页文本 / 题录 / 分析 / 卡片 / 标签 / 笔记 / 日志"]
-  W --> KV["KV：OAuth 状态、登录限流"]
+  W -.-> KV["KV：OAuth 状态（P2）"]
 ```
 
 ### 1.1 代码与数据边界
@@ -43,8 +43,8 @@ flowchart LR
 |---|---|
 | Worker 源码、前端源码、迁移脚本、阅读规范（reading guides）、种子数据（期刊表、初始词表） | GitHub：`chrisyuejian-stack/EssayMaster` |
 | 原始 PDF | R2 |
-| 分页文本、题录、分析结果、卡片、标签、笔记、日志 | D1 |
-| OAuth 授权数据、登录限流计数 | KV |
+| 分页文本、题录、分析结果、卡片、标签、笔记、日志、登录限流计数、令牌哈希 | D1 |
+| OAuth 授权数据（P2） | KV |
 | 密码哈希、会话签名密钥 | Worker Secrets（`wrangler secret put`） |
 
 仓库通过 `.gitignore` 屏蔽 `*.pdf`、`.dev.vars`、`.wrangler/`、本地数据库导出文件等，防止误提交。
@@ -59,14 +59,14 @@ flowchart LR
 | 运行时 | Cloudflare Workers | 单一 Worker，静态资源用 Workers Static Assets |
 | 路由 | Hono | Workers 原生、轻量 |
 | 参数校验 | zod | 同时生成 MCP 工具的输入 Schema |
-| MCP | `@modelcontextprotocol/sdk` + Cloudflare Agents SDK 的 MCP handler | Streamable HTTP；具体 API 在实现阶段按最新文档确认 |
+| MCP | `@modelcontextprotocol/sdk`（`WebStandardStreamableHTTPServerTransport`，无状态 + JSON 响应） | Streamable HTTP；未使用 Agents SDK（其依赖与前端构建工具冲突，且无状态模式已够用） |
 | OAuth | `@cloudflare/workers-oauth-provider` | 支持 CIMD 与（已弃用但兼容的）DCR、PKCE、RFC 9728 |
 | 数据库 | D1（SQLite）+ FTS5（trigram 分词） | 中文全文检索 |
 | 对象存储 | R2 | PDF 原件 |
-| 前端 | Vite + Preact（或原生 TS） | 单页应用，体积小 |
-| PDF 解析 | `pdfjs-dist` | 浏览器端分页提取 |
-| OCR | `tesseract.js`（chi_sim + eng） | 仅对无文字层/乱码页触发 |
-| 测试 | Vitest + `@cloudflare/vitest-pool-workers` | |
+| 前端 | Vite + Preact | 单页应用（hash 路由） |
+| PDF 解析 | `pdfjs-dist` v6 | 浏览器端分页提取 |
+| OCR | `tesseract.js` v7（chi_sim + eng） | 仅对无文字层/乱码页触发；语言包由浏览器从 CDN 下载 |
+| 测试 | `scripts/smoke-test.mjs`（对本地 `wrangler dev` 做端到端检查）+ Vitest（在 Node 中用 pdf.js legacy 构建测试提取与题录识别） | vitest-pool-workers 与当前 vitest 版本冲突，暂不使用 |
 
 ---
 
@@ -74,40 +74,28 @@ flowchart LR
 
 ```
 EssayMaster/
-├── docs/
-│   └── design.md                 # 本文档
-├── migrations/                   # D1 迁移脚本
-│   ├── 0001_init.sql
-│   └── 0002_seed_journals.sql    # 期刊与初始词表种子数据
-├── guides/                       # AI 阅读与抽取规范（Markdown，随代码版本管理）
-│   ├── 00-overview.md
-│   ├── 10-triage.md
-│   ├── 20-theory.md
-│   ├── 30-style-cards.md
-│   ├── 40-journal-profile.md
-│   └── 50-writing-support.md
+├── docs/design.md                # 本文档
+├── migrations/
+│   ├── 0001_init.sql             # 全部表 + FTS5(trigram)
+│   └── 0002_seed.sql             # 期刊与初始词表（由 scripts/gen-seed.mjs 生成）
+├── guides/                       # AI 阅读规范（Markdown，打包进 Worker，经 get_reading_guide 提供）
 ├── src/
-│   ├── index.ts                  # Worker 入口：路由分发
-│   ├── env.ts                    # 绑定与环境类型
-│   ├── auth/                     # 登录会话、OAuth、静态令牌
-│   ├── api/                      # Web 后台 REST 接口
-│   ├── mcp/
-│   │   ├── server.ts
-│   │   └── tools/                # 每组工具一个文件
-│   ├── db/                       # D1 数据访问层（按实体分文件）
-│   ├── domain/                   # 校验规则、页码换算、摘录匹配等业务逻辑
-│   └── shared/                   # 前后端共享的 zod schema 与枚举
-├── web/                          # 前端 SPA
-│   ├── src/
-│   │   ├── pages/
-│   │   ├── pdf/                  # pdf.js 提取、分栏、脚注识别、乱码检测、OCR
-│   │   └── components/
-│   └── index.html
-├── test/
-├── wrangler.jsonc
-├── package.json
-├── tsconfig.json
-└── .gitignore
+│   ├── index.ts                  # Worker 入口：/healthz、/mcp、/api/*、静态资源
+│   ├── env.ts  schemas.ts  types.d.ts
+│   ├── auth/auth.ts              # 密码校验、会话 Cookie、登录限流（D1）、静态令牌
+│   ├── api/routes.ts             # Web 后台 REST（Hono）
+│   ├── mcp/server.ts guides.ts   # MCP 工具注册与阅读规范
+│   ├── db/                       # D1 数据访问层（papers/reading/search/taxonomy/journals/activity）
+│   ├── lib/util.ts
+│   └── shared/constants.ts       # 前后端共享常量与枚举
+├── web/                          # 前端 SPA（Vite + Preact）
+│   └── src/
+│       ├── pages/                # 登录/看板/上传/论文/检索/期刊/词表/日志/设置
+│       ├── lib/extract.ts        # pdf.js 提取、去水印、分栏、脚注、页码偏移、乱码检测、OCR
+│       ├── lib/metadata.ts       # 知网首页题录识别
+│       └── components/ui.tsx
+├── scripts/                      # gen-seed / hash-password / smoke-test / copy-pdfjs-assets
+├── wrangler.jsonc  package.json  tsconfig.json  .gitignore
 ```
 
 ---
@@ -116,18 +104,18 @@ EssayMaster/
 
 | 绑定名 | 类型 | 用途 |
 |---|---|---|
-| `DB` | D1 | 主数据库 |
-| `PAPERS` | R2 | PDF 原件 |
-| `OAUTH_KV` | KV | OAuth Provider 存储、登录限流 |
-| `ASSETS` | Static Assets | 前端构建产物 |
+| `DB` | D1（`essaymaster-db`） | 主数据库 |
+| `PAPERS` | R2（`essaymaster-papers`） | PDF 原件 |
+| `ASSETS` | Static Assets | 前端构建产物（`web/dist`） |
+| `OAUTH_KV` | KV | P2：OAuth Provider 存储（需为 API 令牌增加 KV 权限） |
 
 | Secret / 变量 | 说明 |
 |---|---|
 | `ADMIN_USERNAME` | 登录用户名 |
-| `ADMIN_PASSWORD_HASH` | PBKDF2-SHA256 哈希（附盐与迭代次数），由本地脚本生成 |
+| `ADMIN_PASSWORD_HASH` | PBKDF2-SHA256（10 万次迭代——Workers WebCrypto 上限，16 字节盐），由 `npm run hash-password` 生成 |
 | `SESSION_SECRET` | 会话 Cookie 签名密钥 |
 
-R2 键规则：`papers/{paper_id}/original.pdf`。
+R2 键规则：`papers/{paper_id}/original.pdf`。单个 PDF 上限 90 MB（Workers 请求体上限 100 MB）。
 
 容量估算：200 篇 × 40 页 × 约 5 KB 文本 ≈ 40 MB，远低于 D1 单库上限；PDF 约 200 × 平均 5 MB ≈ 1 GB，R2 成本可忽略。
 
@@ -453,8 +441,8 @@ stateDiagram-v2
 
 | 场景 | 方式 |
 |---|---|
-| Web 后台 | 单用户账号密码（PBKDF2-SHA256）；登录成功后发放 HMAC 签名的 HttpOnly Cookie；KV 记录失败次数做登录限流 |
-| Claude / ChatGPT 等云端客户端 | OAuth 2.1（`workers-oauth-provider`）；授权页即账号密码登录页，登录后确认授权 |
+| Web 后台 | 单用户账号密码（PBKDF2-SHA256）；登录成功后发放 HMAC 签名的 HttpOnly Cookie；D1 `login_attempts` 记录失败次数做登录限流 |
+| Claude / ChatGPT 等云端客户端 | OAuth 2.1（`workers-oauth-provider`，P2）；授权页即账号密码登录页，登录后确认授权 |
 | Codex / Antigravity / 本地客户端 | 静态令牌 `Authorization: Bearer <token>`；在后台生成、命名、吊销，仅存哈希 |
 
 后台"设置"页提供各客户端的一键复制连接配置。
@@ -502,7 +490,7 @@ stateDiagram-v2
 
 **CSSCI 扩展版**：国际关系研究、俄罗斯东欧中亚研究、俄罗斯研究、阿拉伯世界研究、拉丁美洲研究、边界与海洋研究、南亚研究季刊、印度洋经济体研究
 
-**英文 SSCI（待确认是否预置）**：International Organization、International Security、World Politics、International Studies Quarterly、European Journal of International Relations、Security Studies、Review of International Political Economy、The Chinese Journal of International Politics
+**英文 SSCI（已预置）**：International Organization、International Security、World Politics、International Studies Quarterly、European Journal of International Relations、Security Studies、Review of International Political Economy、The Chinese Journal of International Politics
 
 > 分组仅为初始标签；期刊的真实风格差异以语料归纳出的 `journal_profiles` 为准。
 
@@ -521,17 +509,32 @@ stateDiagram-v2
 
 | 阶段 | 范围 | 完成标准 |
 |---|---|---|
-| **P1 基础可用** | 项目骨架、D1 schema 与种子数据、Web 登录、上传与浏览器端提取（含 OCR 兜底）、分页文本与全文检索、静态令牌认证、MCP：`corpus_overview` `list_papers` `read_paper_pages` `search_fulltext` `get_reading_guide` `get_taxonomy` `save_triage` `add_note` | 用 5–10 篇真实知网论文验证提取质量；Codex/Antigravity 能连上并完成分拣 |
-| **P2 深度阅读** | 理论模型与文法卡片写入及校验、标签与词表管理、审核界面、活动日志、阅读会话、OAuth（接入 Claude/ChatGPT） | 三个客户端都能完成一篇论文的完整流程 |
+| **P1 基础可用** ✅ | 项目骨架、D1 schema 与种子数据、Web 登录、上传与浏览器端提取（含 OCR 兜底）、分页文本与全文检索、静态令牌认证；Web 后台全部页面（含审核、标签、词表、活动日志、阅读会话）；MCP 14 个工具：`corpus_overview` `list_papers` `list_journals` `get_paper_dossier` `read_paper_pages` `search_fulltext` `get_reading_guide` `get_taxonomy` `propose_term` `save_triage` `tag_paper` `add_note` `start_session` `end_session` | 用 5–10 篇真实知网论文验证提取质量；Codex/Antigravity 能连上并完成分拣 |
+| **P2 深度阅读** | 理论模型与文法卡片写入及校验（摘录逐字匹配）、对应审核界面与阅读规范、OAuth（接入 Claude/ChatGPT 网页版） | 三个客户端都能完成一篇论文的完整流程 |
 | **P3 写作支持** | `query_theory_matrix` `fetch_style_cards` `compare_journals` `verify_citation`、期刊风格档案、MCP Prompts | 能基于库内数据完成一段文献综述的协同写作 |
 | **P4 可选增强** | Workers AI 向量检索、OCR 改进、数据导出与备份脚本 | 按实际需要决定 |
 
 ---
 
-## 16. 待确认 / 实现阶段需验证
+## 16. 实现阶段的验证结论
 
-1. 是否预置英文 SSCI 期刊（§13）。
-2. D1 是否支持 FTS5 `trigram` 分词——P1 第一步实测；若不支持，退化为服务器端二元切分 + FTS5。
-3. Cloudflare Agents SDK 当前 MCP handler 的确切 API 与 `workers-oauth-provider` 的集成方式。
-4. Workers 套餐：免费版是否足够（CPU 时间、D1 读写配额），或使用 \$5/月付费版（更高配额、更长的 D1 Time Travel 恢复窗口）。
-5. 备份策略：D1 Time Travel + 定期 `wrangler d1 export` 到本地（不进 Git）。
+1. 英文 SSCI 期刊：已预置 8 种（共 45 种期刊、47 个初始词条）。
+2. D1 FTS5 `trigram`：**已验证可用**。≥3 字的查询走 FTS，1–2 字的查询退化为 `LIKE`。
+3. MCP：采用官方 SDK 的 Web 标准传输（无状态，每个请求新建 server/transport），未使用 Agents SDK。OAuth 留到 P2 用 `workers-oauth-provider`。
+4. 套餐：Workers 付费版（\$5/月），`cpu_ms` 设为 30000。
+5. 备份：D1 Time Travel（付费版 30 天）+ 定期 `wrangler d1 export` 到本地（不进 Git）。注意 `wrangler d1 export` 不能导出 FTS 虚拟表——恢复后需重建索引（P4 提供脚本）。
+
+---
+
+## 17. 部署与运维
+
+```bash
+npm install
+npm run migrate:remote                 # 应用 D1 迁移（含种子数据）
+npm run hash-password | npx wrangler secret put ADMIN_PASSWORD_HASH
+npx wrangler secret put ADMIN_USERNAME
+openssl rand -hex 32 | npx wrangler secret put SESSION_SECRET
+npm run deploy                         # 构建前端 + 部署 Worker
+```
+
+本地开发：`.dev.vars` 写入以上三个变量，`npm run migrate:local` 后执行 `npx wrangler dev`；`node scripts/smoke-test.mjs` 对本地服务做端到端检查（API、MCP、审核保护、清理）。

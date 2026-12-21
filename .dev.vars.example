@@ -1,0 +1,6 @@
+# 复制为 .dev.vars（已被 .gitignore 忽略）后填写。仅用于本地 wrangler dev。
+ADMIN_USERNAME=dev
+# npm run hash-password 生成
+ADMIN_PASSWORD_HASH=
+# openssl rand -hex 32
+SESSION_SECRET=

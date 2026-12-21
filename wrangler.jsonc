@@ -1,0 +1,34 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "essaymaster",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": { "enabled": true },
+  "workers_dev": true,
+  "preview_urls": false,
+  "assets": {
+    "directory": "web/dist",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*", "/mcp", "/mcp/*", "/healthz"]
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "essaymaster-db",
+      "database_id": "39205446-513e-4ccc-831c-6b499fa6fb8b",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "r2_buckets": [
+    {
+      "binding": "PAPERS",
+      "bucket_name": "essaymaster-papers"
+    }
+  ],
+  // 阅读规范以纯文本方式打包进 Worker
+  "rules": [{ "type": "Text", "globs": ["**/*.md"], "fallthrough": true }],
+  "limits": { "cpu_ms": 30000 }
+  // Secrets（wrangler secret put）：ADMIN_USERNAME、ADMIN_PASSWORD_HASH、SESSION_SECRET
+}

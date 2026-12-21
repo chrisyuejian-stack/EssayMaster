@@ -1,0 +1,53 @@
+{
+  "name": "essaymaster",
+  "version": "1.0.0",
+  "description": "个人自用的学术文献库与远程 MCP 服务器，面向中文国际关系 CSSCI（兼容英文 SSCI）论文的深度阅读、分类标注与协同写作。",
+  "scripts": {
+    "test": "vitest run",
+    "dev": "wrangler dev",
+    "dev:web": "node scripts/copy-pdfjs-assets.mjs && vite web",
+    "build:web": "node scripts/copy-pdfjs-assets.mjs && vite build web",
+    "typecheck": "tsc -p tsconfig.json && tsc -p web/tsconfig.json",
+    "deploy": "npm run build:web && wrangler deploy",
+    "migrate:local": "wrangler d1 migrations apply essaymaster-db --local",
+    "migrate:remote": "wrangler d1 migrations apply essaymaster-db --remote",
+    "seed": "node scripts/gen-seed.mjs",
+    "hash-password": "node scripts/hash-password.mjs"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/chrisyuejian-stack/EssayMaster.git"
+  },
+  "keywords": [],
+  "type": "module",
+  "bugs": {
+    "url": "https://github.com/chrisyuejian-stack/EssayMaster/issues"
+  },
+  "homepage": "https://github.com/chrisyuejian-stack/EssayMaster#readme",
+  "dependencies": {
+    "@cfworker/json-schema": "^4.1.9",
+    "@cloudflare/workers-oauth-provider": "^1.5.0",
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "hono": "^5.0.4",
+    "ulid": "^3.0.2",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261217.1",
+    "@preact/preset-vite": "^2.10.6",
+    "pdfjs-dist": "^6.5.438",
+    "preact": "^11.3.0",
+    "tesseract.js": "^7.0.0",
+    "typescript": "^7.1.2",
+    "vite": "^8.4.5",
+    "vitest": "^5.1.2",
+    "wrangler": "^4.176.1"
+  },
+  "allowScripts": {
+    "esbuild@0.28.1": true,
+    "esbuild@0.28.2": true,
+    "workerd@1.20260815.1": true,
+    "workerd@1.20261217.1": true,
+    "tesseract.js": false
+  }
+}

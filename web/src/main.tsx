@@ -1,0 +1,84 @@
+import { render } from 'preact';
+import { useEffect, useState } from 'preact/hooks';
+import { api, setUnauthorizedHandler } from './api';
+import { navigate, useRoute } from './components/ui';
+import { Activity } from './pages/Activity';
+import { Dashboard } from './pages/Dashboard';
+import { Journals } from './pages/Journals';
+import { Login } from './pages/Login';
+import { PaperDetail } from './pages/PaperDetail';
+import { Papers } from './pages/Papers';
+import { Search } from './pages/Search';
+import { Settings } from './pages/Settings';
+import { Taxonomy } from './pages/Taxonomy';
+import { Upload } from './pages/Upload';
+import './styles.css';
+
+const NAV: [string, string][] = [
+  ['/', '总览'],
+  ['/upload', '上传论文'],
+  ['/papers', '论文库'],
+  ['/search', '全文检索'],
+  ['/journals', '期刊'],
+  ['/taxonomy', '词表'],
+  ['/activity', '活动日志'],
+  ['/settings', '设置与连接'],
+];
+
+function App() {
+  const [authed, setAuthed] = useState<boolean | null>(null);
+  const route = useRoute();
+
+  useEffect(() => {
+    setUnauthorizedHandler(() => setAuthed(false));
+    api
+      .get('/auth/me')
+      .then(() => setAuthed(true))
+      .catch(() => setAuthed(false));
+  }, []);
+
+  if (authed === null) return <div class="main muted">加载中…</div>;
+  if (!authed) return <Login onLogin={() => setAuthed(true)} />;
+
+  const { path, query } = route;
+  let page;
+  const paperMatch = path.match(/^\/papers\/([^/]+)$/);
+  if (path === '/') page = <Dashboard />;
+  else if (path === '/upload') page = <Upload />;
+  else if (paperMatch) page = <PaperDetail id={paperMatch[1]!} query={query} />;
+  else if (path === '/papers') page = <Papers query={query} />;
+  else if (path === '/search') page = <Search query={query} />;
+  else if (path === '/journals') page = <Journals />;
+  else if (path === '/taxonomy') page = <Taxonomy />;
+  else if (path === '/activity') page = <Activity />;
+  else if (path === '/settings') page = <Settings />;
+  else page = <div>页面不存在</div>;
+
+  const logout = async () => {
+    await api.post('/auth/logout');
+    setAuthed(false);
+    navigate('/');
+  };
+
+  return (
+    <div class="layout">
+      <nav class="sidebar">
+        <div class="brand">
+          EssayMaster
+          <small>国关论文库 · MCP</small>
+        </div>
+        {NAV.map(([href, label]) => (
+          <a key={href} href={`#${href}`} class={(href === '/' ? path === '/' : path.startsWith(href)) ? 'active' : ''}>
+            {label}
+          </a>
+        ))}
+        <button class="logout" onClick={logout}>
+          退出登录
+        </button>
+      </nav>
+      <main class="main">{page}</main>
+    </div>
+  );
+}
+
+render(<App />, document.getElementById('app')!);

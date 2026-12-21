@@ -1,0 +1,377 @@
+import { Hono } from 'hono';
+import type { Context } from 'hono';
+import { z } from 'zod';
+import type { Actor, Env } from '../env';
+import {
+  attemptLogin,
+  clearSessionCookieHeader,
+  createToken,
+  issueSession,
+  listTokens,
+  revokeToken,
+  SESSION_COOKIE,
+  sessionCookieHeader,
+  verifySession,
+} from '../auth/auth';
+import { listActivity } from '../db/activity';
+import { createJournal, getJournal, listJournals, updateJournal } from '../db/journals';
+import {
+  advanceStatus,
+  createPaper,
+  deletePaper,
+  findPaperBySha,
+  getPaper,
+  listPapers,
+  pageQualitySummary,
+  r2KeyFor,
+  readPages,
+  replacePages,
+  setR2Key,
+  updatePaper,
+} from '../db/papers';
+import { addNote, deleteNote, getAnalysis, listNotes, listSessions, reviewAnalysis } from '../db/reading';
+import { corpusOverview, searchFulltext } from '../db/search';
+import { addPaperTags, createTerm, getTerm, listPaperTags, listTerms, removePaperTag, reviewPaperTag, updateTerm } from '../db/taxonomy';
+import {
+  bibliographicPatchSchema,
+  createPaperSchema,
+  journalPayloadSchema,
+  notePayloadSchema,
+  pagesUploadSchema,
+  termPayloadSchema,
+} from '../schemas';
+import { MAX_PDF_BYTES, PAPER_STATUSES, REVIEW_STATUSES } from '../shared/constants';
+
+type AppEnv = { Bindings: Env };
+const USER: Actor = { actor: 'user', client: 'web' };
+
+export const api = new Hono<AppEnv>().basePath('/api');
+
+function readCookie(c: Context<AppEnv>, name: string): string | undefined {
+  const raw = c.req.header('cookie') ?? '';
+  for (const part of raw.split(';')) {
+    const [k, ...v] = part.trim().split('=');
+    if (k === name) return v.join('=');
+  }
+  return undefined;
+}
+
+const isSecure = (c: Context<AppEnv>) => new URL(c.req.url).protocol === 'https:';
+const bad = (c: Context<AppEnv>, error: string, status: 400 | 401 | 404 | 409 | 413 | 429 | 500 = 400, extra?: object) =>
+  c.json({ error, ...extra }, status);
+
+async function parseBody<T extends z.ZodTypeAny>(c: Context<AppEnv>, schema: T): Promise<z.infer<T> | Response> {
+  let raw: unknown;
+  try {
+    raw = await c.req.json();
+  } catch {
+    return bad(c, 'invalid_json');
+  }
+  const r = schema.safeParse(raw);
+  if (!r.success) return bad(c, 'validation_failed', 400, { issues: r.error.issues });
+  return r.data;
+}
+
+// ---------------------------------------------------------------------------
+// 登录（无需会话）
+// ---------------------------------------------------------------------------
+
+api.post('/auth/login', async (c) => {
+  const body = await parseBody(c, z.object({ username: z.string().max(200), password: z.string().max(500) }));
+  if (body instanceof Response) return body;
+  const ip = c.req.header('cf-connecting-ip') ?? 'local';
+  const r = await attemptLogin(c.env, ip, body.username, body.password);
+  if (!r.ok) {
+    if (r.reason === 'rate_limited') return bad(c, '尝试次数过多，请 15 分钟后再试', 429);
+    if (r.reason === 'not_configured') return bad(c, '服务器尚未配置登录凭据', 500);
+    return bad(c, '用户名或密码错误', 401);
+  }
+  c.header('Set-Cookie', sessionCookieHeader(await issueSession(c.env), isSecure(c)));
+  return c.json({ ok: true });
+});
+
+api.post('/auth/logout', (c) => {
+  c.header('Set-Cookie', clearSessionCookieHeader(isSecure(c)));
+  return c.json({ ok: true });
+});
+
+// 其余接口均需登录会话
+api.use('*', async (c, next) => {
+  if (c.req.path === '/api/auth/login' || c.req.path === '/api/auth/logout') return next();
+  if (!(await verifySession(c.env, readCookie(c, SESSION_COOKIE)))) return bad(c, 'unauthorized', 401);
+  return next();
+});
+
+api.get('/auth/me', (c) => c.json({ ok: true, username: c.env.ADMIN_USERNAME }));
+
+// ---------------------------------------------------------------------------
+// 总览 / 检索 / 日志
+// ---------------------------------------------------------------------------
+
+api.get('/overview', async (c) => c.json(await corpusOverview(c.env.DB)));
+
+api.get('/search', async (c) => {
+  const q = c.req.query('q') ?? '';
+  return c.json(
+    await searchFulltext(c.env.DB, q, {
+      paper_id: c.req.query('paper_id') || undefined,
+      journal_id: c.req.query('journal_id') || undefined,
+      limit: Number(c.req.query('limit') ?? 30),
+    }),
+  );
+});
+
+api.get('/activity', async (c) =>
+  c.json(
+    await listActivity(c.env.DB, {
+      limit: Number(c.req.query('limit') ?? 50),
+      offset: Number(c.req.query('offset') ?? 0),
+      entity_type: c.req.query('entity_type') || undefined,
+      entity_id: c.req.query('entity_id') || undefined,
+      client: c.req.query('client') || undefined,
+    }),
+  ),
+);
+
+api.get('/sessions', async (c) => c.json(await listSessions(c.env.DB, 50)));
+
+// ---------------------------------------------------------------------------
+// 论文
+// ---------------------------------------------------------------------------
+
+api.get('/papers', async (c) => {
+  const q = c.req.query();
+  return c.json(
+    await listPapers(c.env.DB, {
+      journal_id: q.journal_id || undefined,
+      status: q.status || undefined,
+      term_id: q.term_id || undefined,
+      q: q.q || undefined,
+      year_from: q.year_from ? Number(q.year_from) : undefined,
+      year_to: q.year_to ? Number(q.year_to) : undefined,
+      limit: q.limit ? Number(q.limit) : 50,
+      offset: q.offset ? Number(q.offset) : 0,
+    }),
+  );
+});
+
+api.get('/papers/check/:sha', async (c) => c.json({ existing: await findPaperBySha(c.env.DB, c.req.param('sha')) }));
+
+api.post('/papers', async (c) => {
+  const body = await parseBody(c, createPaperSchema);
+  if (body instanceof Response) return body;
+  const dup = await findPaperBySha(c.env.DB, body.sha256);
+  if (dup) return bad(c, 'duplicate', 409, { existing: dup });
+  if (body.file_size > MAX_PDF_BYTES) return bad(c, 'file_too_large', 413);
+  const id = await createPaper(c.env.DB, body, USER);
+  return c.json({ id });
+});
+
+api.put('/papers/:id/file', async (c) => {
+  const id = c.req.param('id');
+  const paper = await getPaper(c.env.DB, id);
+  if (!paper) return bad(c, 'not_found', 404);
+  const len = Number(c.req.header('content-length') ?? 0);
+  if (len > MAX_PDF_BYTES) return bad(c, 'file_too_large', 413);
+  const body = c.req.raw.body;
+  if (!body) return bad(c, 'empty_body');
+  const key = r2KeyFor(id);
+  const obj = await c.env.PAPERS.put(key, body, {
+    httpMetadata: { contentType: 'application/pdf' },
+    customMetadata: { sha256: paper.file_sha256, title: encodeURIComponent(paper.title).slice(0, 1000) },
+  });
+  await setR2Key(c.env.DB, id, key, obj?.size ?? len);
+  return c.json({ ok: true, key, size: obj?.size ?? len });
+});
+
+api.put('/papers/:id/pages', async (c) => {
+  const id = c.req.param('id');
+  const paper = await getPaper(c.env.DB, id);
+  if (!paper) return bad(c, 'not_found', 404);
+  const body = await parseBody(c, pagesUploadSchema);
+  if (body instanceof Response) return body;
+  await replacePages(c.env.DB, id, body.pages, paper.printed_page_offset, USER);
+  await advanceStatus(c.env.DB, id, 'text_ready', USER);
+  return c.json({ ok: true, pages: body.pages.length });
+});
+
+api.get('/papers/:id', async (c) => {
+  const id = c.req.param('id');
+  const paper = await getPaper(c.env.DB, id);
+  if (!paper) return bad(c, 'not_found', 404);
+  const [analysis, tags, notes, quality] = await Promise.all([
+    getAnalysis(c.env.DB, id),
+    listPaperTags(c.env.DB, id),
+    listNotes(c.env.DB, { target_type: 'paper', target_id: id }),
+    pageQualitySummary(c.env.DB, id),
+  ]);
+  return c.json({ paper, analysis, tags, notes, page_quality: quality });
+});
+
+api.patch('/papers/:id', async (c) => {
+  const id = c.req.param('id');
+  if (!(await getPaper(c.env.DB, id))) return bad(c, 'not_found', 404);
+  const body = await parseBody(c, bibliographicPatchSchema.extend({ status: z.enum(PAPER_STATUSES).optional() }));
+  if (body instanceof Response) return body;
+  const { status, ...patch } = body;
+  await updatePaper(c.env.DB, id, patch, USER);
+  if (status) await advanceStatus(c.env.DB, id, status, USER, { force: true });
+  return c.json({ ok: true });
+});
+
+api.delete('/papers/:id', async (c) => {
+  const ok = await deletePaper(c.env, c.req.param('id'), USER);
+  return ok ? c.json({ ok: true }) : bad(c, 'not_found', 404);
+});
+
+api.get('/papers/:id/pages', async (c) => {
+  const from = Number(c.req.query('from') ?? 1);
+  const to = Number(c.req.query('to') ?? from + 4);
+  return c.json(await readPages(c.env.DB, c.req.param('id'), from, Math.min(to, from + 49)));
+});
+
+api.get('/papers/:id/pdf', async (c) => {
+  const paper = await getPaper(c.env.DB, c.req.param('id'));
+  if (!paper?.r2_key) return bad(c, 'not_found', 404);
+  const obj = await c.env.PAPERS.get(paper.r2_key);
+  if (!obj) return bad(c, 'not_found', 404);
+  return new Response(obj.body, {
+    headers: {
+      'content-type': 'application/pdf',
+      'content-disposition': `inline; filename*=UTF-8''${encodeURIComponent(paper.title)}.pdf`,
+      'cache-control': 'private, max-age=300',
+    },
+  });
+});
+
+api.post('/papers/:id/review', async (c) => {
+  const body = await parseBody(c, z.object({ status: z.enum(REVIEW_STATUSES) }));
+  if (body instanceof Response) return body;
+  await reviewAnalysis(c.env.DB, c.req.param('id'), body.status, USER);
+  return c.json({ ok: true });
+});
+
+api.post('/papers/:id/tags', async (c) => {
+  const body = await parseBody(c, z.object({ term_ids: z.array(z.string()).min(1).max(30) }));
+  if (body instanceof Response) return body;
+  await addPaperTags(c.env.DB, c.req.param('id'), body.term_ids, USER);
+  return c.json({ ok: true });
+});
+
+api.post('/papers/:id/tags/:termId/review', async (c) => {
+  const body = await parseBody(c, z.object({ status: z.enum(REVIEW_STATUSES) }));
+  if (body instanceof Response) return body;
+  await reviewPaperTag(c.env.DB, c.req.param('id'), c.req.param('termId'), body.status, USER);
+  return c.json({ ok: true });
+});
+
+api.delete('/papers/:id/tags/:termId', async (c) => {
+  await removePaperTag(c.env.DB, c.req.param('id'), c.req.param('termId'), USER);
+  return c.json({ ok: true });
+});
+
+// ---------------------------------------------------------------------------
+// 笔记
+// ---------------------------------------------------------------------------
+
+api.get('/notes', async (c) =>
+  c.json(
+    await listNotes(c.env.DB, {
+      target_type: c.req.query('target_type') || undefined,
+      target_id: c.req.query('target_id') || undefined,
+      limit: Number(c.req.query('limit') ?? 100),
+    }),
+  ),
+);
+
+api.post('/notes', async (c) => {
+  const body = await parseBody(c, notePayloadSchema);
+  if (body instanceof Response) return body;
+  const id = await addNote(c.env.DB, { ...body, author: 'user' }, USER);
+  return c.json({ id });
+});
+
+api.delete('/notes/:id', async (c) => {
+  await deleteNote(c.env.DB, c.req.param('id'), USER);
+  return c.json({ ok: true });
+});
+
+// ---------------------------------------------------------------------------
+// 期刊
+// ---------------------------------------------------------------------------
+
+api.get('/journals', async (c) => c.json(await listJournals(c.env.DB)));
+
+api.get('/journals/:id', async (c) => {
+  const j = await getJournal(c.env.DB, c.req.param('id'));
+  return j ? c.json(j) : bad(c, 'not_found', 404);
+});
+
+api.post('/journals', async (c) => {
+  const body = await parseBody(c, journalPayloadSchema);
+  if (body instanceof Response) return body;
+  return c.json({ id: await createJournal(c.env.DB, body, USER) });
+});
+
+api.patch('/journals/:id', async (c) => {
+  const body = await parseBody(c, journalPayloadSchema.partial());
+  if (body instanceof Response) return body;
+  await updateJournal(c.env.DB, c.req.param('id'), body, USER);
+  return c.json({ ok: true });
+});
+
+// ---------------------------------------------------------------------------
+// 词表
+// ---------------------------------------------------------------------------
+
+api.get('/taxonomy', async (c) =>
+  c.json(
+    await listTerms(c.env.DB, {
+      facet: c.req.query('facet') || undefined,
+      statuses: ['active', 'proposed', 'deprecated'],
+    }),
+  ),
+);
+
+api.post('/taxonomy', async (c) => {
+  const body = await parseBody(c, termPayloadSchema);
+  if (body instanceof Response) return body;
+  try {
+    return c.json({ id: await createTerm(c.env.DB, body, 'active', USER) });
+  } catch (e) {
+    return bad(c, 'duplicate_term', 409, { detail: String(e) });
+  }
+});
+
+api.patch('/taxonomy/:id', async (c) => {
+  const body = await parseBody(
+    c,
+    termPayloadSchema.omit({ facet: true }).partial().extend({ status: z.enum(['active', 'proposed', 'deprecated']).optional() }),
+  );
+  if (body instanceof Response) return body;
+  if (!(await getTerm(c.env.DB, c.req.param('id')))) return bad(c, 'not_found', 404);
+  await updateTerm(c.env.DB, c.req.param('id'), body, USER);
+  return c.json({ ok: true });
+});
+
+// ---------------------------------------------------------------------------
+// 访问令牌
+// ---------------------------------------------------------------------------
+
+api.get('/tokens', async (c) => c.json(await listTokens(c.env.DB)));
+
+api.post('/tokens', async (c) => {
+  const body = await parseBody(c, z.object({ name: z.string().trim().min(1).max(40) }));
+  if (body instanceof Response) return body;
+  return c.json(await createToken(c.env.DB, body.name));
+});
+
+api.delete('/tokens/:id', async (c) => {
+  await revokeToken(c.env.DB, c.req.param('id'));
+  return c.json({ ok: true });
+});
+
+api.onError((err, c) => {
+  console.error('api error', err);
+  return c.json({ error: 'internal_error', detail: String(err) }, 500);
+});
