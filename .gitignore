@@ -1,0 +1,32 @@
+# ---- 数据绝不进入 Git：所有 PDF 与库数据只存在 Cloudflare R2 / D1 ----
+*.pdf
+*.PDF
+*.caj
+*.sqlite
+*.sqlite3
+*.db
+*.sql.gz
+exports/
+backups/
+data/
+
+# ---- 本地密钥与 Wrangler 状态 ----
+.dev.vars
+.dev.vars.*
+.env
+.env.*
+.wrangler/
+
+# ---- 依赖与构建产物 ----
+node_modules/
+dist/
+web/dist/
+coverage/
+*.tsbuildinfo
+
+# ---- 系统与编辑器 ----
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.log
