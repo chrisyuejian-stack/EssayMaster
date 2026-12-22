@@ -48,8 +48,9 @@ export async function attemptLogin(env: Env, ip: string, username: string, passw
     .first<{ n: number }>();
   if ((fails?.n ?? 0) >= MAX_FAILS) return { ok: false, reason: 'rate_limited' };
 
-  const userOk = timingSafeEqual(enc.encode(username), enc.encode(env.ADMIN_USERNAME));
-  const passOk = await verifyPassword(password, env.ADMIN_PASSWORD_HASH);
+  const normUser = (s: string) => s.trim().toLowerCase();
+  const userOk = timingSafeEqual(enc.encode(normUser(username)), enc.encode(normUser(env.ADMIN_USERNAME)));
+  const passOk = await verifyPassword(password, env.ADMIN_PASSWORD_HASH.trim());
   if (userOk && passOk) {
     await env.DB.prepare('DELETE FROM login_attempts WHERE ip = ?').bind(ip).run();
     return { ok: true };
