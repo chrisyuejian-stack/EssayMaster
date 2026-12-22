@@ -2,7 +2,7 @@ import type { z } from 'zod';
 import type { Actor } from '../env';
 import { newId, nowIso, parseJson } from '../lib/util';
 import type { JournalProfilePayload, journalPayloadSchema } from '../schemas';
-import type { ReviewStatus } from '../shared/constants';
+import { JOURNAL_TIERS, type JournalTier, type ReviewStatus } from '../shared/constants';
 import { activityStmt } from './activity';
 import { DomainValidationError } from './theory';
 
@@ -65,14 +65,183 @@ export async function getJournal(db: D1Database, id: string): Promise<JournalRow
     .first<JournalRow>();
 }
 
-/** 按中文名或英文名（忽略大小写、书名号）查找期刊。 */
+const PLACEHOLDER_JOURNAL_NAMES = new Set([
+  '未知',
+  '不详',
+  '待定',
+  '无',
+  '没有',
+  '暂无',
+  '不明',
+  'unknown',
+  'n/a',
+  'na',
+  'n.a.',
+  'n.a',
+  'none',
+  'null',
+  'undefined',
+  'nil',
+  '-',
+  '—',
+  '–',
+  '?',
+  '？',
+  'tbd',
+  'todo',
+]);
+
+const JOURNAL_BRACKET_RE = /[《》〈〉「」『』【】<>［］\[\]]/g;
+
+/** 规范化刊名：NFKC 全半角、去书名号/括号、压缩空白。保留原文大小写以便入库展示。 */
+export function normalizeJournalName(name: string): string {
+  return name
+    .normalize('NFKC')
+    .replace(JOURNAL_BRACKET_RE, '')
+    .replace(/[“”"'‘’]/g, '')
+    .replace(/[。．.]+$/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function isPlaceholderJournalName(name: string | null | undefined): boolean {
+  if (name == null) return true;
+  const n = normalizeJournalName(name);
+  if (!n || n.length < 2 || n.length > 200) return true;
+  return PLACEHOLDER_JOURNAL_NAMES.has(n.toLowerCase());
+}
+
+export function inferJournalLanguage(name: string, hint?: 'zh' | 'en' | null): 'zh' | 'en' {
+  if (hint === 'zh' || hint === 'en') return hint;
+  return /[\u3400-\u9fff]/.test(name) ? 'zh' : 'en';
+}
+
+function journalMatchKeys(j: Pick<JournalRow, 'name_zh' | 'name_en'>): string[] {
+  const keys = [normalizeJournalName(j.name_zh).toLowerCase()];
+  if (j.name_en) keys.push(normalizeJournalName(j.name_en).toLowerCase());
+  return keys.filter(Boolean);
+}
+
+async function listJournalIdentities(db: D1Database): Promise<JournalRow[]> {
+  const { results } = await db.prepare('SELECT * FROM journals').all<JournalRow>();
+  return results ?? [];
+}
+
+function matchJournalInList(journals: JournalRow[], name: string): JournalRow | null {
+  const key = normalizeJournalName(name).toLowerCase();
+  if (!key) return null;
+  return journals.find((j) => journalMatchKeys(j).includes(key)) ?? null;
+}
+
+function isUniqueConstraintError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /UNIQUE constraint failed/i.test(msg);
+}
+
+function coerceJournalTier(tier: string | null | undefined): JournalTier {
+  return JOURNAL_TIERS.includes(tier as JournalTier) ? (tier as JournalTier) : 'OTHER';
+}
+
+/** 按中文名或英文名查找期刊（忽略大小写、书名号、全半角与多余空白）。 */
 export async function findJournalByName(db: D1Database, name: string): Promise<JournalRow | null> {
-  const n = name.replace(/[《》<>]/g, '').trim();
-  if (!n) return null;
-  return db
-    .prepare('SELECT * FROM journals WHERE name_zh = ?1 OR lower(name_en) = lower(?1) OR lower(name_zh) = lower(?1) LIMIT 1')
-    .bind(n)
-    .first<JournalRow>();
+  if (isPlaceholderJournalName(name)) return null;
+  return matchJournalInList(await listJournalIdentities(db), name);
+}
+
+export interface FindOrCreateJournalInput {
+  name: string;
+  name_en?: string | null;
+  language?: 'zh' | 'en' | null;
+  tier?: string | null;
+}
+
+export interface FindOrCreateJournalResult {
+  journal: JournalRow;
+  created: boolean;
+}
+
+/**
+ * 匹配已有期刊；若不存在且刊名有效，则自动登记新期刊。
+ * 占位名（未知 / unknown / N/A 等）返回 null，不入库。
+ * 并发插入依赖 name_zh 唯一约束，冲突后回读已有记录，保证幂等。
+ */
+export async function findOrCreateJournal(
+  db: D1Database,
+  input: FindOrCreateJournalInput,
+  actor: Actor,
+): Promise<FindOrCreateJournalResult | null> {
+  if (isPlaceholderJournalName(input.name)) return null;
+  const displayName = normalizeJournalName(input.name);
+  const existing = await findJournalByName(db, displayName);
+  if (existing) return { journal: existing, created: false };
+
+  const nameEnRaw = input.name_en ? normalizeJournalName(input.name_en) : '';
+  const language = inferJournalLanguage(displayName, input.language ?? null);
+  const nameEn =
+    nameEnRaw && !isPlaceholderJournalName(nameEnRaw)
+      ? nameEnRaw
+      : language === 'en'
+        ? displayName
+        : null;
+
+  if (nameEn) {
+    const byEn = await findJournalByName(db, nameEn);
+    if (byEn) return { journal: byEn, created: false };
+  }
+
+  try {
+    const id = await createJournal(
+      db,
+      {
+        name_zh: displayName,
+        name_en: nameEn,
+        language,
+        tier: coerceJournalTier(input.tier),
+      },
+      actor,
+    );
+    const journal = await getJournal(db, id);
+    if (!journal) throw new Error(`期刊写入后未能读取：${id}`);
+    return { journal, created: true };
+  } catch (err) {
+    if (!isUniqueConstraintError(err)) throw err;
+    const raced = (await findJournalByName(db, displayName)) ?? (nameEn ? await findJournalByName(db, nameEn) : null);
+    if (raced) return { journal: raced, created: false };
+    throw err;
+  }
+}
+
+export interface ResolveJournalInput {
+  journal_id?: string | null;
+  name?: string | null;
+  name_en?: string | null;
+  language?: 'zh' | 'en' | null;
+  tier?: string | null;
+}
+
+export interface ResolveJournalResult {
+  journal: JournalRow | null;
+  created: boolean;
+}
+
+/** 优先采用有效 journal_id，否则按刊名匹配或自动登记。供 DeepSeek 题录/分拣与论文写入共用。 */
+export async function resolveJournal(
+  db: D1Database,
+  input: ResolveJournalInput,
+  actor: Actor,
+): Promise<ResolveJournalResult> {
+  if (input.journal_id) {
+    const byId = await getJournal(db, input.journal_id);
+    if (byId) return { journal: byId, created: false };
+  }
+  const name = input.name?.trim() || input.name_en?.trim() || '';
+  if (!name) return { journal: null, created: false };
+  const result = await findOrCreateJournal(
+    db,
+    { name, name_en: input.name_en, language: input.language, tier: input.tier },
+    actor,
+  );
+  return result ?? { journal: null, created: false };
 }
 
 type JournalPayload = z.infer<typeof journalPayloadSchema>;

@@ -40,6 +40,7 @@ interface Item {
   duplicate?: { id: string; title: string };
   result?: ExtractResult;
   journalHint?: string | null;
+  journalCreated?: boolean;
   metaSource?: 'deepseek' | 'local';
   form?: Form;
   expanded?: boolean;
@@ -177,14 +178,16 @@ export function Upload() {
   }
 
   async function runAiMetaOnItem(key: string, result: ExtractResult, fallbackName: string) {
-    const r = await api.post<{ meta: AiExtractedMeta }>('/ai/extract-meta', {
+    const r = await api.post<{ meta: AiExtractedMeta; journal_created?: boolean }>('/ai/extract-meta', {
       page_count: result.page_count,
       detected_offset: result.offset,
       sample_pages: buildSamplePagesForAi(result),
     });
+    journals.reload();
     return {
       form: metaToForm(r.meta, fallbackName, result.offset.value),
-      journalHint: r.meta.journal_hint,
+      journalHint: r.meta.journal_hint ?? r.meta.journal_name ?? null,
+      journalCreated: Boolean(r.meta.journal_created ?? r.journal_created),
     };
   }
 
@@ -221,6 +224,7 @@ export function Upload() {
 
       let form: Form | undefined;
       let journalHint: string | null = null;
+      let journalCreated = false;
       let metaSource: 'deepseek' | 'local' = 'local';
       let warnMsg: string | undefined;
 
@@ -231,6 +235,7 @@ export function Upload() {
           const aiRes = await runAiMetaOnItem(key, result, fallbackName);
           form = aiRes.form;
           journalHint = aiRes.journalHint;
+          journalCreated = aiRes.journalCreated;
           metaSource = 'deepseek';
         } catch (err) {
           const detail = err instanceof ApiError ? (err.body.error ?? err.message) : String(err);
@@ -250,6 +255,7 @@ export function Upload() {
         message: warnMsg,
         result,
         journalHint,
+        journalCreated,
         metaSource,
         expanded: itemsRef.current.filter((i) => i.stage === 'review').length === 0,
         form,
@@ -271,6 +277,7 @@ export function Upload() {
         message: undefined,
         form: aiRes.form,
         journalHint: aiRes.journalHint,
+        journalCreated: aiRes.journalCreated,
         metaSource: 'deepseek',
       });
     } catch (e) {
@@ -312,6 +319,7 @@ export function Upload() {
           title_en: f.title_en.trim() || null,
           authors: parseAuthors(f.authors),
           journal_id: f.journal_id || null,
+          journal_name: !f.journal_id && it.journalHint ? it.journalHint : null,
           pub_year: f.pub_year ? Number(f.pub_year) : null,
           volume: f.volume || null,
           issue: f.issue || null,
@@ -350,7 +358,8 @@ export function Upload() {
       });
       if (autoAiTriageRef.current && aiStatus.data?.configured) {
         update(key, { message: 'DeepSeek (v4-pro · max) 全文深度分拣中（约 30–90 秒）…' });
-        await api.post(`/papers/${id}/ai-triage`, {});
+        const triage = await api.post<{ journal_created?: boolean }>(`/papers/${id}/ai-triage`, {});
+        if (triage.journal_created) journals.reload();
       }
       update(key, { stage: 'done', message: undefined, expanded: false, result: undefined });
     } catch (e) {
@@ -479,6 +488,7 @@ export function Upload() {
               item={it}
               aiConfigured={Boolean(aiStatus.data?.configured)}
               journalsByTier={journalsByTier}
+              journals={journals.data ?? []}
               onChange={(p) => updateForm(it.key, p)}
               onRerunAi={() => rerunAiMeta(it.key)}
               onConfirm={() => confirm(it.key)}
@@ -494,6 +504,7 @@ function ReviewForm({
   item,
   aiConfigured,
   journalsByTier,
+  journals,
   onChange,
   onRerunAi,
   onConfirm,
@@ -501,6 +512,7 @@ function ReviewForm({
   item: Item;
   aiConfigured: boolean;
   journalsByTier: Record<string, Journal[]>;
+  journals: Journal[];
   onChange: (p: Partial<Form>) => void;
   onRerunAi: () => void;
   onConfirm: () => void;
@@ -528,6 +540,9 @@ function ReviewForm({
         <div>
           <select value={f.journal_id} onChange={(e) => onChange({ journal_id: inputValue(e) })} style={{ width: '100%' }}>
             <option value="">（未选择）</option>
+            {f.journal_id && !journals.some((j) => j.id === f.journal_id) && (
+              <option value={f.journal_id}>{item.journalHint || f.journal_id}</option>
+            )}
             {Object.entries(journalsByTier).map(([tier, js]) => (
               <optgroup key={tier} label={TIER_LABELS[tier as keyof typeof TIER_LABELS] ?? tier}>
                 {js.map((j) => (
@@ -539,7 +554,12 @@ function ReviewForm({
               </optgroup>
             ))}
           </select>
-          {!f.journal_id && item.journalHint && <div class="small error">原文期刊名“{item.journalHint}”未在期刊表中，可先到「期刊」页添加。</div>}
+          {item.journalCreated && f.journal_id && (
+            <div class="small muted">已自动将新期刊「{item.journalHint || '未名期刊'}」录入期刊库。</div>
+          )}
+          {!f.journal_id && item.journalHint && (
+            <div class="small muted">原文期刊名“{item.journalHint}”尚未关联；确认入库时将自动登记该期刊。</div>
+          )}
         </div>
         <label>年 / 卷 / 期</label>
         <div class="row">

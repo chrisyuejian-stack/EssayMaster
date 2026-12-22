@@ -217,6 +217,8 @@ export interface AiExtractedMeta {
   authors: Author[];
   journal_id: string | null;
   journal_hint: string | null;
+  journal_name?: string | null;
+  journal_created?: boolean;
   pub_year: number | null;
   volume: string | null;
   issue: string | null;
