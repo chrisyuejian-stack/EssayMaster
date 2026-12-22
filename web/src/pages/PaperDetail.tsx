@@ -16,8 +16,8 @@ import type {
   TheoryModel,
 } from '../api';
 import { api, ApiError } from '../api';
-import { copyText, fmtSize, fmtTime, inputValue, Loading, navigate, ReviewBadge, StatusBadge, useAsync } from '../components/ui';
-import { reextractAndRepairPaper } from '../lib/reprocess';
+import { copyText, fmtSize, fmtTime, inputValue, Loading, navigate, ReviewBadge, StatusBadge, TableScroll, useAsync } from '../components/ui';
+import { reextractAndRepairPaper, summarizeReextract } from '../lib/reprocess';
 import {
   FACET_LABELS,
   NOTE_KIND_LABELS,
@@ -197,7 +197,7 @@ function OverviewTab({ id, data, reload, onGoto }: { id: string; data: Dossier; 
             {a && (
               <>
                 <ReviewBadge status={a.review_status} />
-                <span class={`badge ${a.created_by}`}>
+                <span class={`badge wrap ${a.created_by}`}>
                   {a.created_by === 'ai' ? `${a.client ?? 'AI'}${a.model ? ` · ${a.model}` : ''}` : '用户'}
                 </span>
               </>
@@ -248,21 +248,23 @@ function OverviewTab({ id, data, reload, onGoto }: { id: string; data: Dossier; 
               <div>{a.limitations ?? '—'}</div>
             </div>
             <h3 style={{ marginTop: '14px' }}>章节大纲</h3>
-            <table>
-              <tbody>
-                {a.section_outline.map((s, i) => (
-                  <tr key={i}>
-                    <td>{s.heading}</td>
-                    <td class="small muted">{s.section_type ? SECTION_LABELS[s.section_type as keyof typeof SECTION_LABELS] : ''}</td>
-                    <td class="small">
-                      <button class="link" onClick={() => onGoto(s.pdf_page_start)}>
-                        PDF {s.pdf_page_start}–{s.pdf_page_end}
-                      </button>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+            <TableScroll>
+              <table>
+                <tbody>
+                  {a.section_outline.map((s, i) => (
+                    <tr key={i}>
+                      <td>{s.heading}</td>
+                      <td class="small muted">{s.section_type ? SECTION_LABELS[s.section_type as keyof typeof SECTION_LABELS] : ''}</td>
+                      <td class="small">
+                        <button class="link" onClick={() => onGoto(s.pdf_page_start)}>
+                          PDF {s.pdf_page_start}–{s.pdf_page_end}
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </TableScroll>
             <div class="row" style={{ marginTop: '12px' }}>
               <button class="primary" disabled={a.review_status === 'approved'} onClick={() => review('approved')}>
                 认可
@@ -303,39 +305,41 @@ function TagsPanel({ id, tags, reload }: { id: string; tags: PaperTag[]; reload:
   return (
     <div class="panel">
       <h2>标签</h2>
-      <table>
-        <tbody>
-          {tags.map((t) => (
-            <tr key={t.term_id}>
-              <td class="small muted">{FACET_LABELS[t.facet as keyof typeof FACET_LABELS]}</td>
-              <td>{t.name}</td>
-              <td>
-                <span class={`badge ${t.source}`}>{t.source === 'ai' ? 'AI' : '用户'}</span> <ReviewBadge status={t.review_status} />
-              </td>
-              <td class="row" style={{ justifyContent: 'flex-end' }}>
-                {t.review_status !== 'approved' && (
-                  <button class="link" onClick={() => act(t.term_id, 'approved')}>
-                    认可
+      <TableScroll>
+        <table>
+          <tbody>
+            {tags.map((t) => (
+              <tr key={t.term_id}>
+                <td class="small muted">{FACET_LABELS[t.facet as keyof typeof FACET_LABELS]}</td>
+                <td>{t.name}</td>
+                <td>
+                  <span class={`badge ${t.source}`}>{t.source === 'ai' ? 'AI' : '用户'}</span> <ReviewBadge status={t.review_status} />
+                </td>
+                <td class="row" style={{ justifyContent: 'flex-end' }}>
+                  {t.review_status !== 'approved' && (
+                    <button class="link" onClick={() => act(t.term_id, 'approved')}>
+                      认可
+                    </button>
+                  )}
+                  {t.review_status !== 'rejected' && (
+                    <button class="link" onClick={() => act(t.term_id, 'rejected')}>
+                      驳回
+                    </button>
+                  )}
+                  <button class="link" onClick={() => act(t.term_id, 'delete')}>
+                    删除
                   </button>
-                )}
-                {t.review_status !== 'rejected' && (
-                  <button class="link" onClick={() => act(t.term_id, 'rejected')}>
-                    驳回
-                  </button>
-                )}
-                <button class="link" onClick={() => act(t.term_id, 'delete')}>
-                  删除
-                </button>
-              </td>
-            </tr>
-          ))}
-          {!tags.length && (
-            <tr>
-              <td class="muted">暂无标签</td>
-            </tr>
-          )}
-        </tbody>
-      </table>
+                </td>
+              </tr>
+            ))}
+            {!tags.length && (
+              <tr>
+                <td class="muted">暂无标签</td>
+              </tr>
+            )}
+          </tbody>
+        </table>
+      </TableScroll>
       <div class="row" style={{ marginTop: '10px' }}>
         <select value={sel} onChange={(e) => setSel(inputValue(e))} style={{ flex: 1 }}>
           <option value="">添加标签…</option>
@@ -377,14 +381,11 @@ function TagsPanel({ id, tags, reload }: { id: string; tags: PaperTag[]; reload:
 function PageLinks({ pages, onGoto }: { pages?: number[]; onGoto: (p: number) => void }) {
   if (!pages || !pages.length) return null;
   return (
-    <span class="small" style={{ marginLeft: '6px' }}>
+    <span class="page-links small">
       {pages.map((pg, idx) => (
-        <span key={`${pg}-${idx}`}>
-          {idx > 0 ? ' ' : ''}
-          <button class="link mono" onClick={() => onGoto(pg)} title={`跳转到原文 PDF 第 ${pg} 页`}>
-            [p.{pg}]
-          </button>
-        </span>
+        <button key={`${pg}-${idx}`} class="link mono" onClick={() => onGoto(pg)} title={`跳转到原文 PDF 第 ${pg} 页`}>
+          [p.{pg}]
+        </button>
       ))}
     </span>
   );
@@ -654,13 +655,13 @@ function TheoryTab({
       {models.map((m) => (
         <div class="panel" key={m.id}>
           <div class="row between" style={{ flexWrap: 'wrap', gap: '8px', marginBottom: '10px' }}>
-            <div class="row">
+            <div class="row grow">
               <h2 style={{ margin: 0 }}>{m.label}</h2>
-              {m.paradigm_name && <span class="badge active">{m.paradigm_name}</span>}
+              {m.paradigm_name && <span class="badge wrap active">{m.paradigm_name}</span>}
             </div>
             <div class="row small">
               <ReviewBadge status={m.review_status} />
-              <span class={`badge ${m.created_by}`}>
+              <span class={`badge wrap ${m.created_by}`}>
                 {m.created_by === 'ai' ? `${m.client ?? 'AI'}${m.model ? ` · ${m.model}` : ''}` : '用户'}
               </span>
             </div>
@@ -691,7 +692,7 @@ function TheoryTab({
                 <div class="chain-list">
                   {m.mechanism_chain.map((step, idx) => (
                     <div class="chain-step" key={idx}>
-                      <div>
+                      <div class="chain-step-head">
                         <strong>{step.step}</strong>
                         <PageLinks pages={step.evidence_pages} onGoto={onGoto} />
                       </div>
@@ -713,29 +714,18 @@ function TheoryTab({
             <div>竞争性解释排他</div>
             <div>
               {m.competing_explanations.length ? (
-                <table>
-                  <thead>
-                    <tr>
-                      <th>竞争性假说</th>
-                      <th>排他逻辑与经验证伪</th>
-                      <th>页码</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {m.competing_explanations.map((c, idx) => (
-                      <tr key={idx}>
-                        <td>
-                          <strong>{c.explanation}</strong>
-                          {c.proponents && <div class="small muted">{c.proponents}</div>}
-                        </td>
-                        <td>{c.how_ruled_out}</td>
-                        <td>
-                          <PageLinks pages={c.evidence_pages} onGoto={onGoto} />
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
+                <div class="compete-list">
+                  {m.competing_explanations.map((c, idx) => (
+                    <div class="compete-item" key={idx}>
+                      <div class="compete-meta">
+                        <strong>{c.explanation}</strong>
+                        <PageLinks pages={c.evidence_pages} onGoto={onGoto} />
+                      </div>
+                      {c.proponents && <div class="small muted">代表文献 / 学者：{c.proponents}</div>}
+                      <div style={{ marginTop: '4px' }}>{c.how_ruled_out}</div>
+                    </div>
+                  ))}
+                </div>
               ) : (
                 '—'
               )}
@@ -744,13 +734,18 @@ function TheoryTab({
             <div>经验检验案例</div>
             <div>
               {m.empirical_cases.length ? (
-                <div class="row">
+                <div class="case-list">
                   {m.empirical_cases.map((c, idx) => (
-                    <span class="badge" key={idx}>
-                      {c.case}
-                      {c.period ? `（${c.period}）` : ''}
-                      {c.role ? ` · ${c.role}` : ''}
-                    </span>
+                    <div class="case-item" key={idx}>
+                      <strong>{c.case}</strong>
+                      {(c.period || c.role) && (
+                        <div class="small muted">
+                          {c.period ?? ''}
+                          {c.period && c.role ? ' · ' : ''}
+                          {c.role ?? ''}
+                        </div>
+                      )}
+                    </div>
                   ))}
                 </div>
               ) : (
@@ -977,8 +972,11 @@ function StyleCardsTab({
     return true;
   });
 
-  const review = async (id: string, status: string) => {
-    await api.post(`/style-cards/${id}/review`, { status });
+  const review = async (card: StyleCard, status: string) => {
+    if (status === 'approved' && (card.validation_warnings ?? []).length > 0) {
+      if (!confirm('这张卡片仍有校验警告。批量认可会跳过此类卡片；若你已人工核对原文与骨架，仍要单张认可吗？')) return;
+    }
+    await api.post(`/style-cards/${card.id}/review`, { status });
     reload();
   };
 
@@ -1006,10 +1004,10 @@ function StyleCardsTab({
             ))}
           </select>
           <input
+            class="grow"
             placeholder="检索骨架 / 连接词 / 原句"
             value={kw}
             onInput={(e) => setKw(inputValue(e))}
-            style={{ width: '210px' }}
           />
         </div>
         <div class="row">
@@ -1018,13 +1016,15 @@ function StyleCardsTab({
               class="primary"
               onClick={async () => {
                 const r = await api.post<{ approved: number; skipped: number }>(`/papers/${paper.id}/style-cards/approve-all`, {});
-                if (r.skipped > 0) {
-                  setWarnNotice([`已认可 ${r.approved} 张草稿；另有 ${r.skipped} 张因校验警告未纳入批量认可，请逐张核对后再认可。`]);
-                }
+                setWarnNotice([
+                  r.skipped > 0
+                    ? `已认可 ${r.approved} 张草稿；另有 ${r.skipped} 张因校验警告未纳入批量认可，请逐张核对后再认可。`
+                    : `已认可 ${r.approved} 张无校验警告的草稿。`,
+                ]);
                 reload();
               }}
             >
-              一键认可全部草稿（{draftCount}）
+              一键认可无警告草稿（{draftCount}）
             </button>
           )}
           {!editing && <button onClick={() => setEditing('new')}>+ 新增卡片</button>}
@@ -1076,14 +1076,14 @@ function StyleCardsTab({
               <span class="badge triaged">
                 {SECTION_LABELS[card.section_type as keyof typeof SECTION_LABELS] ?? card.section_type}
               </span>
-              {card.move_name && <span class="badge">{card.move_name}</span>}
+              {card.move_name && <span class="badge wrap">{card.move_name}</span>}
               <button class="link mono" onClick={() => onGoto(card.excerpt_pdf_page)}>
                 PDF 第 {card.excerpt_pdf_page} 页{card.printed_page ? `（印刷第 ${card.printed_page} 页）` : ''}
               </button>
             </div>
             <div class="row small">
               <ReviewBadge status={card.review_status} />
-              <span class={`badge ${card.created_by}`}>
+              <span class={`badge wrap ${card.created_by}`}>
                 {card.created_by === 'ai' ? `${card.client ?? 'AI'}${card.model ? ` · ${card.model}` : ''}` : '用户'}
               </span>
             </div>
@@ -1127,16 +1127,16 @@ function StyleCardsTab({
 
           <div class="row small" style={{ marginTop: '10px' }}>
             {card.review_status !== 'approved' && (
-              <button class="primary" onClick={() => review(card.id, 'approved')}>
+              <button class="primary" onClick={() => review(card, 'approved')}>
                 认可
               </button>
             )}
             {card.review_status !== 'rejected' && (
-              <button class="danger" onClick={() => review(card.id, 'rejected')}>
+              <button class="danger" onClick={() => review(card, 'rejected')}>
                 驳回
               </button>
             )}
-            {card.review_status !== 'draft' && <button onClick={() => review(card.id, 'draft')}>退回草稿</button>}
+            {card.review_status !== 'draft' && <button onClick={() => review(card, 'draft')}>退回草稿</button>}
             <button
               onClick={async () => {
                 await copyText(card.abstract_skeleton);
@@ -1183,10 +1183,13 @@ function PagesTab({
   const [page, setPage] = useState(Math.min(Math.max(1, initial || 1), Math.max(1, paper.page_count)));
   const [reextracting, setReextracting] = useState(false);
   const [reMsg, setReMsg] = useState<string | null>(null);
+  const [overwriteManual, setOverwriteManual] = useState(false);
   const pages = useAsync(() => api.get<PageRow[]>(`/papers/${paper.id}/pages?from=${page}&to=${page}`), [paper.id, page]);
   const p = pages.data?.[0];
+  const hasManualPages = quality.some((q) => q.text_source === 'manual' && q.n > 0);
 
   const runPageReextract = async () => {
+    if (overwriteManual && !confirm('将覆盖已人工修订的页面文本，此操作不可撤销。确定继续？')) return;
     setReextracting(true);
     setReMsg('准备重提取…');
     try {
@@ -1195,13 +1198,10 @@ function PagesTab({
         fixMetaWithAi: false,
         preserveOffset: paper.printed_page_offset !== null,
         printedPageOffset: paper.printed_page_offset,
+        overwriteManual,
         onStep: (s) => setReMsg(s),
       });
-      setReMsg(
-        r.style_cards_stale
-          ? `正文与页下注已重新提取；${r.style_cards_stale} 张文法卡片原文已失配，已退回草稿`
-          : '正文与页下注已重新提取',
-      );
+      setReMsg(summarizeReextract(r, '正文与页下注已重新提取'));
       pages.reload();
       reloadDossier();
     } catch (e) {
@@ -1234,16 +1234,29 @@ function PagesTab({
         </button>
         {p && (
           <>
-            <span class="badge">{p.text_source}</span>
+            <span class="badge">{p.text_source === 'manual' ? '人工修订' : p.text_source}</span>
             <span class={`badge ${p.quality === 'ok' ? 'ok' : 'bad'}`}>{p.quality}</span>
           </>
         )}
         <span class="spacer" />
         {reMsg && <span class="muted">{reMsg}</span>}
         {paper.r2_key && (
-          <button disabled={reextracting} onClick={runPageReextract} title="从原 PDF 重新提取全文并分离页下注（不改动题录）">
-            {reextracting ? '重提取中…' : '重提取正文与页下注'}
-          </button>
+          <>
+            {hasManualPages && (
+              <label class="check-row small" title="默认保留 text_source=manual 的页面；勾选后才会用机器重提取结果覆盖">
+                <input
+                  type="checkbox"
+                  checked={overwriteManual}
+                  disabled={reextracting}
+                  onChange={(e) => setOverwriteManual((e.currentTarget as HTMLInputElement).checked)}
+                />
+                覆盖人工修订页
+              </label>
+            )}
+            <button disabled={reextracting} onClick={runPageReextract} title="从原 PDF 重新提取全文并分离页下注（不改动题录；默认保留人工修订页）">
+              {reextracting ? '重提取中…' : '重提取正文与页下注'}
+            </button>
+          </>
         )}
         <span class="muted">{quality.map((q) => `${q.text_source}/${q.quality}: ${q.n}`).join(' · ')}</span>
       </div>
@@ -1296,6 +1309,7 @@ function BibTab({ paper, reload }: { paper: Paper; reload: () => void }) {
     printed_page_offset: paper.printed_page_offset === null ? '' : String(paper.printed_page_offset),
   });
   const [msg, setMsg] = useState<string | null>(null);
+  const [overwriteManual, setOverwriteManual] = useState(false);
   const set = (k: keyof typeof f) => (e: Event) => setF({ ...f, [k]: inputValue(e) });
   const save = async () => {
     try {
@@ -1385,18 +1399,16 @@ function BibTab({ paper, reload }: { paper: Paper; reload: () => void }) {
             type="button"
             disabled={busy || !paper.r2_key}
             onClick={async () => {
+              if (overwriteManual && !confirm('将覆盖已人工修订的页面文本，此操作不可撤销。确定继续？')) return;
               setBusy(true);
               try {
                 const r = await reextractAndRepairPaper(paper.id, {
                   fixMetaWithAi: Boolean(aiStatus.data?.configured),
                   printedPageOffset: paper.printed_page_offset,
+                  overwriteManual,
                   onStep: (s) => setMsg(s),
                 });
-                setMsg(
-                  r.style_cards_stale
-                    ? `重提取与题录修复完成；${r.style_cards_stale} 张文法卡片原文已失配，已退回草稿`
-                    : '重提取与题录修复完成',
-                );
+                setMsg(summarizeReextract(r, '重提取与题录修复完成'));
                 reload();
               } catch (e) {
                 setMsg(e instanceof ApiError ? `失败：${e.body.error}` : String(e));
@@ -1407,6 +1419,15 @@ function BibTab({ paper, reload }: { paper: Paper; reload: () => void }) {
           >
             {aiStatus.data?.configured ? '重提取正文 + DeepSeek 修正题录' : '从 PDF 重新提取正文'}
           </button>
+          <label class="check-row small" title="默认保留人工修订页；勾选后才会覆盖">
+            <input
+              type="checkbox"
+              checked={overwriteManual}
+              disabled={busy}
+              onChange={(e) => setOverwriteManual((e.currentTarget as HTMLInputElement).checked)}
+            />
+            覆盖人工修订页
+          </label>
           {aiStatus.data?.configured && (
             <button
               type="button"

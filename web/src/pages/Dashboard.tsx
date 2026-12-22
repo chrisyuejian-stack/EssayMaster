@@ -106,6 +106,7 @@ export function Dashboard() {
             <div class="panel">
               <h2>按期刊</h2>
               {data.by_journal.length ? (
+                <div class="table-scroll">
                 <table>
                   <tbody>
                     {data.by_journal.map((j) => (
@@ -119,6 +120,7 @@ export function Dashboard() {
                     ))}
                   </tbody>
                 </table>
+                </div>
               ) : (
                 <div class="muted">暂无</div>
               )}
@@ -128,7 +130,7 @@ export function Dashboard() {
               {data.top_tags.length ? (
                 <div class="row">
                   {data.top_tags.map((tg) => (
-                    <span class="badge" key={`${tg.facet}-${tg.name}`} title={FACET_LABELS[tg.facet as keyof typeof FACET_LABELS]}>
+                    <span class="badge wrap" key={`${tg.facet}-${tg.name}`} title={FACET_LABELS[tg.facet as keyof typeof FACET_LABELS]}>
                       {tg.name} · {tg.n}
                     </span>
                   ))}

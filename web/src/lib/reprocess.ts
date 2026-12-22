@@ -42,7 +42,14 @@ export async function reextractAndRepairPaper(
     overwriteManual?: boolean;
     onStep?: (step: string) => void;
   } = {},
-): Promise<{ pages: number; offset: number | null; changedFields: string[]; style_cards_stale?: number }> {
+): Promise<{
+  pages: number;
+  offset: number | null;
+  changedFields: string[];
+  style_cards_stale?: number;
+  style_cards_reverified?: number;
+  preserved_manual?: number;
+}> {
   opts.onStep?.('下载原始 PDF…');
   const res = await fetch(`/api/papers/${paperId}/pdf`, { credentials: 'same-origin' });
   if (!res.ok) throw new Error(`下载 PDF 失败 (HTTP ${res.status})`);
@@ -70,7 +77,11 @@ export async function reextractAndRepairPaper(
   opts.onStep?.('写回干净分页正文与页下注…');
   const offsetForPages =
     !opts.preserveOffset && result.offset.value !== null ? result.offset.value : (opts.printedPageOffset ?? result.offset.value);
-  const putRes = await api.put<{ style_cards_stale?: number }>(`/papers/${paperId}/pages`, {
+  const putRes = await api.put<{
+    style_cards_stale?: number;
+    style_cards_reverified?: number;
+    preserved_manual?: number;
+  }>(`/papers/${paperId}/pages`, {
     ...(!opts.preserveOffset && result.offset.value !== null ? { printed_page_offset: result.offset.value } : {}),
     ...(opts.overwriteManual ? { overwrite_manual: true } : {}),
     pages: result.pages.map((p) => ({
@@ -98,5 +109,18 @@ export async function reextractAndRepairPaper(
     offset: result.offset.value,
     changedFields,
     style_cards_stale: putRes.style_cards_stale,
+    style_cards_reverified: putRes.style_cards_reverified,
+    preserved_manual: putRes.preserved_manual,
   };
+}
+
+export function summarizeReextract(
+  r: { preserved_manual?: number; style_cards_stale?: number; style_cards_reverified?: number },
+  doneLabel: string,
+): string {
+  const bits = [doneLabel];
+  if (r.preserved_manual) bits.push(`已保留 ${r.preserved_manual} 页人工修订（未覆盖）`);
+  if (r.style_cards_stale) bits.push(`${r.style_cards_stale} 张文法卡片原文已失配，已退回草稿`);
+  else if (r.style_cards_reverified) bits.push(`已复核 ${r.style_cards_reverified} 张文法卡片`);
+  return bits.join('；');
 }

@@ -68,6 +68,11 @@ export function Loading({ error, loading, children }: { error: string | null; lo
   return <>{children}</>;
 }
 
+/** 宽表在窄屏下横向滚动，避免把列挤成单字或撑破页面。 */
+export function TableScroll({ children }: { children?: ComponentChildren }) {
+  return <div class="table-scroll">{children}</div>;
+}
+
 /** 渲染带【】高亮的检索片段。 */
 export function Snippet({ text }: { text: string }) {
   const parts = text.split(/(【[^】]*】)/g);
