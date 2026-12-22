@@ -97,6 +97,9 @@ function extractCoreConcepts(topicCard: ArtifactRow | null, argument: ArtifactRo
   if (topicCard) {
     const cc = topicCard.content_json.causal_chain as Record<string, unknown> | undefined;
     if (cc) {
+      if (typeof cc.x === 'string') pool.push(cc.x);
+      if (typeof cc.y === 'string') pool.push(cc.y);
+      if (Array.isArray(cc.mechanisms)) for (const m of cc.mechanisms) if (typeof m === 'string') pool.push(m);
       if (Array.isArray(cc.independent_vars)) for (const x of cc.independent_vars) if (typeof x === 'string') pool.push(x);
       if (Array.isArray(cc.mechanism)) for (const m of cc.mechanism) if (typeof m === 'string') pool.push(m);
       if (typeof cc.dependent_var === 'string') pool.push(cc.dependent_var);
@@ -425,10 +428,24 @@ function unwrapOuterParens(s: string): string {
   return t;
 }
 
+function normalizeExternalCitationIdentity(raw: string): string {
+  return raw
+    .toLowerCase()
+    .replace(/[，,]\s*(?:第\s*[\d０-９]+(?:\s*[—\-–~～]\s*[\d０-９]+)?\s*页|pp?\.\s*\d+(?:\s*[—\-–]\s*\d+)?)/gi, '')
+    .replace(/\s+/g, ' ')
+    .replace(/[。.]+$/g, '')
+    .trim();
+}
+
 function sourceIdentityKey(ev: HydratedEvidence): string {
   if (ev.paper_id) return `paper:${ev.paper_id}`;
   const bibTitle = ev.bib.title?.trim().toLowerCase();
-  if (bibTitle) return `bib:${bibTitle}`;
+  if (bibTitle) {
+    const authors = (ev.bib.authors ?? []).map((a) => a.trim().toLowerCase()).filter(Boolean).join('|');
+    return authors ? `bib:${authors}::${bibTitle}` : `bib:${bibTitle}`;
+  }
+  const cite = ev.source_citation?.trim();
+  if (cite) return `cite:${normalizeExternalCitationIdentity(cite)}`;
   return `ev:${ev.code}`;
 }
 

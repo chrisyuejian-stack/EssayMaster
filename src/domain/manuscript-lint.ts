@@ -492,9 +492,12 @@ export function runDeterministicManuscriptLint(input: RunManuscriptLintInput): M
     }
 
     // 直接引语必须挂经逐字核验的证据（设计规范第七.1 硬闸门：库内直接引语未核验报 blocker）
+    // 允许引号与 [[E..]] 之间出现句读（“……”。[[E1]]），并覆盖 “” / 「」 / 『』 / ASCII ""。
     const directQuoteMatches = [
-      ...md.matchAll(/“([^”\n]{10,})”\s*\[\[([^\]]+)\]\]/g),
-      ...md.matchAll(/"([^"\n]{20,})"\s*\[\[([^\]]+)\]\]/g),
+      ...md.matchAll(/“([^”\n]{10,})”[。．.！？!?；;，、,]?\s*\[\[([^\]]+)\]\]/g),
+      ...md.matchAll(/「([^」\n]{10,})」[。．.！？!?；;，、,]?\s*\[\[([^\]]+)\]\]/g),
+      ...md.matchAll(/『([^』\n]{10,})』[。．.！？!?；;，、,]?\s*\[\[([^\]]+)\]\]/g),
+      ...md.matchAll(/"([^"\n]{20,})"[.!?。．！？；;，、,]?\s*\[\[([^\]]+)\]\]/g),
     ];
     for (const qm of directQuoteMatches) {
       const snippet = qm[1]!.slice(0, 22);
