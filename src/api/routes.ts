@@ -97,6 +97,7 @@ import {
   readProjectAttachment,
   updateEvidence,
 } from '../db/evidence';
+import { assembleManuscript, getManuscriptExportDownload, lintManuscript } from '../db/manuscript';
 import {
   getArtifact,
   getProjectState,
@@ -108,6 +109,8 @@ import {
 import { getSectionBrief } from '../db/section-brief';
 import {
   ATTACHMENT_KINDS,
+  CITATION_EXPORT_STYLES,
+  type CitationExportStyle,
   EVIDENCE_KINDS,
   EVIDENCE_STATUSES,
   MAX_ATTACHMENT_BYTES,
@@ -842,6 +845,55 @@ api.delete('/projects/:id/attachments/:attId', async (c) => {
 api.get('/projects/:id/sections/:sectionKey/brief', async (c) => {
   return c.json(await getSectionBrief(c.env.DB, c.req.param('id'), c.req.param('sectionKey')));
 });
+
+api.get('/projects/:id/lint', async (c) => {
+  const styleRaw = c.req.query('citation_style');
+  if (styleRaw && !(CITATION_EXPORT_STYLES as readonly string[]).includes(styleRaw)) {
+    return bad(c, 'invalid_citation_style');
+  }
+  const approvedOnly = c.req.query('approved_sections_only') === 'true';
+  return c.json(
+    await lintManuscript(c.env.DB, c.req.param('id'), {
+      citation_style: (styleRaw as CitationExportStyle | undefined) ?? 'auto',
+      approved_sections_only: approvedOnly,
+    }),
+  );
+});
+
+api.post('/projects/:id/export', async (c) => {
+  const body = await parseBody(
+    c,
+    z.object({
+      citation_style: z.enum(CITATION_EXPORT_STYLES).optional(),
+      include_en_abstract: z.boolean().optional(),
+      allow_draft_sections: z.boolean().optional(),
+      skip_gate_reason: z.string().trim().max(2000).nullable().optional(),
+    }),
+  );
+  if (body instanceof Response) return body;
+  const res = await assembleManuscript(c.env, c.req.param('id'), body, USER);
+  return c.json({
+    ok: true,
+    artifact: {
+      id: res.artifact.id,
+      version: res.artifact.version,
+      status: res.artifact.status,
+      warnings: res.artifact.warnings,
+      created_at: res.artifact.created_at,
+    },
+    gate_skipped: res.gate_skipped,
+    summary: res.summary,
+  });
+});
+
+api.get('/projects/:id/exports/:artifactId/file', async (c) => {
+  const fmtRaw = (c.req.query('format') ?? 'docx').toLowerCase();
+  if (fmtRaw !== 'docx' && fmtRaw !== 'md') return bad(c, 'invalid_format');
+  const dl = await getManuscriptExportDownload(c.env, c.req.param('id'), c.req.param('artifactId'), fmtRaw);
+  if (!dl) return bad(c, 'not_found', 404);
+  return new Response(dl.body as BodyInit, { headers: dl.headers });
+});
+
 
 // ---------------------------------------------------------------------------
 // 访问令牌

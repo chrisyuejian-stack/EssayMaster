@@ -55,10 +55,12 @@ import {
   analysisSchema,
   bibliographicPatchSchema,
   journalProfilePayloadSchema,
+  projectFrontMatterSchema,
   projectPreferencesSchema,
   styleCardPayloadSchema,
   theoryModelPayloadSchema,
 } from '../schemas';
+import { assembleManuscript, lintManuscript } from '../db/manuscript';
 import {
   createWritingProject,
   getArtifact,
@@ -69,6 +71,7 @@ import {
   listWritingProjects,
   reviewProjectArtifact,
   saveProjectArtifact,
+  updateWritingProject,
 } from '../db/projects';
 import {
   addEvidence,
@@ -88,6 +91,7 @@ import {
   ARTIFACT_KIND_LABELS,
   ARTIFACT_KINDS,
   ATTACHMENT_KINDS,
+  CITATION_EXPORT_STYLES,
   EVIDENCE_KINDS,
   EVIDENCE_STATUSES,
   FACETS,
@@ -107,7 +111,7 @@ import {
 import type { PaperStatus } from '../shared/constants';
 import { GUIDE_STAGES, GUIDES } from './guides';
 
-export const SERVER_VERSION = '0.5.0';
+export const SERVER_VERSION = '0.6.0';
 
 const INSTRUCTIONS = `EssayMaster：管理员兼研究者 Jasmine 的国际关系（中文 CSSCI / 英文 SSCI）论文资料库、深度解构与协同写作引擎。
 【自然语言指令路由】用户（Jasmine）只会用简短日常自然语言下达指令（如“开始精读新上传的论文”“归纳《世界经济与政治》风格档案”“对比《世界经济与政治》和《外交评论》”“帮我按《外交评论》风格写一段文献综述”“核查这段引文页码”），无需用户输入工具名或流程细节。你必须自动识别意图，并在进入任一环节前主动调用 get_reading_guide(stage) 拉取内部规范执行：
@@ -118,7 +122,8 @@ const INSTRUCTIONS = `EssayMaster：管理员兼研究者 Jasmine 的国际关�
 - 阶段 4 期刊风格归纳与跨刊对比 → 必先调 get_reading_guide("journal_profile")，配合 get_journal_profile / compare_journals，先向用户展示草稿征得同意后再调 update_journal_profile；
 - 阶段 5 协同写作与去 AI 润色 → 必先调 get_reading_guide("writing")，组合 query_theory_matrix + get_journal_profile + fetch_style_cards（只学句法骨架、严禁照搬原句史实）+ verify_citation（逐处核查原文与印刷页码并生成合规页下注）；
 - 论文产线 S0–S4（“我想写一篇关于……投《某刊》”“帮我想几个选题”）→ 必先调 get_reading_guide("project")，create_writing_project 生成立项卡 → 确认后 get_reading_guide("project_topic") + build_topic_landscape → 候选选题逐个 check_topic_novelty → save_project_artifact(topic_candidates)，由 Jasmine 选题；之后 get_reading_guide("project_argument") 搭论证框架、get_reading_guide("project_outline") 出期刊化结构；
-- 论文产线 S5–S6（“准备证据台账 / 看看缺什么材料”“这节我补一份材料”“开始写第一节 / 写《……》这一节”）→ 必先调 get_reading_guide("project_drafting")；先用 verify_citation + add_evidence 建立证据台账（库内缺口以 status="needs_user" 登记请 Jasmine 补充，她补材料后用 add_evidence / update_evidence 入账），再逐节调 get_section_brief(section_key) 起草（正文每处引注必须挂 [[E..]] 编号，只学句法骨架不抄原句）→ save_project_artifact(kind="section_draft", section_key=...) → 展示给 Jasmine 审读。严格门禁：每阶段及每一节均须经 Jasmine 明确认可（review_project_artifact，附她原话）才能推进；
+- 论文产线 S5–S6（“准备证据台账 / 看看缺什么材料”“这节我补一份材料”“开始写第一节 / 写《……》这一节”）→ 必先调 get_reading_guide("project_drafting")；先用 verify_citation + add_evidence 建立证据台账（库内缺口以 status="needs_user" 登记请 Jasmine 补充，她补材料后用 add_evidence / update_evidence 入账），再逐节调 get_section_brief(section_key) 起草（正文每处引注必须挂 [[E..]] 编号，只学句法骨架不抄原句）→ save_project_artifact(kind="section_draft", section_key=...) → 展示给 Jasmine 审读；
+- 论文产线 S7–S8（“统稿检查一下 / 模拟审稿”“把摘要和关键词补上”“导出成稿 / 出 Word”）→ 必先调 get_reading_guide("project_review")；先调 lint_manuscript 做全稿体检并修复任何硬性阻断 blocker，配合 update_project_metadata 补齐中英文标题/摘要/关键词/作者/基金注，再以主投期刊匿名外审视角生成 save_project_artifact(kind="review_report") 向 Jasmine 汇报；经她明确确认后调 assemble_manuscript 拼装全文并生成 Markdown (.md) 与带原生页下注的 Word (.docx) 成稿快照供后台下载。严格门禁：每阶段及每一节均须经 Jasmine 明确认可（review_project_artifact，附她原话）才能推进；
 - “继续写那篇……” → list_writing_projects 定位 → get_project_state，按 next_step 接续；Jasmine 粘贴 CNKI 导出题录 → import_external_radar（只作雷达，不入正式文库）；
 - 随时用 add_note(author="user") 原话记录 Jasmine 的学术判断与偏好（项目相关的传 project_id）；所有写入均填真实 client、model 与 session_id；绝不擅自覆盖 approved 内容；收工时调用 end_session。`;
 
@@ -1334,7 +1339,7 @@ export function buildServer(ctx: Ctx): McpServer {
     {
       title: '保存阶段产物（新版本草稿）',
       description:
-        '保存写作项目阶段产物：topic_candidates（5–8 个候选）、topic_card（选定题卡）、argument（论证框架）、outline（期刊化结构）、section_draft（分节草稿，须传 section_key 并与 outline 一致；正文一切引注须挂已入账的 [[E..]] 编号，系统将自动核验台账、字数、模板腔与文法卡反照抄）、或修订 brief / landscape。严格门禁：上一阶段未经 Jasmine 认可时拒绝写入，除非以她的原话填写 skip_gate_reason。新版本一律为草稿，不覆盖已认可版本；传 artifact_id 可原地修订尚未认可的草稿。对应规范见 get_reading_guide("project_topic" / "project_argument" / "project_outline" / "project_drafting")。',
+        '保存写作项目阶段产物：topic_candidates（5–8 个候选）、topic_card（选定题卡）、argument（论证框架）、outline（期刊化结构）、section_draft（分节草稿，须传 section_key 并与 outline 一致；正文一切引注须挂已入账的 [[E..]] 编号，系统将自动核验台账、字数、模板腔与文法卡反照抄）、review_report（S7 统稿审查与目标期刊模拟匿名审稿报告，服务器将自动注入实时确定性体检快照）、或修订 brief / landscape。严格门禁：上一阶段未经 Jasmine 认可时拒绝写入，除非以她的原话填写 skip_gate_reason。新版本一律为草稿，不覆盖已认可版本；传 artifact_id 可原地修订尚未认可的草稿。对应规范见 get_reading_guide("project_topic" / "project_argument" / "project_outline" / "project_drafting" / "project_review")。',
       inputSchema: {
         project_id: z.string().trim().min(1).max(64),
         kind: z.enum(WRITABLE_ARTIFACT_KINDS),
@@ -1718,6 +1723,136 @@ export function buildServer(ctx: Ctx): McpServer {
       }),
   );
 
+  // ----- P4-C：S7 统稿体检、封面题要元数据与 S8 Markdown / Word 导出 -------
+
+  server.registerTool(
+    'update_project_metadata',
+    {
+      title: '更新项目封面与中英文题要元数据',
+      description:
+        '写入或修改写作项目的定稿标题、中文摘要（250–350 字客观第三人称）、中文关键词（3–5 个）、英文标题/摘要/关键词、作者署名、单位及基金项目注（供 S7 期刊合规检查与 S8 成稿 Markdown / Word .docx 导出使用）。',
+      inputSchema: {
+        project_id: z.string().trim().min(1).max(64),
+        title: z.string().trim().min(1).max(300).optional().describe('论文定稿中文/主标题'),
+        ...projectFrontMatterSchema.shape,
+        status: z.enum(PROJECT_STATUSES).optional(),
+        preferences: projectPreferencesSchema.optional(),
+        ...writeMeta,
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false },
+    },
+    async (a) =>
+      domainGuard(async () => {
+        const p = await resolveProject(a.project_id);
+        const updated = await updateWritingProject(
+          db,
+          p.id,
+          {
+            title: a.title,
+            status: a.status,
+            preferences: a.preferences,
+            abstract_zh: a.abstract_zh,
+            title_en: a.title_en,
+            abstract_en: a.abstract_en,
+            keywords_zh: a.keywords_zh,
+            keywords_en: a.keywords_en,
+            author: a.author,
+            affiliation: a.affiliation,
+            fund_note: a.fund_note,
+          },
+          actorOf(ctx, a),
+        );
+        return ok(updated, `已更新项目《${updated.title}》的封面与题要元数据。`);
+      }),
+  );
+
+  server.registerTool(
+    'lint_manuscript',
+    {
+      title: 'S7 全稿确定性统稿体检',
+      description:
+        '先调 get_reading_guide("project_review")。跨全篇对当前各章节执行确定性质量体检：章节齐套与大纲陈旧检测、[[E..]] 台账零幻觉与缺口检测、库内直接引语逐字核验（未核验报硬阻断 blocker）、文法卡片原句反照抄扫描、去 AI 腔与散文体例检查、目标期刊字数/摘要/关键词合规检查、跨节术语与核心概念前后一致性检查。',
+      inputSchema: {
+        project_id: z.string().trim().min(1).max(64),
+        citation_style: z
+          .enum(CITATION_EXPORT_STYLES)
+          .default('auto')
+          .describe('按何种引注体例校验（缺省 auto 按主投期刊自动匹配）'),
+        approved_sections_only: z
+          .boolean()
+          .default(false)
+          .describe('设为 true 时仅纳入已获认可（approved）的分节稿'),
+      },
+      annotations: { readOnlyHint: true },
+    },
+    async (a) =>
+      domainGuard(async () => {
+        const p = await resolveProject(a.project_id);
+        const res = await lintManuscript(db, p.id, {
+          citation_style: a.citation_style,
+          approved_sections_only: a.approved_sections_only,
+        });
+        return ok(
+          res,
+          res.passed
+            ? `全稿体检无硬性阻断项（警告 ${res.warning_count} 项，提示 ${res.info_count} 项，正文 ${res.metrics.total_body_words} 字）。`
+            : `全稿体检发现 ${res.blocker_count} 项硬性阻断错误（警告 ${res.warning_count} 项），必须先修复后才能导出成稿。`,
+        );
+      }),
+  );
+
+  server.registerTool(
+    'assemble_manuscript',
+    {
+      title: 'S8 拼装成稿并生成 Markdown 与 Word (.docx)',
+      description:
+        '先调 get_reading_guide("project_review")。将封面题要（标题、作者、基金注、中英文摘要与关键词）与大纲各章节按目标期刊引注体例拼装为完整学术成稿：中文 CSSCI 自动生成连续页下注并在再次引用同一文献时自动切换短注格式，英文/社科夹注自动生成 Chicago 页下注或 Author-Year + 去重排序参考文献表；同步生成带原生 Word 页下注（w:footnotes）、首行两字符缩进与三线表的 .docx 文件存入 R2，并保存新的 manuscript 版本快照。严格门禁：须全部章节分节稿与 S7 review_report 均已获 Jasmine 认可（除非填她的原话 skip_gate_reason）；任何硬性阻断 blocker 一律拒收，绝不导出失真引注。',
+      inputSchema: {
+        project_id: z.string().trim().min(1).max(64),
+        citation_style: z
+          .enum(CITATION_EXPORT_STYLES)
+          .default('auto')
+          .describe('导出引注体例：auto（按主投期刊自动匹配）/ cssci_footnote / cssci_footnote_with_bib / ssci_footnote / author_year'),
+        include_en_abstract: z.boolean().default(true).describe('若已填英文标题/摘要/关键词，是否一并排入成稿'),
+        allow_draft_sections: z
+          .boolean()
+          .default(false)
+          .describe('默认仅允许拼装已获认可的章节；若 Jasmine 明确要求先导出含草稿章节的预览稿，设为 true 并填 skip_gate_reason'),
+        skip_gate_reason: z.string().trim().max(2000).optional().describe('仅当 Jasmine 明确授权跳过 S7 门禁或导出草稿预览时填她原话'),
+        ...writeMeta,
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false },
+    },
+    async (a) =>
+      domainGuard(async () => {
+        const p = await resolveProject(a.project_id);
+        const res = await assembleManuscript(
+          ctx.env,
+          p.id,
+          {
+            citation_style: a.citation_style,
+            include_en_abstract: a.include_en_abstract,
+            allow_draft_sections: a.allow_draft_sections,
+            skip_gate_reason: a.skip_gate_reason ?? null,
+            session_id: a.session_id ?? null,
+          },
+          actorOf(ctx, a),
+        );
+        return ok(
+          {
+            artifact_id: res.artifact.id,
+            version: res.artifact.version,
+            status: res.artifact.status,
+            gate_skipped: res.gate_skipped,
+            summary: res.summary,
+            warnings: res.artifact.warnings,
+            content_md: res.artifact.content_md,
+          },
+          `已生成成稿快照 v${res.artifact.version}（正文 ${res.summary.word_count} 字，注释 ${res.summary.footnote_count} 条，参考文献 ${res.summary.bibliography_count} 条，Word .docx ${Math.ceil(res.summary.docx_size / 1024)} KB）。Jasmine 可在管理后台「写作项目」页一键下载 .docx 与 .md 文件。`,
+        );
+      }),
+  );
+
   // ----- 会话 --------------------------------------------------------------
 
   server.registerTool(
@@ -1962,6 +2097,38 @@ ${GUIDES.project_argument}
 
 ---
 ${GUIDES.project_outline}`,
+          },
+        },
+      ],
+    }),
+  );
+
+  server.registerPrompt(
+    'mock-reviewer',
+    {
+      title: '论文产线：S7 全稿体检与目标期刊模拟匿名审稿',
+      description:
+        '对已完成分节写作的项目执行全稿确定性体检（lint_manuscript），并以主投期刊严苛匿名外审专家视角逐条审视机制咬合度、排他检验与期刊红线，生成 review_report 后推进至 S8 Word / Markdown 成稿导出。',
+      argsSchema: {
+        project_id: z.string().describe('写作项目 ID'),
+        focus: z.string().optional().describe('可选：希望外审专家重点挑刺的方面（如“机制排他性”“案例证据密度”）'),
+      },
+    },
+    async ({ project_id, focus }) => ({
+      description: `对项目 ${project_id} 执行全稿体检与目标期刊模拟匿名审稿`,
+      messages: [
+        {
+          role: 'user',
+          content: {
+            type: 'text',
+            text: `请对写作项目 ${project_id} 执行 S7 统稿审校与模拟匿名审稿${focus ? `（重点审视：${focus}）` : ''}：
+1. 先调用 \`get_project_state(project_id="${project_id}")\` 与 \`lint_manuscript(project_id="${project_id}")\`，检查是否存在任何硬性阻断错误、术语混用、篇幅偏差或题要缺漏；
+2. 对照 \`get_project_artifact(kind="topic_card")\`、\`argument\`、\`outline\`、各节 \`section_draft\` 以及主投期刊的 \`get_journal_profile\`，站在该刊严苛匿名外审专家立场，直指研究谜题、微观因果链与案例过程追踪咬合度、竞争性假说排他力度及期刊语域上的薄弱点（拒绝空泛恭维）；
+3. 调用 \`save_project_artifact(kind="review_report")\` 保存审查报告草稿，并用凝练中文向我汇报体检结果、核心审稿意见与拟修改清单，由我拍板采纳哪些修改；
+4. 待我确认统稿审查通过（以及补齐 \`update_project_metadata\` 题要信息）后，再调用 \`assemble_manuscript\` 生成 Markdown 与 Word (.docx) 成稿。
+
+---
+${GUIDES.project_review}`,
           },
         },
       ],

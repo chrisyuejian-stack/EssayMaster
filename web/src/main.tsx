@@ -8,6 +8,8 @@ import { Journals } from './pages/Journals';
 import { Login } from './pages/Login';
 import { PaperDetail } from './pages/PaperDetail';
 import { Papers } from './pages/Papers';
+import { ProjectDetail } from './pages/ProjectDetail';
+import { Projects } from './pages/Projects';
 import { Search } from './pages/Search';
 import { Settings } from './pages/Settings';
 import { Taxonomy } from './pages/Taxonomy';
@@ -18,6 +20,7 @@ const NAV: [string, string][] = [
   ['/', '总览'],
   ['/upload', '上传论文'],
   ['/papers', '论文库'],
+  ['/projects', '写作项目'],
   ['/search', '全文检索'],
   ['/journals', '期刊'],
   ['/taxonomy', '词表'],
@@ -43,10 +46,13 @@ function App() {
   const { path, query } = route;
   let page;
   const paperMatch = path.match(/^\/papers\/([^/]+)$/);
+  const projectMatch = path.match(/^\/projects\/([^/]+)$/);
   if (path === '/') page = <Dashboard />;
   else if (path === '/upload') page = <Upload />;
   else if (paperMatch) page = <PaperDetail id={paperMatch[1]!} query={query} />;
   else if (path === '/papers') page = <Papers query={query} />;
+  else if (projectMatch) page = <ProjectDetail id={projectMatch[1]!} />;
+  else if (path === '/projects') page = <Projects />;
   else if (path === '/search') page = <Search query={query} />;
   else if (path === '/journals') page = <Journals />;
   else if (path === '/taxonomy') page = <Taxonomy />;

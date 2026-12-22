@@ -490,6 +490,32 @@ export const attachmentTextPayloadSchema = z.object({
   description: z.string().trim().max(1000).nullable().optional(),
 });
 
+export const reviewCommentSchema = z
+  .object({
+    issue: z.string().trim().min(2).max(2000).describe('审稿指出的核心问题或漏洞'),
+    section_key: z.string().trim().max(40).nullable().optional().describe('涉及的章节键（全篇性问题可留空）'),
+    suggestion: z.string().trim().min(2).max(3000).describe('具体修改建议'),
+    resolution: z
+      .enum(['pending', 'accepted', 'deferred', 'rejected'])
+      .default('pending')
+      .describe('Jasmine 裁决状态：pending 待定 / accepted 采纳并修订 / deferred 留作局限说明 / rejected 不采纳'),
+  })
+  .loose();
+
+export const reviewReportContentSchema = z
+  .object({
+    target_journal: z.string().trim().min(1).max(200).describe('模拟审稿对齐的主投期刊'),
+    verdict: z
+      .enum(['ready', 'minor_revision', 'major_revision'])
+      .describe('统稿与模拟审稿总体结论：ready 可直接统稿导出 / minor_revision 小修后导出 / major_revision 需返修关键章节'),
+    overall_assessment: z.string().trim().min(10).max(8000).describe('从目标期刊匿名审稿人视角给出的总体评价'),
+    major_comments: z.array(reviewCommentSchema).max(20).default([]).describe('核心学术审稿意见（机制排他性、证据链、概念界定等）'),
+    minor_comments: z.array(reviewCommentSchema).max(30).default([]).describe('文字、体例、篇幅与细节打磨意见'),
+    journal_fit_notes: z.string().trim().max(4000).nullable().optional().describe('与目标期刊切口偏好、注释体例及禁忌的契合度复核'),
+    revision_plan: strList(20, 1000).default([]).describe('拟执行的分步修订清单（供 Jasmine 拍板）'),
+  })
+  .loose();
+
 export const ARTIFACT_CONTENT_SCHEMAS = {
   brief: briefContentSchema,
   landscape: landscapeContentSchema,
@@ -498,4 +524,6 @@ export const ARTIFACT_CONTENT_SCHEMAS = {
   argument: argumentContentSchema,
   outline: outlineContentSchema,
   section_draft: sectionDraftContentSchema,
+  review_report: reviewReportContentSchema,
 } as const;
+

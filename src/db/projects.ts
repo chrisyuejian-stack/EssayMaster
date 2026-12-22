@@ -21,6 +21,7 @@ import {
 } from '../shared/constants';
 import { activityStmt } from './activity';
 import { getJournal, getJournalProfileBundle } from './journals';
+import { lintManuscript } from './manuscript';
 import { DomainValidationError } from './theory';
 
 // ---------------------------------------------------------------------------
@@ -114,6 +115,8 @@ const STAGE_AFTER_APPROVE: Partial<Record<ArtifactKind, ProjectStage>> = {
   topic_card: 'argument',
   argument: 'outline',
   outline: 'evidence',
+  review_report: 'export',
+  manuscript: 'export',
 };
 
 // ---------------------------------------------------------------------------
@@ -324,7 +327,80 @@ export interface GateStatus {
   blocking_reason: string | null;
 }
 
+async function checkAllOutlineSectionsApproved(
+  db: D1Database,
+  projectId: string,
+): Promise<{ ok: boolean; reqKind: ArtifactKind; reason: string | null }> {
+  const approvedOutline = await getEffectiveArtifact(db, projectId, 'outline', null, { approvedOnly: true });
+  if (!approvedOutline) {
+    return {
+      ok: false,
+      reqKind: 'outline',
+      reason: `须先由 Jasmine 认可「${ARTIFACT_KIND_LABELS.outline}」并完成各节定稿`,
+    };
+  }
+  const rawSecs = Array.isArray(approvedOutline.content_json.sections)
+    ? (approvedOutline.content_json.sections as Record<string, unknown>[])
+    : [];
+  const secKeys = rawSecs.map((s) => (typeof s?.section_key === 'string' ? s.section_key : '')).filter(Boolean);
+  if (secKeys.length === 0) {
+    return {
+      ok: false,
+      reqKind: 'outline',
+      reason: `「${ARTIFACT_KIND_LABELS.outline}」尚未包含有效章节列表`,
+    };
+  }
+  const { results: apvRows } = await db
+    .prepare(`SELECT DISTINCT section_key FROM project_artifacts WHERE project_id = ? AND kind = 'section_draft' AND status = 'approved'`)
+    .bind(projectId)
+    .all<{ section_key: string | null }>();
+  const approvedSet = new Set(apvRows.map((r) => r.section_key).filter(Boolean));
+  const pending = secKeys.filter((k) => !approvedSet.has(k));
+  if (pending.length > 0) {
+    return {
+      ok: false,
+      reqKind: 'section_draft',
+      reason: `须先由 Jasmine 认可全部章节分节稿（待认可：${pending.join('、')}）`,
+    };
+  }
+  return { ok: true, reqKind: 'section_draft', reason: null };
+}
+
 export async function checkGate(db: D1Database, projectId: string, kind: ArtifactKind): Promise<GateStatus> {
+  if (kind === 'review_report') {
+    const secCheck = await checkAllOutlineSectionsApproved(db, projectId);
+    return {
+      kind,
+      label: ARTIFACT_KIND_LABELS[kind],
+      open: secCheck.ok,
+      requires: { kind: secCheck.reqKind, label: ARTIFACT_KIND_LABELS[secCheck.reqKind], need: 'approved' },
+      blocking_reason: secCheck.reason,
+    };
+  }
+  if (kind === 'manuscript') {
+    const secCheck = await checkAllOutlineSectionsApproved(db, projectId);
+    if (!secCheck.ok) {
+      return {
+        kind,
+        label: ARTIFACT_KIND_LABELS[kind],
+        open: false,
+        requires: { kind: secCheck.reqKind, label: ARTIFACT_KIND_LABELS[secCheck.reqKind], need: 'approved' },
+        blocking_reason: secCheck.reason,
+      };
+    }
+    const revHit = await db
+      .prepare(`SELECT id FROM project_artifacts WHERE project_id = ? AND kind = 'review_report' AND status = 'approved' LIMIT 1`)
+      .bind(projectId)
+      .first<{ id: string }>();
+    return {
+      kind,
+      label: ARTIFACT_KIND_LABELS[kind],
+      open: Boolean(revHit),
+      requires: { kind: 'review_report', label: ARTIFACT_KIND_LABELS.review_report, need: 'approved' },
+      blocking_reason: revHit ? null : `须先由 Jasmine 认可「${ARTIFACT_KIND_LABELS.review_report}」`,
+    };
+  }
+
   const g = ARTIFACT_GATES[kind];
   if (!g) return { kind, label: ARTIFACT_KIND_LABELS[kind], open: true, requires: null, blocking_reason: null };
   const statuses = g.need === 'approved' ? "('approved')" : "('approved', 'draft')";
@@ -595,6 +671,32 @@ async function validateArtifactContent(
     return { content, warnings };
   }
 
+  if (kind === 'review_report') {
+    const liveLint = await lintManuscript(db, project.id);
+    if (!liveLint.passed && content.verdict === 'ready') {
+      throw new DomainValidationError(
+        'lint_blocked',
+        `当前全稿确定性体检仍存在 ${liveLint.blocker_count} 项硬性阻断错误，统稿审查报告的结论（verdict）不得标为 "ready"；请先修复阻断项，或将 verdict 标为 "major_revision" / "minor_revision"。`,
+      );
+    }
+    content.lint_snapshot = {
+      passed: liveLint.passed,
+      ready_for_export: liveLint.ready_for_export,
+      blocker_count: liveLint.blocker_count,
+      warning_count: liveLint.warning_count,
+      info_count: liveLint.info_count,
+      total_body_words: liveLint.metrics.total_body_words,
+      cited_evidence_count: liveLint.metrics.cited_evidence_count,
+      citation_mode: liveLint.citation_mode.mode,
+    };
+    if (liveLint.blocker_count > 0) {
+      warnings.push(`全稿体检仍有 ${liveLint.blocker_count} 项硬性阻断项未消除，正式导出前必须修复。`);
+    }
+    if (liveLint.warning_count > 0) {
+      warnings.push(`全稿体检提示 ${liveLint.warning_count} 项警告（详见 lint_manuscript 报告）。`);
+    }
+  }
+
   const hits = TEMPLATE_PHRASES.filter((p) => md.includes(p));
   if (/首先[\s\S]{0,400}其次/.test(md)) hits.push('首先……其次');
   if (hits.length) warnings.push(`content_md 含模板腔：${hits.join('、')}`);
@@ -835,8 +937,27 @@ export async function reviewProjectArtifact(db: D1Database, id: string, input: R
 // 项目全景状态
 // ---------------------------------------------------------------------------
 
-const SINGLETON_ORDER: ArtifactKind[] = ['brief', 'landscape', 'topic_candidates', 'topic_card', 'argument', 'outline'];
-const GATED_ORDER: ArtifactKind[] = ['brief', 'landscape', 'topic_candidates', 'topic_card', 'argument', 'outline', 'section_draft'];
+const SINGLETON_ORDER: ArtifactKind[] = [
+  'brief',
+  'landscape',
+  'topic_candidates',
+  'topic_card',
+  'argument',
+  'outline',
+  'review_report',
+  'manuscript',
+];
+const GATED_ORDER: ArtifactKind[] = [
+  'brief',
+  'landscape',
+  'topic_candidates',
+  'topic_card',
+  'argument',
+  'outline',
+  'section_draft',
+  'review_report',
+  'manuscript',
+];
 
 interface EvidenceSummaryCounts {
   total: number;
@@ -847,6 +968,7 @@ interface EvidenceSummaryCounts {
 }
 
 function draftingNextStep(
+  byKind: Map<ArtifactKind, ArtifactHeader[]>,
   sectionDrafts: ArtifactHeader[],
   outlineSecs: OutlineSecLite[],
   ev: EvidenceSummaryCounts,
@@ -873,8 +995,29 @@ function draftingNextStep(
     );
   }
   if (outlineSecs.length > 0) {
+    const revList = byKind.get('review_report') ?? [];
+    const apvRev = revList.find((a) => a.status === 'approved');
+    const drRev = revList.find((a) => a.status === 'draft');
+    const msList = (byKind.get('manuscript') ?? []).filter((a) => a.status === 'approved' || a.status === 'draft');
+    const latestMs = msList[0] ?? null;
+
+    if (latestMs) {
+      return withNote(
+        `全部 ${outlineSecs.length} 个章节均已获 Jasmine 认可，且已生成成稿快照 v${latestMs.version}（Markdown + Word .docx），Jasmine 可在管理后台「写作项目」页一键下载；如需微调可修订对应分节稿后重新调用 assemble_manuscript。${gapNote}`,
+      );
+    }
+    if (apvRev) {
+      return withNote(
+        `全部 ${outlineSecs.length} 个章节及统稿审查报告均已获 Jasmine 认可！请核对摘要、关键词、作者与基金信息（update_project_metadata），调用 assemble_manuscript 拼装全文并生成 Markdown (.md) 与 Word (.docx) 成稿快照。${gapNote}`,
+      );
+    }
+    if (drRev) {
+      return withNote(
+        `全部 ${outlineSecs.length} 个章节均已获 Jasmine 认可；请向 Jasmine 展示统稿审查报告与模拟审稿意见（review_report v${drRev.version}），商定采纳哪些修改，确认定稿后调用 review_project_artifact(approve) 进入 S8 导出。${gapNote}`,
+      );
+    }
     return withNote(
-      `全部 ${outlineSecs.length} 个章节均已获 Jasmine 认可！P4-B（S5 证据台账 → S6 分节成文）已完成，待 P4-C（S7 统稿审查与模拟审稿、S8 Word/Markdown 导出）开放后即可统稿导出。${gapNote}`,
+      `全部 ${outlineSecs.length} 个章节均已获 Jasmine 认可！请调用 get_reading_guide("project_review") 与 lint_manuscript 执行 S7 全稿体检，补齐摘要与关键词（update_project_metadata），并以目标期刊匿名审稿视角生成统稿审查报告 save_project_artifact(kind="review_report")。${gapNote}`,
     );
   }
   const anyDraft = sectionDrafts.find((a) => a.status === 'draft');
@@ -902,21 +1045,22 @@ function nextStepText(
   order.forEach((k, i) => {
     if (approved(k)) furthest = i;
   });
-  const inDraftingOrEvidence = furthest >= 4 || sectionDrafts.length > 0 || ev.total > 0;
+  const inDraftingOrEvidence =
+    furthest >= 4 || sectionDrafts.length > 0 || ev.total > 0 || has('review_report') || has('manuscript');
   const checkUpTo = inDraftingOrEvidence ? order.length : Math.max(furthest, 0);
   const skipped = order.slice(0, checkUpTo).filter((k) => !approved(k));
   const skippedNote = skipped.length ? `（注意：${skipped.map((k) => ARTIFACT_KIND_LABELS[k]).join('、')}尚未认可，系经门禁跳过推进，可择机补认可。）` : '';
   const withNote = (s: string) => s + skippedNote;
 
   if (inDraftingOrEvidence) {
-    return draftingNextStep(sectionDrafts, outlineSecs, ev, withNote);
+    return draftingNextStep(byKind, sectionDrafts, outlineSecs, ev, withNote);
   }
   if (furthest >= 2) {
     if (!has('argument')) return withNote('调用 get_reading_guide("project_argument")，搭建论证框架（机制可观察推论、2–4 个竞争性解释及排他检验、边界条件、案例选择逻辑）。');
     if (!approved('argument')) return withNote('向 Jasmine 展示论证框架，重点征询竞争性解释的排他检验与案例选择逻辑，确认后 approve。');
     if (!has('outline')) return withNote('调用 get_reading_guide("project_outline")，对齐目标期刊档案与修辞动作分布生成期刊化结构。');
     if (!approved('outline')) return withNote('向 Jasmine 展示期刊化结构（各节功能、修辞动作序列、字数、证据与引证槽位），确认后 approve。');
-    return draftingNextStep(sectionDrafts, outlineSecs, ev, withNote);
+    return draftingNextStep(byKind, sectionDrafts, outlineSecs, ev, withNote);
   }
   if (furthest >= 1 && !approved('brief')) {
     // 版图已认可但立项卡未认可（跳过）——继续按选题推进
@@ -936,7 +1080,7 @@ function nextStepText(
   if (!approved('argument')) return '向 Jasmine 展示论证框架，重点征询竞争性解释的排他检验与案例选择逻辑，确认后 approve。';
   if (!has('outline')) return '调用 get_reading_guide("project_outline")，对齐目标期刊档案与修辞动作分布生成期刊化结构。';
   if (!approved('outline')) return '向 Jasmine 展示期刊化结构（各节功能、修辞动作序列、字数、证据与引证槽位），确认后 approve。';
-  return draftingNextStep(sectionDrafts, outlineSecs, ev, withNote);
+  return draftingNextStep(byKind, sectionDrafts, outlineSecs, ev, withNote);
 }
 
 export async function getProjectState(db: D1Database, projectId: string) {
@@ -994,7 +1138,7 @@ export async function getProjectState(db: D1Database, projectId: string) {
   });
 
   const outlineSecs = (await readOutlineSectionsLite(db, projectId)) ?? [];
-  const [notesRes, sessRes, radarRes, evRes, attRes] = await db.batch([
+  const [notesRes, sessRes, radarRes, evRes, attRes, msRes] = await db.batch([
     db.prepare('SELECT id, author, kind, content, created_at FROM notes WHERE project_id = ? ORDER BY created_at DESC LIMIT 50').bind(projectId),
     db
       .prepare('SELECT id, client, goal, started_at, ended_at, summary, decisions, open_questions FROM reading_sessions WHERE project_id = ? ORDER BY started_at DESC LIMIT 5')
@@ -1002,6 +1146,12 @@ export async function getProjectState(db: D1Database, projectId: string) {
     db.prepare('SELECT count(*) AS n FROM external_radar_items WHERE project_id = ? OR project_id IS NULL').bind(projectId),
     db.prepare('SELECT section_key, status, count(*) AS n FROM evidence_items WHERE project_id = ? GROUP BY section_key, status').bind(projectId),
     db.prepare('SELECT count(*) AS n FROM project_attachments WHERE project_id = ?').bind(projectId),
+    db
+      .prepare(
+        `SELECT id, version, status, warnings, content_json, created_at, reviewed_at
+         FROM project_artifacts WHERE project_id = ? AND kind = 'manuscript' ORDER BY version DESC LIMIT 20`,
+      )
+      .bind(projectId),
   ]);
 
   const evRows = (evRes?.results ?? []) as { section_key: string | null; status: string; n: number }[];
@@ -1087,6 +1237,39 @@ export async function getProjectState(db: D1Database, projectId: string) {
     });
   }
 
+  const msRows = (msRes?.results ?? []) as {
+    id: string;
+    version: number;
+    status: ArtifactStatus;
+    warnings: string;
+    content_json: string;
+    created_at: string;
+    reviewed_at: string | null;
+  }[];
+  const manuscriptExports = msRows.map((m) => {
+    const cj = parseJson<Record<string, unknown>>(m.content_json, {});
+    const cm = (cj.citation_mode ?? {}) as Record<string, unknown>;
+    return {
+      id: m.id,
+      version: m.version,
+      status: m.status,
+      created_at: m.created_at,
+      reviewed_at: m.reviewed_at,
+      word_count: typeof cj.word_count === 'number' ? cj.word_count : null,
+      footnote_count: typeof cj.footnote_count === 'number' ? cj.footnote_count : 0,
+      bibliography_count: typeof cj.bibliography_count === 'number' ? cj.bibliography_count : 0,
+      citation_mode: typeof cm.mode === 'string' ? cm.mode : null,
+      citation_label: typeof cm.label === 'string' ? cm.label : null,
+      has_docx: Boolean(cj.docx_r2_key),
+      docx_size: typeof cj.docx_size === 'number' ? cj.docx_size : null,
+      warnings: parseJson<string[]>(m.warnings, []),
+      download_urls: {
+        docx: `/api/projects/${projectId}/exports/${m.id}/file?format=docx`,
+        md: `/api/projects/${projectId}/exports/${m.id}/file?format=md`,
+      },
+    };
+  });
+
   return {
     project: { ...project, stage_label: PROJECT_STAGE_LABELS[project.current_stage] },
     target_journals: targetJournals,
@@ -1094,6 +1277,7 @@ export async function getProjectState(db: D1Database, projectId: string) {
     artifacts,
     evidence_summary: evidenceSummary,
     section_progress: sectionProgress,
+    manuscript_exports: manuscriptExports,
     next_step: nextStepText(byKind, outlineSecs, evidenceSummary),
     project_notes: notesRes?.results ?? [],
     recent_sessions: sessRes?.results ?? [],

@@ -241,7 +241,7 @@ check(tok.token?.startsWith('em_'), '创建静态令牌');
 const list = await mcp(tok.token, 'tools/list', {});
 const names = (list.json.result?.tools ?? []).map((t) => t.name);
 check(
-  names.length === 41 &&
+  names.length === 44 &&
     [
       'create_writing_project',
       'get_project_state',
@@ -256,6 +256,9 @@ check(
       'delete_evidence',
       'get_project_attachment',
       'get_section_brief',
+      'update_project_metadata',
+      'lint_manuscript',
+      'assemble_manuscript',
     ].every((n) => names.includes(n)),
   `tools/list（${names.length}）: ${names.join(', ')}`,
   list.json,
@@ -263,7 +266,10 @@ check(
 const promptList = await mcp(tok.token, 'prompts/list', {});
 const promptNames = (promptList.json.result?.prompts ?? []).map((p) => p.name);
 check(
-  promptNames.length === 5 && ['literature-dialogue', 'de-ai-polisher', 'topic-ideation', 'structure-planner'].every((n) => promptNames.includes(n)),
+  promptNames.length === 6 &&
+    ['literature-dialogue', 'de-ai-polisher', 'topic-ideation', 'structure-planner', 'mock-reviewer'].every((n) =>
+      promptNames.includes(n),
+    ),
   `prompts/list（${promptNames.length}）: ${promptNames.join(', ')}`,
   promptList.json,
 );
@@ -708,6 +714,124 @@ check(apvSec1.status === 'approved' && apvSec1.next_step?.includes('s2_mech'), '
 
 const restEv = await api('GET', `/api/projects/${wpId}/evidence`);
 check(restEv.status === 200 && restEv.json?.counts?.total === 2, 'REST GET /api/projects/:id/evidence', restEv.json);
+
+console.log('— P4-C 论文产线（S7 全稿体检与模拟审稿 → S8 Markdown & Word .docx 导出）');
+const rGuide = await call(tok.token, 'get_reading_guide', { stage: 'project_review' });
+check(rGuide.json.result?.content?.[0]?.text?.includes('assemble_manuscript'), 'get_reading_guide("project_review")');
+
+// 补齐第 2、3 节并认可，再写入中英文题要元数据
+for (const [secKey, heading, text] of [
+  ['s2_mech', '二、理论机制', '执政联盟内部偏好分化通过安全认知边界调节制度约束与对冲强度 [[E1, E2]]。'],
+  ['s3_conc', '三、结论', '本研究将国内联盟分化引入中等强国对冲理论，拓展了体系压力传导的微观机制边界 [[E1]]。'],
+]) {
+  const dr = toolJson(
+    await call(tok.token, 'save_project_artifact', {
+      project_id: wpId,
+      kind: 'section_draft',
+      section_key: secKey,
+      content_md: text,
+      content_json: { heading },
+      model: 'smoke-model',
+      session_id: ss.session_id,
+    }),
+  );
+  await call(tok.token, 'review_project_artifact', {
+    artifact_id: dr.artifact_id,
+    decision: 'approve',
+    user_confirmation: `${secKey} 审阅通过`,
+    model: 'smoke-model',
+  });
+}
+
+const upMeta = toolJson(
+  await call(tok.token, 'update_project_metadata', {
+    project_id: wpId,
+    title: '联盟分化与中等强国战略对冲的国内根源',
+    author: '冒烟测试作者',
+    affiliation: '国际关系研究所',
+    fund_note: '国家社科基金测试项目（26CS001）',
+    abstract_zh:
+      '在大国战略竞争加剧的背景下，体系位置相近的中等强国为何在防务合作与经济嵌入之间呈现出差异化的战略对冲组合？既有研究侧重体系压力的线性传导，未能充分揭示国内执政联盟结构如何筛选外部安全信号。本文提出国内联盟分化与安全认知边界共同塑造国家双轨对冲强度的微观因果机制，并结合区域数据进行检验，拓展了战略对冲理论的国内政治微观基础。',
+    keywords_zh: ['战略对冲', '中等强国', '联盟分化', '安全认知'],
+    title_en: 'Coalition Cleavages and Domestic Roots of Middle-Power Strategic Hedging',
+    abstract_en:
+      'Why do middle powers facing comparable systemic pressures adopt divergent hedging strategies? This study highlights how domestic coalition cleavages filter external systemic pressures and shape dual-track hedging intensity.',
+    keywords_en: ['strategic hedging', 'middle powers', 'coalition cleavages'],
+    model: 'smoke-model',
+  }),
+);
+check(upMeta.keywords_zh?.length === 4, 'update_project_metadata 写入封面与中英文题要', upMeta);
+
+const lintRes = toolJson(await call(tok.token, 'lint_manuscript', { project_id: wpId }));
+check(lintRes.passed === true && lintRes.ready_for_export === true && lintRes.blocker_count === 0, 'lint_manuscript 全稿确定性体检通过', lintRes);
+
+const mockPrompt = await mcp(tok.token, 'prompts/get', { name: 'mock-reviewer', arguments: { project_id: wpId } });
+check(mockPrompt.json?.result?.messages?.[0]?.content?.text?.includes('lint_manuscript'), 'MCP Prompt mock-reviewer');
+
+const savedRev = toolJson(
+  await call(tok.token, 'save_project_artifact', {
+    project_id: wpId,
+    kind: 'review_report',
+    content_md: '# 统稿与模拟审稿报告\n\n机制清晰，引证核验无误，建议定稿导出。',
+    content_json: {
+      target_journal: '世界经济与政治',
+      verdict: 'ready',
+      overall_assessment: '研究谜题明确，引注全部经库内页码核验，符合期刊体例。',
+      major_comments: [],
+      minor_comments: [],
+    },
+    model: 'smoke-model',
+    session_id: ss.session_id,
+  }),
+);
+check(savedRev.artifact_id, 'save_project_artifact(review_report)', savedRev);
+await call(tok.token, 'review_project_artifact', {
+  artifact_id: savedRev.artifact_id,
+  decision: 'approve',
+  user_confirmation: '统稿审查通过，导出 Word 与 Markdown',
+  model: 'smoke-model',
+});
+
+const assembled = toolJson(
+  await call(tok.token, 'assemble_manuscript', {
+    project_id: wpId,
+    citation_style: 'auto',
+    model: 'smoke-model',
+    session_id: ss.session_id,
+  }),
+);
+check(
+  assembled.artifact_id &&
+    assembled.summary?.footnote_count >= 3 &&
+    assembled.summary?.docx_size > 2000 &&
+    assembled.content_md?.includes('[^1]:') &&
+    assembled.content_md?.includes('第45页'),
+  'assemble_manuscript 拼装全文页下注并生成 Word .docx',
+  assembled,
+);
+
+const restLint = await api('GET', `/api/projects/${wpId}/lint`);
+check(restLint.status === 200 && restLint.json?.passed === true, 'REST GET /api/projects/:id/lint');
+
+const docxResp = await fetch(`${BASE}/api/projects/${wpId}/exports/${assembled.artifact_id}/file?format=docx`, {
+  headers: { cookie },
+});
+const docxBuf = new Uint8Array(await docxResp.arrayBuffer());
+check(
+  docxResp.status === 200 &&
+    docxResp.headers.get('content-disposition')?.startsWith('attachment;') &&
+    docxResp.headers.get('x-content-type-options') === 'nosniff' &&
+    docxBuf[0] === 0x50 &&
+    docxBuf[1] === 0x4b,
+  'REST 下载 .docx（PKZIP 魔数校验 + 强制 attachment 安全响应头）',
+);
+
+const mdResp = await fetch(`${BASE}/api/projects/${wpId}/exports/${assembled.artifact_id}/file?format=md`, {
+  headers: { cookie },
+});
+const mdText = await mdResp.text();
+check(mdResp.status === 200 && mdText.includes('【内容提要】') && mdText.includes('[^1]:'), 'REST 下载 .md 成稿全文');
+
 check((await api('PATCH', `/api/projects/${wpId}`, { status: 'archived' })).status === 200, 'REST PATCH 归档冒烟项目');
 
 const es = toolJson(await call(tok.token, 'end_session', { session_id: ss.session_id, summary: '测试完成', open_questions: '下一步读第二批论文' }));

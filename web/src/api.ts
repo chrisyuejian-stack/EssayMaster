@@ -15,7 +15,7 @@ export const setUnauthorizedHandler = (fn: () => void) => {
 };
 
 async function request<T>(method: string, path: string, body?: unknown, init: RequestInit = {}): Promise<T> {
-  const isRaw = body instanceof Blob || body instanceof ArrayBuffer;
+  const isRaw = body instanceof Blob || body instanceof ArrayBuffer || body instanceof FormData;
   const res = await fetch(`/api${path}`, {
     method,
     credentials: 'same-origin',
@@ -414,3 +414,235 @@ export interface JournalComparisonResult {
   focus: { section_type: string | null; section_label: string | null; rhetorical_move: string | null };
   journals: JournalComparisonItem[];
 }
+
+export interface WritingProjectListItem {
+  id: string;
+  title: string;
+  direction: string;
+  target_journal_ids: string[];
+  target_journals: string[];
+  current_stage: string;
+  stage_label: string;
+  status: 'active' | 'paused' | 'done' | 'archived';
+  artifact_count: number;
+  pending_review_count: number;
+  updated_at: string;
+  created_at: string;
+}
+
+export interface ProjectArtifactVersionSummary {
+  id: string;
+  version: number;
+  status: string;
+  client: string | null;
+  model: string | null;
+  created_at: string;
+  review_note: string | null;
+}
+
+export interface ProjectArtifactFull {
+  id: string;
+  project_id: string;
+  kind: string;
+  section_key: string | null;
+  version: number;
+  status: string;
+  warnings: string[];
+  gate_override_reason: string | null;
+  review_note: string | null;
+  reviewed_by: string | null;
+  created_by: 'user' | 'ai';
+  client: string | null;
+  model: string | null;
+  created_at: string;
+  updated_at: string;
+  reviewed_at: string | null;
+  content_md: string;
+  content_json: Record<string, unknown>;
+}
+
+export interface ManuscriptExportItem {
+  id: string;
+  version: number;
+  status: string;
+  created_at: string;
+  reviewed_at: string | null;
+  word_count: number | null;
+  footnote_count: number;
+  bibliography_count: number;
+  citation_mode: string | null;
+  citation_label: string | null;
+  has_docx: boolean;
+  docx_size: number | null;
+  warnings: string[];
+  download_urls: {
+    docx: string;
+    md: string;
+  };
+}
+
+export interface ProjectStateResponse {
+  project: {
+    id: string;
+    title: string;
+    direction: string;
+    target_journal_ids: string[];
+    current_stage: string;
+    stage_label: string;
+    status: 'active' | 'paused' | 'done' | 'archived';
+    abstract_zh: string | null;
+    title_en: string | null;
+    abstract_en: string | null;
+    keywords_zh: string[];
+    keywords_en: string[];
+    author: string | null;
+    affiliation: string | null;
+    fund_note: string | null;
+    created_at: string;
+    updated_at: string;
+  };
+  target_journals: {
+    id: string;
+    name: string;
+    role: string;
+    tier: string;
+    paper_count: number;
+    card_count: number;
+    profile: { version: number; review_status: string; summary: string | null } | null;
+    warning: string | null;
+  }[];
+  gates: {
+    kind: string;
+    label: string;
+    open: boolean;
+    requires: { kind: string; label: string; need: string } | null;
+    blocking_reason: string | null;
+    stale: boolean;
+  }[];
+  artifacts: {
+    kind: string;
+    label: string;
+    effective: { id: string; version: number; status: string; warnings: string[]; gate_override_reason: string | null } | null;
+    versions: ProjectArtifactVersionSummary[];
+  }[];
+  evidence_summary: {
+    total: number;
+    verified: number;
+    unverified_external: number;
+    needs_user: number;
+    attachment_count: number;
+  };
+  section_progress: {
+    section_key: string;
+    heading: string;
+    word_budget: number | null;
+    in_current_outline: boolean;
+    evidence_usable_count: number;
+    evidence_gap_count: number;
+    effective: { id: string; version: number; status: string; warnings: string[]; stale: boolean } | null;
+    versions: ProjectArtifactVersionSummary[];
+  }[];
+  manuscript_exports?: ManuscriptExportItem[];
+  next_step: string;
+  project_notes: { id: string; author: string; kind: string; content: string; created_at: string }[];
+  radar_item_count: number;
+}
+
+export interface EvidenceItem {
+  id: string;
+  code: string;
+  placeholder: string;
+  kind: string;
+  kind_label: string;
+  section_key: string | null;
+  slot_hint: string | null;
+  paper_id: string | null;
+  paper_title?: string | null;
+  pdf_page: number | null;
+  printed_page: string | null;
+  exact_quote_verified: boolean;
+  claim_or_summary: string;
+  excerpt: string | null;
+  source_citation: string | null;
+  attachment_id: string | null;
+  status: string;
+  status_label: string;
+  warnings: string[];
+  note: string | null;
+  updated_at: string;
+}
+
+export interface EvidenceListResponse {
+  total: number;
+  counts: { verified: number; unverified_external: number; needs_user: number };
+  items: EvidenceItem[];
+  gaps: EvidenceItem[];
+}
+
+export interface ProjectAttachmentItem {
+  id: string;
+  filename: string;
+  mime_type: string;
+  file_size: number;
+  kind: string;
+  kind_label: string;
+  description: string | null;
+  has_r2_file: boolean;
+  meta: Record<string, unknown>;
+  preview: string | null;
+  created_at: string;
+}
+
+export interface ManuscriptLintResponse {
+  passed: boolean;
+  ready_for_export: boolean;
+  blocker_count: number;
+  warning_count: number;
+  info_count: number;
+  metrics: {
+    total_body_words: number;
+    abstract_zh_words: number;
+    abstract_en_words: number;
+    target_word_budget: number | null;
+    section_count: number;
+    approved_section_count: number;
+    draft_section_count: number;
+    missing_section_count: number;
+    cited_evidence_count: number;
+    verified_cited_count: number;
+    external_cited_count: number;
+    open_gap_count: number;
+  };
+  citation_mode: {
+    mode: string;
+    label: string;
+    uses_footnotes: boolean;
+    includes_bibliography: boolean;
+    reason: string;
+  };
+  section_breakdown: {
+    section_key: string;
+    heading: string;
+    status: 'approved' | 'draft' | 'missing';
+    version: number | null;
+    stale: boolean;
+    word_count: number;
+    word_budget: number;
+    deviation_pct: number | null;
+    cited_codes: string[];
+  }[];
+  term_consistency: {
+    variant_conflicts: { variants: { term: string; count: number; sections: string[] }[]; note: string }[];
+    core_concepts: { concept: string; count: number; sections: string[]; missing: boolean }[];
+  };
+  issues: {
+    severity: 'blocker' | 'warning' | 'info';
+    category: string;
+    code: string;
+    section_key: string | null;
+    message: string;
+    suggestion?: string;
+  }[];
+  report_md: string;
+}
+

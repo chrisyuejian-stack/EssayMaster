@@ -116,7 +116,7 @@ export const ARTIFACT_KINDS = [
   'manuscript',
 ] as const;
 export type ArtifactKind = (typeof ARTIFACT_KINDS)[number];
-/** 当前已开放写入的产物类型（P4-A S0–S4 + P4-B S6 section_draft）。 */
+/** 当前已开放通过 save_project_artifact 写入的产物类型（S0–S7；S8 manuscript 由 assemble_manuscript 专门生成）。 */
 export const P4A_ARTIFACT_KINDS = ['brief', 'landscape', 'topic_candidates', 'topic_card', 'argument', 'outline'] as const;
 export type P4AArtifactKind = (typeof P4A_ARTIFACT_KINDS)[number];
 export const WRITABLE_ARTIFACT_KINDS = [
@@ -127,6 +127,7 @@ export const WRITABLE_ARTIFACT_KINDS = [
   'argument',
   'outline',
   'section_draft',
+  'review_report',
 ] as const;
 export type WritableArtifactKind = (typeof WRITABLE_ARTIFACT_KINDS)[number];
 export const ARTIFACT_KIND_LABELS: Record<ArtifactKind, string> = {
@@ -170,6 +171,25 @@ export const ARTIFACT_GATES: Partial<Record<ArtifactKind, { kind: ArtifactKind; 
   argument: { kind: 'topic_card', need: 'approved' },
   outline: { kind: 'argument', need: 'approved' },
   section_draft: { kind: 'outline', need: 'approved' },
+  review_report: { kind: 'section_draft', need: 'approved' },
+  manuscript: { kind: 'review_report', need: 'approved' },
+};
+
+export const CITATION_EXPORT_STYLES = [
+  'auto',
+  'cssci_footnote',
+  'cssci_footnote_with_bib',
+  'ssci_footnote',
+  'author_year',
+] as const;
+export type CitationExportStyle = (typeof CITATION_EXPORT_STYLES)[number];
+export type ConcreteCitationMode = Exclude<CitationExportStyle, 'auto'>;
+export const CITATION_EXPORT_STYLE_LABELS: Record<CitationExportStyle, string> = {
+  auto: '按主投期刊自动匹配',
+  cssci_footnote: '中文 CSSCI 通行页下注（《世界经济与政治》/《中国社会科学》体例，无文末参考文献）',
+  cssci_footnote_with_bib: '中文 CSSCI 页下注 + 文末参考文献表',
+  ssci_footnote: '英文 Chicago / SSCI 页下注 + Bibliography',
+  author_year: '文内括号（作者，年份：页码）+ 文末参考文献表',
 };
 
 export const EVIDENCE_KINDS = [
