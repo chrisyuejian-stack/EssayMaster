@@ -426,6 +426,12 @@ export async function fixPaperMetaWithDeepSeek(
 // 2. 全文深度初筛分拣（Triage + 受控词表打标 + 候选词条提议）
 // ---------------------------------------------------------------------------
 
+const facetSchema = z.preprocess((v) => (v === 'method' ? 'methodology' : v), z.enum(FACETS));
+const sectionTypeSchema = z.preprocess(
+  (v) => (typeof v === 'string' && (SECTION_TYPES as readonly string[]).includes(v) ? v : undefined),
+  z.enum(SECTION_TYPES).optional(),
+);
+
 const aiTriageResponseSchema = z.object({
   core_question: z.string().trim().min(1).max(20000),
   core_argument: z.string().trim().min(1).max(20000),
@@ -436,7 +442,7 @@ const aiTriageResponseSchema = z.object({
     .array(
       z.object({
         heading: z.string().trim().min(1).max(200),
-        section_type: z.enum(SECTION_TYPES).optional(),
+        section_type: sectionTypeSchema,
         pdf_page_start: z.number().int().min(1),
         pdf_page_end: z.number().int().min(1),
       }),
@@ -446,7 +452,7 @@ const aiTriageResponseSchema = z.object({
   tags: z
     .array(
       z.object({
-        facet: z.enum(FACETS),
+        facet: facetSchema,
         name: z.string().trim().min(1).max(60),
       }),
     )
@@ -455,7 +461,7 @@ const aiTriageResponseSchema = z.object({
   proposed_terms: z
     .array(
       z.object({
-        facet: z.enum(FACETS),
+        facet: facetSchema,
         name: z.string().trim().min(1).max(60),
         description: z.string().trim().max(500).nullable().optional(),
         aliases: z.array(z.string().trim().min(1).max(60)).max(10).default([]),
@@ -521,10 +527,10 @@ export async function triagePaperWithDeepSeek(
    - section_type 只能从以下枚举中选取：${SECTION_TYPES.join(' | ')}。
    - pdf_page_start 与 pdf_page_end 必须是 **PDF 页码**（取值范围 1 ~ ${paper.page_count}，不是印刷页码！相邻章节同页交接时页码可重叠）。
 7. **tags（受控词表打标）**：
-   - 只能从下方【启用受控词表】中精确选择已存在的词条名称：
+   - facet 只能取：${FACETS.join(' | ')}；name 只能从下方【启用受控词表】中精确选择已存在的词条名称：
      - subfield（子领域）：必选 1~2 个；
      - paradigm（理论流派）：0~2 个（仅当作者明确依托或核心对话该流派时才打，不硬套）；
-     - method（研究方法）：必选 1~2 个；
+     - methodology（研究方法）：必选 1~2 个；
      - rhetorical_move（修辞动作）：选出本文在引言/综述/机制论证中最值得示范的 1~3 个修辞动作（可选）；
      - region（区域国别）、topic（议题）：若现有启用词表中有贴切词条则选。
 8. **proposed_terms（提议新增受控词条，最多 3 个）**：
@@ -548,8 +554,8 @@ export async function triagePaperWithDeepSeek(
   "tags": [
     { "facet": "subfield", "name": "国际政治经济学" },
     { "facet": "subfield", "name": "科技与国际关系" },
-    { "facet": "method", "name": "比较案例" },
-    { "facet": "method", "name": "过程追踪" }
+    { "facet": "methodology", "name": "比较案例" },
+    { "facet": "methodology", "name": "过程追踪" }
   ],
   "proposed_terms": [
     { "facet": "topic", "name": "大国技术竞争", "description": "围绕关键新兴技术标准、供应链与创新主导权的国家间战略博弈", "aliases": ["科技竞争", "技术博弈"] }
