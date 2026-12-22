@@ -1017,7 +1017,10 @@ function StyleCardsTab({
             <button
               class="primary"
               onClick={async () => {
-                await api.post(`/papers/${paper.id}/style-cards/approve-all`, {});
+                const r = await api.post<{ approved: number; skipped: number }>(`/papers/${paper.id}/style-cards/approve-all`, {});
+                if (r.skipped > 0) {
+                  setWarnNotice([`已认可 ${r.approved} 张草稿；另有 ${r.skipped} 张因校验警告未纳入批量认可，请逐张核对后再认可。`]);
+                }
                 reload();
               }}
             >
@@ -1111,6 +1114,17 @@ function StyleCardsTab({
             </div>
           )}
 
+          {(card.validation_warnings ?? []).length > 0 && (
+            <div class="notice small" style={{ marginTop: '8px' }}>
+              <strong>校验提示（批量认可将跳过）：</strong>
+              <ul style={{ margin: '4px 0 0', paddingLeft: '18px' }}>
+                {card.validation_warnings.map((w, i) => (
+                  <li key={i}>{w}</li>
+                ))}
+              </ul>
+            </div>
+          )}
+
           <div class="row small" style={{ marginTop: '10px' }}>
             {card.review_status !== 'approved' && (
               <button class="primary" onClick={() => review(card.id, 'approved')}>
@@ -1176,13 +1190,18 @@ function PagesTab({
     setReextracting(true);
     setReMsg('准备重提取…');
     try {
-      await reextractAndRepairPaper(paper.id, {
+      const r = await reextractAndRepairPaper(paper.id, {
         autoOcr: false,
         fixMetaWithAi: false,
         preserveOffset: paper.printed_page_offset !== null,
+        printedPageOffset: paper.printed_page_offset,
         onStep: (s) => setReMsg(s),
       });
-      setReMsg('正文与页下注已重新提取');
+      setReMsg(
+        r.style_cards_stale
+          ? `正文与页下注已重新提取；${r.style_cards_stale} 张文法卡片原文已失配，已退回草稿`
+          : '正文与页下注已重新提取',
+      );
       pages.reload();
       reloadDossier();
     } catch (e) {
@@ -1368,11 +1387,16 @@ function BibTab({ paper, reload }: { paper: Paper; reload: () => void }) {
             onClick={async () => {
               setBusy(true);
               try {
-                await reextractAndRepairPaper(paper.id, {
+                const r = await reextractAndRepairPaper(paper.id, {
                   fixMetaWithAi: Boolean(aiStatus.data?.configured),
+                  printedPageOffset: paper.printed_page_offset,
                   onStep: (s) => setMsg(s),
                 });
-                setMsg('重提取与题录修复完成');
+                setMsg(
+                  r.style_cards_stale
+                    ? `重提取与题录修复完成；${r.style_cards_stale} 张文法卡片原文已失配，已退回草稿`
+                    : '重提取与题录修复完成',
+                );
                 reload();
               } catch (e) {
                 setMsg(e instanceof ApiError ? `失败：${e.body.error}` : String(e));

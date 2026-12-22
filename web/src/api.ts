@@ -299,6 +299,7 @@ export interface StyleCard {
   client: string | null;
   model: string | null;
   review_status: string;
+  validation_warnings: string[];
   created_at: string;
   updated_at: string;
   reviewed_at: string | null;

@@ -97,12 +97,14 @@ export function Papers({ query }: { query: URLSearchParams }) {
             autoOcr: false,
             fixMetaWithAi: false,
             preserveOffset: p.printed_page_offset !== null,
+            printedPageOffset: p.printed_page_offset,
             onStep: updateStep,
           });
         } else if (mode === 'repair') {
           await reextractAndRepairPaper(p.id, {
             autoOcr: false,
             fixMetaWithAi: aiReady,
+            printedPageOffset: p.printed_page_offset,
             onStep: updateStep,
           });
         } else {

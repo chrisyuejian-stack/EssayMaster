@@ -2,6 +2,8 @@ import type { PageRow } from '../db/papers';
 
 export type PageExcerptSource = Pick<PageRow, 'pdf_page' | 'body_text' | 'footnote_text'>;
 
+export type ExcerptSourceType = 'body' | 'footnote';
+
 export type ExcerptCheckResult =
   | {
       ok: true;
@@ -13,6 +15,9 @@ export type ExcerptCheckResult =
       ok: false;
       code: 'page_out_of_range' | 'excerpt_too_short' | 'ellipsis_elision' | 'excerpt_not_found';
       reason: string;
+      found_pdf_page?: number;
+      found_in?: ExcerptSourceType;
+      nearest_snippet?: string;
     };
 
 /** 全角英数字转半角。 */
@@ -108,11 +113,89 @@ export function verifyExcerptOnPages(
     };
   }
 
+  const elsewhere = findExcerptElsewhere(normExcerpt, pages, pageNum);
+  if (elsewhere) {
+    const where = elsewhere.found_in === 'footnote' ? '页下注' : '正文';
+    return {
+      ok: false,
+      code: 'excerpt_not_found',
+      reason: `original_excerpt 未能在 PDF 第 ${pageNum} 页（及相邻页）匹配，但在第 ${elsewhere.found_pdf_page} 页${where}中找到相同原句。请将 excerpt_pdf_page 改为 ${elsewhere.found_pdf_page} 后重试。`,
+      found_pdf_page: elsewhere.found_pdf_page,
+      found_in: elsewhere.found_in,
+    };
+  }
+
+  const nearest = nearestPageSnippet(excerpt, pages.find((p) => p.pdf_page === pageNum) ?? pages.find((p) => p.pdf_page === pageNum - 1) ?? pages[0]);
   return {
     ok: false,
     code: 'excerpt_not_found',
-    reason: `original_excerpt 未能在 PDF 第 ${pageNum} 页（及相邻页）的正文或页下注中逐字匹配。请先调用 read_paper_pages 读取对应页，复制真实连续原句。`,
+    reason: nearest
+      ? `original_excerpt 未能在 PDF 第 ${pageNum} 页（及相邻页）的正文或页下注中逐字匹配。目标页最接近的原文片段：「${nearest}」。请对照该片段复制真实连续原句。`
+      : `original_excerpt 未能在 PDF 第 ${pageNum} 页（及相邻页）的正文或页下注中逐字匹配。请先调用 read_paper_pages 读取对应页，复制真实连续原句。`,
+    ...(nearest ? { nearest_snippet: nearest } : {}),
   };
+}
+
+function findExcerptElsewhere(
+  normExcerpt: string,
+  pages: PageExcerptSource[],
+  requestedPage: number,
+): { found_pdf_page: number; found_in: ExcerptSourceType } | null {
+  for (const p of pages) {
+    if (Math.abs(p.pdf_page - requestedPage) <= 1) continue;
+    const body = normalizeForExcerptMatch(p.body_text ?? '');
+    const fn = normalizeForExcerptMatch(p.footnote_text ?? '');
+    if (body.includes(normExcerpt)) return { found_pdf_page: p.pdf_page, found_in: 'body' };
+    if (fn.includes(normExcerpt)) return { found_pdf_page: p.pdf_page, found_in: 'footnote' };
+    if ((body + fn).includes(normExcerpt)) return { found_pdf_page: p.pdf_page, found_in: 'body' };
+  }
+  return null;
+}
+
+function longestContainedSlice(needle: string, haystack: string): { slice: string; index: number } | null {
+  const src = needle.trim();
+  if (src.length < 4 || !haystack) return null;
+  let best: { slice: string; index: number } | null = null;
+  let lo = 4;
+  let hi = src.length;
+  while (lo <= hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    let found: { slice: string; index: number } | null = null;
+    for (let i = 0; i + mid <= src.length; i++) {
+      const sub = src.slice(i, i + mid);
+      const idx = haystack.indexOf(sub);
+      if (idx >= 0) {
+        found = { slice: sub, index: idx };
+        break;
+      }
+    }
+    if (found) {
+      best = found;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return best;
+}
+
+function clipSnippet(text: string, index: number, matchLen: number, radius = 36): string {
+  const s = Math.max(0, index - radius);
+  const e = Math.min(text.length, index + matchLen + radius);
+  return `${s > 0 ? '…' : ''}${text.slice(s, e)}${e < text.length ? '…' : ''}`;
+}
+
+function nearestPageSnippet(excerpt: string, page: PageExcerptSource | undefined): string | undefined {
+  if (!page) return undefined;
+  const body = page.body_text ?? '';
+  const fn = page.footnote_text ?? '';
+  const bodyHit = longestContainedSlice(excerpt, body);
+  const fnHit = longestContainedSlice(excerpt, fn);
+  const pick =
+    bodyHit && fnHit ? (bodyHit.slice.length >= fnHit.slice.length ? { hit: bodyHit, text: body } : { hit: fnHit, text: fn }) : bodyHit ? { hit: bodyHit, text: body } : fnHit ? { hit: fnHit, text: fn } : null;
+  if (pick) return clipSnippet(pick.text, pick.hit.index, pick.hit.slice.length);
+  const fallback = (body || fn).trim();
+  return fallback ? `${fallback.slice(0, 80)}${fallback.length > 80 ? '…' : ''}` : undefined;
 }
 
 export interface SkeletonValidationResult {

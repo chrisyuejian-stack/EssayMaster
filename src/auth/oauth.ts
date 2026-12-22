@@ -100,19 +100,146 @@ interface RawOAuthClient {
   token_endpoint_auth_method: 'none' | 'client_secret_post' | 'client_secret_basic';
 }
 
-function isSafeCimdUrl(id: string): boolean {
+const CIMD_MAX_BYTES = 32 * 1024;
+const CIMD_TIMEOUT_MS = 5000;
+const DCR_MAX_CLIENTS = 200;
+const DCR_RATE_MAX = 10;
+const DCR_RATE_WINDOW_MIN = 15;
+const DCR_STALE_DAYS = 90;
+
+function parseIpv4(host: string): [number, number, number, number] | null {
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (!m) return null;
+  const oct = m.slice(1).map(Number) as [number, number, number, number];
+  if (oct.some((n) => n > 255)) return null;
+  return oct;
+}
+
+function isBlockedIpv4(oct: [number, number, number, number]): boolean {
+  const [a, b] = oct;
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  if (a >= 224) return true;
+  return false;
+}
+
+function expandIpv6(host: string): number[] | null {
+  const raw = host.toLowerCase();
+  if (!raw.includes(':')) return null;
+  let head = raw;
+  let mappedV4: [number, number, number, number] | null = null;
+  const dotted = /^(.*:)(\d{1,3}(?:\.\d{1,3}){3})$/.exec(raw);
+  if (dotted) {
+    mappedV4 = parseIpv4(dotted[2]!);
+    if (!mappedV4) return null;
+    head = dotted[1]!.slice(0, -1);
+  }
+  const halves = head.split('::');
+  if (halves.length > 2) return null;
+  const parseSide = (s: string): number[] | null => {
+    if (!s) return [];
+    const parts = s.split(':');
+    const out: number[] = [];
+    for (const p of parts) {
+      if (!/^[0-9a-f]{1,4}$/.test(p)) return null;
+      out.push(parseInt(p, 16));
+    }
+    return out;
+  };
+  const left = parseSide(halves[0] ?? '');
+  const right = halves.length === 2 ? parseSide(halves[1] ?? '') : [];
+  if (!left || !right) return null;
+  const mappedSlots = mappedV4 ? 2 : 0;
+  const filled = left.length + right.length + mappedSlots;
+  if (halves.length === 1 && filled !== 8) return null;
+  if (halves.length === 2 && filled > 8) return null;
+  const mid = halves.length === 2 ? Array(8 - filled).fill(0) : [];
+  const hextets = [...left, ...mid, ...right];
+  if (mappedV4) hextets.push((mappedV4[0] << 8) | mappedV4[1], (mappedV4[2] << 8) | mappedV4[3]);
+  return hextets.length === 8 ? hextets : null;
+}
+
+function ipv4FromMapped(hextets: number[]): [number, number, number, number] | null {
+  const isMapped =
+    hextets[0] === 0 &&
+    hextets[1] === 0 &&
+    hextets[2] === 0 &&
+    hextets[3] === 0 &&
+    hextets[4] === 0 &&
+    hextets[5] === 0xffff;
+  if (!isMapped) return null;
+  return [hextets[6]! >> 8, hextets[6]! & 0xff, hextets[7]! >> 8, hextets[7]! & 0xff];
+}
+
+function isBlockedIpv6(host: string): boolean {
+  const hextets = expandIpv6(host);
+  if (!hextets) return true;
+  if (hextets.every((h) => h === 0)) return true;
+  if (hextets.slice(0, 7).every((h) => h === 0) && hextets[7] === 1) return true;
+  const mapped = ipv4FromMapped(hextets);
+  if (mapped) return isBlockedIpv4(mapped);
+  const first = hextets[0]!;
+  if ((first & 0xfe00) === 0xfc00) return true; // fc00::/7 unique local
+  if ((first & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
+  return false;
+}
+
+function isBlockedCimdHost(hostname: string): boolean {
+  const h = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (!h || h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.local') || h.endsWith('.internal')) return true;
+  const v4 = parseIpv4(h);
+  if (v4) return isBlockedIpv4(v4);
+  if (h.includes(':')) return isBlockedIpv6(h);
+  return false;
+}
+
+/** CIMD client_id 必须是默认 443 端口的公网 HTTPS URL，且不得指向回环/私网/链路本地地址。 */
+export function isSafeCimdUrl(id: string): boolean {
   try {
     const u = new URL(id);
-    if (u.protocol !== 'https:' || u.hash || !u.pathname || u.pathname === '/') return false;
-    const h = u.hostname.toLowerCase();
-    if (h === 'localhost' || h.endsWith('.local') || h === '127.0.0.1' || h === '0.0.0.0' || h.startsWith('10.') || h.startsWith('192.168.')) {
-      return false;
-    }
-    if (/^172\.(1[6-9]|2\d|3[01])\./.test(h) || h.startsWith('169.254.')) return false;
-    return true;
+    if (u.protocol !== 'https:' || u.hash || u.username || u.password) return false;
+    if (u.port && u.port !== '443') return false;
+    if (!u.pathname || u.pathname === '/') return false;
+    return !isBlockedCimdHost(u.hostname);
   } catch {
     return false;
   }
+}
+
+async function readCappedText(res: Response, maxBytes: number): Promise<string | null> {
+  const declared = Number(res.headers.get('content-length') ?? '');
+  if (Number.isFinite(declared) && declared > maxBytes) return null;
+  if (!res.body) {
+    const text = await res.text();
+    return new TextEncoder().encode(text).byteLength > maxBytes ? null : text;
+  }
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel();
+        return null;
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder().decode(merged);
 }
 
 /** 解析客户端：优先查 D1 动态注册表；若 client_id 为 HTTPS URL 则按 MCP CIMD 规范抓取客户端元数据文档。 */
@@ -129,21 +256,28 @@ async function resolveClient(db: D1Database, clientId: string): Promise<Resolved
   }
 
   if (!clientId.startsWith('https://') || !isSafeCimdUrl(clientId)) return null;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), CIMD_TIMEOUT_MS);
   try {
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 5000);
     const res = await fetch(clientId, {
       headers: { accept: 'application/json' },
       signal: ctrl.signal,
+      redirect: 'error',
     });
-    clearTimeout(timer);
     if (!res.ok) return null;
-    const doc = (await res.json()) as {
+    const text = await readCappedText(res, CIMD_MAX_BYTES);
+    if (text == null) return null;
+    let doc: {
       client_id?: unknown;
       client_name?: unknown;
       redirect_uris?: unknown;
       token_endpoint_auth_method?: unknown;
     };
+    try {
+      doc = JSON.parse(text) as typeof doc;
+    } catch {
+      return null;
+    }
     if (doc.client_id !== clientId || !Array.isArray(doc.redirect_uris) || doc.redirect_uris.length === 0) return null;
     const uris = doc.redirect_uris.filter((u): u is string => typeof u === 'string' && isValidRedirectUri(u));
     if (uris.length !== doc.redirect_uris.length) return null;
@@ -160,6 +294,8 @@ async function resolveClient(db: D1Database, clientId: string): Promise<Resolved
     };
   } catch {
     return null;
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -206,6 +342,34 @@ function authorizationServerMetadata(origin: string) {
 
 async function handleRegister(request: Request, env: Env): Promise<Response> {
   if (request.method !== 'POST') return jsonRes({ error: 'invalid_request', error_description: 'POST required' }, 405);
+
+  const ip = request.headers.get('cf-connecting-ip') ?? 'local';
+  const since = new Date(Date.now() - DCR_RATE_WINDOW_MIN * 60_000).toISOString();
+  const recent = await env.DB.prepare('SELECT count(*) AS n FROM oauth_register_attempts WHERE ip = ? AND ts > ?')
+    .bind(ip, since)
+    .first<{ n: number }>();
+  if ((recent?.n ?? 0) >= DCR_RATE_MAX) {
+    return jsonRes({ error: 'temporarily_unavailable', error_description: 'Too many client registrations from this IP' }, 429);
+  }
+  await env.DB.batch([
+    env.DB.prepare('INSERT INTO oauth_register_attempts (ip, ts) VALUES (?, ?)').bind(ip, nowIso()),
+    env.DB.prepare('DELETE FROM oauth_register_attempts WHERE ts < ?').bind(new Date(Date.now() - 24 * 3600_000).toISOString()),
+  ]);
+
+  const staleBefore = new Date(Date.now() - DCR_STALE_DAYS * 24 * 3600_000).toISOString();
+  await env.DB.prepare(
+    `DELETE FROM oauth_clients
+     WHERE created_at < ?
+       AND client_id NOT IN (SELECT DISTINCT client_id FROM oauth_grants)`,
+  )
+    .bind(staleBefore)
+    .run();
+
+  const clientCount = await env.DB.prepare('SELECT count(*) AS n FROM oauth_clients').first<{ n: number }>();
+  if ((clientCount?.n ?? 0) >= DCR_MAX_CLIENTS) {
+    return jsonRes({ error: 'temporarily_unavailable', error_description: 'OAuth client registry is full' }, 429);
+  }
+
   let body: Record<string, unknown>;
   try {
     body = (await request.json()) as Record<string, unknown>;
@@ -788,13 +952,16 @@ async function handleToken(request: Request, env: Env, origin: string): Promise<
     const accessExp = new Date(Date.now() + ACCESS_TTL_SEC * 1000).toISOString();
     const refreshExp = new Date(Date.now() + REFRESH_TTL_SEC * 1000).toISOString();
 
-    await env.DB.prepare(
+    const rotated = await env.DB.prepare(
       `UPDATE oauth_grants
        SET access_token_hash = ?, access_expires_at = ?, refresh_token_hash = ?, refresh_expires_at = ?, last_used_at = ?
-       WHERE id = ? AND revoked_at IS NULL`,
+       WHERE id = ? AND revoked_at IS NULL AND refresh_token_hash = ?`,
     )
-      .bind(await sha256Hex(nextAccess), accessExp, await sha256Hex(nextRefresh), refreshExp, now, grant.id)
+      .bind(await sha256Hex(nextAccess), accessExp, await sha256Hex(nextRefresh), refreshExp, now, grant.id, refreshHash)
       .run();
+    if ((rotated.meta?.changes ?? 0) < 1) {
+      return jsonRes({ error: 'invalid_grant', error_description: 'Refresh token is invalid, expired, or revoked' }, 400);
+    }
 
     return jsonRes({
       access_token: nextAccess,
