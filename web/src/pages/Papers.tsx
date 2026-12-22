@@ -1,8 +1,8 @@
 import { useRef, useState } from 'preact/hooks';
 import type { AiStatus, Journal, Paper, Term } from '../api';
 import { api, ApiError, qs } from '../api';
-import { fmtTime, inputValue, Loading, navigate, StatusBadge, useAsync } from '../components/ui';
-import { reextractAndRepairPaper } from '../lib/reprocess';
+import { fmtTime, inputValue, Loading, navigate, StatusBadge, TableScroll, useAsync } from '../components/ui';
+import { reextractAndRepairPaper, summarizeReextract } from '../lib/reprocess';
 import { FACET_LABELS, PAPER_STATUSES, PAPER_STATUS_LABELS } from '../../../src/shared/constants';
 
 const PAGE_SIZE = 50;
@@ -24,6 +24,7 @@ export function Papers({ query }: { query: URLSearchParams }) {
     currentTitle: string;
     step: string;
     errors: string[];
+    notes: string[];
   } | null>(null);
   const stopRef = useRef(false);
 
@@ -68,6 +69,7 @@ export function Papers({ query }: { query: URLSearchParams }) {
     if (!targets.length) return;
     stopRef.current = false;
     const errors: string[] = [];
+    const notes: string[] = [];
     setBatchState({
       running: true,
       done: 0,
@@ -75,6 +77,7 @@ export function Papers({ query }: { query: URLSearchParams }) {
       currentTitle: targets[0]!.title,
       step: '准备中…',
       errors: [],
+      notes: [],
     });
 
     const aiReady = Boolean(aiStatus.data?.configured);
@@ -89,24 +92,31 @@ export function Papers({ query }: { query: URLSearchParams }) {
           currentTitle: p.title,
           step,
           errors: [...errors],
+          notes: [...notes],
         });
 
       try {
         if (mode === 'reextract_only') {
-          await reextractAndRepairPaper(p.id, {
+          const r = await reextractAndRepairPaper(p.id, {
             autoOcr: false,
             fixMetaWithAi: false,
             preserveOffset: p.printed_page_offset !== null,
             printedPageOffset: p.printed_page_offset,
             onStep: updateStep,
           });
+          if (r.preserved_manual || r.style_cards_stale) {
+            notes.push(`《${p.title}》：${summarizeReextract(r, '重提取完成')}`);
+          }
         } else if (mode === 'repair') {
-          await reextractAndRepairPaper(p.id, {
+          const r = await reextractAndRepairPaper(p.id, {
             autoOcr: false,
             fixMetaWithAi: aiReady,
             printedPageOffset: p.printed_page_offset,
             onStep: updateStep,
           });
+          if (r.preserved_manual || r.style_cards_stale) {
+            notes.push(`《${p.title}》：${summarizeReextract(r, '重提取与题录修复完成')}`);
+          }
         } else {
           updateStep('DeepSeek (v4-pro · max 深度推理) 通读全文分拣中…');
           await api.post(`/papers/${p.id}/ai-triage`, {});
@@ -128,6 +138,7 @@ export function Papers({ query }: { query: URLSearchParams }) {
       currentTitle: '',
       step: stopRef.current ? '已手动停止' : '批量处理完成',
       errors,
+      notes,
     });
     list.reload();
     journals.reload();
@@ -178,7 +189,7 @@ export function Papers({ query }: { query: URLSearchParams }) {
             setFilter({ q });
           }}
         >
-          <input placeholder="标题 / 作者 / 关键词 / 摘要" value={q} onInput={(e) => setQ(inputValue(e))} style={{ width: '240px' }} />
+          <input class="grow" placeholder="标题 / 作者 / 关键词 / 摘要" value={q} onInput={(e) => setQ(inputValue(e))} />
           <button type="submit">筛选</button>
         </form>
       </div>
@@ -212,6 +223,13 @@ export function Papers({ query }: { query: URLSearchParams }) {
             <div class="progress" style={{ marginTop: '6px' }}>
               <div style={{ width: `${Math.round((batchState.done / Math.max(1, batchState.total)) * 100)}%` }} />
             </div>
+          )}
+          {batchState.notes.length > 0 && (
+            <ul class="small" style={{ margin: '6px 0 0', paddingLeft: '18px' }}>
+              {batchState.notes.map((note, idx) => (
+                <li key={idx}>{note}</li>
+              ))}
+            </ul>
           )}
           {batchState.errors.length > 0 && (
             <ul class="small error" style={{ margin: '6px 0 0', paddingLeft: '18px' }}>
@@ -266,6 +284,7 @@ export function Papers({ query }: { query: URLSearchParams }) {
                   </div>
                 )}
               </div>
+              <TableScroll>
               <table>
                 <thead>
                   <tr>
@@ -308,6 +327,7 @@ export function Papers({ query }: { query: URLSearchParams }) {
                   ))}
                 </tbody>
               </table>
+              </TableScroll>
               {list.data.total > PAGE_SIZE && (
                 <div class="row" style={{ marginTop: '10px' }}>
                   <button disabled={f.offset === 0} onClick={() => navigate(`/papers${qs({ ...f, offset: Math.max(0, f.offset - PAGE_SIZE) })}`)}>

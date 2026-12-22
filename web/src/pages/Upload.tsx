@@ -589,7 +589,7 @@ function ReviewForm({
           <span>共 {r.page_count} 页</span>
           <span class="badge ok">正常 {qs.ok}</span>
           {qs.ocr > 0 && <span class="badge">OCR {qs.ocr}</span>}
-          {qs.bad.length > 0 && <span class="badge bad">存疑 {qs.bad.length}：第 {qs.bad.join('、')} 页</span>}
+          {qs.bad.length > 0 && <span class="badge wrap bad">存疑 {qs.bad.length}：第 {qs.bad.join('、')} 页</span>}
         </div>
         <div class="row small" style={{ marginBottom: '6px' }}>
           <button disabled={previewPage <= 1} onClick={() => setPreviewPage(previewPage - 1)}>

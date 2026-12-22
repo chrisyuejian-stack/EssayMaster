@@ -2,7 +2,7 @@ import { Fragment } from 'preact';
 import { useState } from 'preact/hooks';
 import type { Activity as Act, Session } from '../api';
 import { api, qs } from '../api';
-import { fmtTime, inputValue, Loading, useAsync } from '../components/ui';
+import { fmtTime, inputValue, Loading, TableScroll, useAsync } from '../components/ui';
 
 const ENTITY_LINK = (a: Act) => {
   if (!a.entity_id) return null;
@@ -43,6 +43,7 @@ export function Activity() {
             </button>
           </div>
           <Loading error={log.error} loading={log.loading}>
+            <TableScroll>
             <table>
               <thead>
                 <tr>
@@ -91,6 +92,7 @@ export function Activity() {
                 })}
               </tbody>
             </table>
+            </TableScroll>
           </Loading>
         </div>
       )}

@@ -60,6 +60,8 @@ function App() {
     navigate('/');
   };
 
+  const navActive = (href: string) => (href === '/' ? path === '/' : path.startsWith(href));
+
   return (
     <div class="layout">
       <nav class="sidebar">
@@ -68,12 +70,23 @@ function App() {
           <small>国关论文库 · MCP</small>
         </div>
         {NAV.map(([href, label]) => (
-          <a key={href} href={`#${href}`} class={(href === '/' ? path === '/' : path.startsWith(href)) ? 'active' : ''}>
+          <a key={href} href={`#${href}`} class={navActive(href) ? 'active' : ''}>
             {label}
           </a>
         ))}
         <button class="logout" onClick={logout}>
           退出登录
+        </button>
+      </nav>
+      <nav class="mobile-nav">
+        <span class="brand">EssayMaster</span>
+        {NAV.map(([href, label]) => (
+          <a key={href} href={`#${href}`} class={navActive(href) ? 'active' : ''}>
+            {label}
+          </a>
+        ))}
+        <button class="logout" onClick={logout}>
+          退出
         </button>
       </nav>
       <main class="main">{page}</main>

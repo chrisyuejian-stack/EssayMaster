@@ -7,7 +7,7 @@ import type {
   StyleCard,
 } from '../api';
 import { api, ApiError, qs } from '../api';
-import { copyText, fmtTime, inputValue, Loading, ReviewBadge, StatusBadge, useAsync } from '../components/ui';
+import { copyText, fmtTime, inputValue, Loading, ReviewBadge, StatusBadge, TableScroll, useAsync } from '../components/ui';
 import {
   GROUP_LABELS,
   JOURNAL_GROUPS,
@@ -309,7 +309,7 @@ function JournalDetailDrawer({
                     <div class="row" style={{ marginBottom: '6px' }}>
                       <strong class="muted">高频修辞动作：</strong>
                       {stats.top_rhetorical_moves.slice(0, 8).map((m) => (
-                        <span class="badge" key={m.move_name}>
+                        <span class="badge wrap" key={m.move_name}>
                           {m.move_name} · {m.count}（{m.share_pct}%）
                         </span>
                       ))}
@@ -319,12 +319,12 @@ function JournalDetailDrawer({
                     <div class="row">
                       <strong class="muted">常见流派与方法：</strong>
                       {stats.top_paradigms.slice(0, 5).map((p) => (
-                        <span class="badge active" key={`p-${p.name}`}>
+                        <span class="badge wrap active" key={`p-${p.name}`}>
                           {p.name} · {p.count}
                         </span>
                       ))}
                       {stats.top_methodologies.slice(0, 5).map((m) => (
-                        <span class="badge triaged" key={`m-${m.name}`}>
+                        <span class="badge wrap triaged" key={`m-${m.name}`}>
                           {m.name} · {m.count}
                         </span>
                       ))}
@@ -468,7 +468,7 @@ function JournalDetailDrawer({
                           <span class="badge triaged">
                             {SECTION_LABELS[c.section_type as keyof typeof SECTION_LABELS] ?? c.section_type}
                           </span>
-                          {c.move_name && <span class="badge">{c.move_name}</span>}
+                          {c.move_name && <span class="badge wrap">{c.move_name}</span>}
                           <a href={`#/papers/${c.paper_id}?tab=style`} class="muted">
                             《{c.paper_title}》{c.pub_year ?? ''}
                           </a>
@@ -614,7 +614,7 @@ function CompareJournalsPanel({ journals }: { journals: Journal[] }) {
             <div class="panel" key={item.journal.id}>
               <div class="row between">
                 <h2 style={{ margin: 0 }}>《{item.journal.name_zh}》</h2>
-                <span class="badge">
+                <span class="badge wrap">
                   {TIER_LABELS[item.journal.tier as keyof typeof TIER_LABELS] ?? item.journal.tier}
                   {item.journal.group ? ` · ${GROUP_LABELS[item.journal.group as keyof typeof GROUP_LABELS]}` : ''}
                 </span>
@@ -747,6 +747,7 @@ export function Journals() {
                 <h2>
                   {TIER_LABELS[tier]}（{groups[tier]!.length}）
                 </h2>
+                <TableScroll>
                 <table>
                   <thead>
                     <tr>
@@ -815,6 +816,7 @@ export function Journals() {
                     )}
                   </tbody>
                 </table>
+                </TableScroll>
               </div>
             ))}
           </Loading>

@@ -1,12 +1,12 @@
 import { useState } from 'preact/hooks';
 import type { AiStatus, OAuthGrant, TokenRow } from '../api';
 import { api } from '../api';
-import { copyText, fmtTime, inputValue, Loading, useAsync } from '../components/ui';
+import { copyText, fmtTime, inputValue, Loading, TableScroll, useAsync } from '../components/ui';
 
 function CodeBlock({ code }: { code: string }) {
   const [copied, setCopied] = useState(false);
   return (
-    <div style={{ position: 'relative' }}>
+    <div class="code-block">
       <pre class="code">{code}</pre>
       <button
         style={{ position: 'absolute', top: '6px', right: '6px', fontSize: '12px', padding: '2px 8px' }}
@@ -80,6 +80,7 @@ export function Settings() {
 
         <h3>已通过 OAuth 授权的客户端</h3>
         <Loading error={grants.error} loading={grants.loading}>
+          <TableScroll>
           <table>
             <thead>
               <tr>
@@ -139,6 +140,7 @@ export function Settings() {
               )}
             </tbody>
           </table>
+          </TableScroll>
         </Loading>
       </div>
 
@@ -148,7 +150,7 @@ export function Settings() {
           本地命令行或 IDE 客户端建议每个工具单独生成一个静态 Bearer 令牌，令牌名称会作为默认的客户端标识写进活动日志（如 codex、antigravity、claude-code），便于溯源与单独吊销。服务器只保存令牌哈希，明文仅在生成时显示一次。
         </p>
         <div class="row">
-          <input placeholder="令牌名称，如 codex" value={name} onInput={(e) => setName(inputValue(e))} />
+          <input class="grow" placeholder="令牌名称，如 codex" value={name} onInput={(e) => setName(inputValue(e))} />
           <button class="primary" disabled={!name.trim()} onClick={create}>
             生成令牌
           </button>
@@ -162,6 +164,7 @@ export function Settings() {
           </div>
         )}
         <Loading error={tokens.error} loading={tokens.loading}>
+          <TableScroll>
           <table style={{ marginTop: '12px' }}>
             <thead>
               <tr>
@@ -200,6 +203,7 @@ export function Settings() {
               ))}
             </tbody>
           </table>
+          </TableScroll>
         </Loading>
       </div>
 

@@ -1,7 +1,7 @@
 import { useState } from 'preact/hooks';
 import type { Term } from '../api';
 import { api, ApiError } from '../api';
-import { inputValue, Loading, useAsync } from '../components/ui';
+import { inputValue, Loading, TableScroll, useAsync } from '../components/ui';
 import { FACETS, FACET_LABELS } from '../../../src/shared/constants';
 import type { Facet } from '../../../src/shared/constants';
 
@@ -69,6 +69,7 @@ export function Taxonomy() {
       {proposed.length > 0 && (
         <div class="panel">
           <h2>待批准（{proposed.length}）</h2>
+          <TableScroll>
           <table>
             <tbody>
               {proposed.map((t) => (
@@ -87,6 +88,7 @@ export function Taxonomy() {
               ))}
             </tbody>
           </table>
+          </TableScroll>
         </div>
       )}
       <div class="tabs">
@@ -98,6 +100,7 @@ export function Taxonomy() {
       </div>
       <div class="panel">
         <Loading error={all.error} loading={all.loading}>
+          <TableScroll>
           <table>
             <thead>
               <tr>
@@ -143,6 +146,7 @@ export function Taxonomy() {
               )}
             </tbody>
           </table>
+          </TableScroll>
         </Loading>
         <h3 style={{ marginTop: '16px' }}>新增「{FACET_LABELS[facet]}」词条</h3>
         <div class="row">

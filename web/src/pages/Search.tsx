@@ -34,7 +34,7 @@ export function Search({ query }: { query: URLSearchParams }) {
           navigate(`/search${qs({ q, journal_id: jid })}`);
         }}
       >
-        <input style={{ flex: 1, minWidth: '240px' }} placeholder="检索词（空格分隔，AND）；每个词 ≥3 字时使用全文索引" value={q} onInput={(e) => setQ(inputValue(e))} />
+        <input class="grow" placeholder="检索词（空格分隔，AND）；每个词 ≥3 字时使用全文索引" value={q} onInput={(e) => setQ(inputValue(e))} />
         <select value={jid} onChange={(e) => setJid(inputValue(e))}>
           <option value="">全部期刊</option>
           {(journals.data ?? [])
