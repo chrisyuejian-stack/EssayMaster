@@ -6,7 +6,7 @@ import type { ExtractedPage, ExtractResult } from '../lib/extract';
 import { extractPdf, ocrPage, openPdf, sha256OfBuffer, terminateOcr } from '../lib/extract';
 import { detectMeta } from '../lib/metadata';
 import { buildSamplePagesForAi, printedPageForUpload } from '../lib/reprocess';
-import { GROUP_LABELS, MAX_PDF_BYTES, TIER_LABELS } from '../../../src/shared/constants';
+import { GROUP_LABELS, JOURNAL_TIERS, MAX_PDF_BYTES, TIER_LABELS } from '../../../src/shared/constants';
 
 type Stage = 'queued' | 'hashing' | 'extracting' | 'ocr' | 'ai_meta' | 'review' | 'uploading' | 'done' | 'duplicate' | 'skipped' | 'error';
 
@@ -177,16 +177,16 @@ export function Upload() {
     };
   }
 
-  async function runAiMetaOnItem(key: string, result: ExtractResult, fallbackName: string) {
-    const r = await api.post<{ meta: AiExtractedMeta; journal_created?: boolean }>('/ai/extract-meta', {
+  async function runAiMetaOnItem(_key: string, result: ExtractResult, fallbackName: string) {
+    const r = await api.post<{ meta: AiExtractedMeta; journal_created?: boolean; journal_name?: string | null }>('/ai/extract-meta', {
       page_count: result.page_count,
       detected_offset: result.offset,
       sample_pages: buildSamplePagesForAi(result),
     });
-    journals.reload();
+    await journals.reload();
     return {
       form: metaToForm(r.meta, fallbackName, result.offset.value),
-      journalHint: r.meta.journal_hint ?? r.meta.journal_name ?? null,
+      journalHint: r.meta.journal_name ?? r.meta.journal_hint ?? r.journal_name ?? null,
       journalCreated: Boolean(r.meta.journal_created ?? r.journal_created),
     };
   }
@@ -310,7 +310,7 @@ export function Upload() {
       let id = it.paperId;
       const offset = f.offset.trim() === '' ? null : Number(f.offset);
       if (!id) {
-        const r = await api.post<{ id: string }>('/papers', {
+        const r = await api.post<{ id: string; journal_id?: string | null; journal_created?: boolean }>('/papers', {
           sha256: it.sha,
           file_size: it.file.size,
           page_count: it.result.page_count,
@@ -337,6 +337,7 @@ export function Upload() {
           printed_page_offset: Number.isFinite(offset) ? offset : null,
         });
         id = r.id;
+        if (r.journal_created) await journals.reload();
         update(key, { paperId: id });
       }
       if (!itemsRef.current.find((i) => i.key === key)?.fileUploaded) {
@@ -359,7 +360,7 @@ export function Upload() {
       if (autoAiTriageRef.current && aiStatus.data?.configured) {
         update(key, { message: 'DeepSeek (v4-pro · max) 全文深度分拣中（约 30–90 秒）…' });
         const triage = await api.post<{ journal_created?: boolean }>(`/papers/${id}/ai-triage`, {});
-        if (triage.journal_created) journals.reload();
+        if (triage.journal_created) await journals.reload();
       }
       update(key, { stage: 'done', message: undefined, expanded: false, result: undefined });
     } catch (e) {
@@ -449,53 +450,62 @@ export function Upload() {
         )}
       </div>
 
-      {items.map((it) => (
-        <div class="panel" key={it.key}>
-          <div class="row">
-            <strong style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis' }}>{it.form?.title || it.file.name}</strong>
-            <span class="muted small">{fmtSize(it.file.size)}</span>
-            {it.metaSource === 'deepseek' && <span class="badge ai">DeepSeek 题录</span>}
-            <span class={`badge ${it.stage === 'done' ? 'ok' : it.stage === 'error' ? 'bad' : it.stage === 'review' ? 'warn' : ''}`}>{STAGE_LABEL[it.stage]}</span>
-            {it.stage === 'review' && (
-              <button class="link" onClick={() => update(it.key, { expanded: !it.expanded })}>
-                {it.expanded ? '收起' : '展开确认'}
-              </button>
+      {items.map((it) => {
+        const matchedJournal = it.form?.journal_id ? (journals.data ?? []).find((j) => j.id === it.form!.journal_id) : undefined;
+        const journalBadgeName = matchedJournal?.name_zh ?? (it.form?.journal_id ? it.journalHint : null);
+        return (
+          <div class="panel" key={it.key}>
+            <div class="row">
+              <strong style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis' }}>{it.form?.title || it.file.name}</strong>
+              <span class="muted small">{fmtSize(it.file.size)}</span>
+              {journalBadgeName && (
+                <span class={`badge ${it.journalCreated ? 'ok' : ''}`}>
+                  《{journalBadgeName}》{it.journalCreated ? ' · 新刊已录入' : ''}
+                </span>
+              )}
+              {it.metaSource === 'deepseek' && <span class="badge ai">DeepSeek 题录</span>}
+              <span class={`badge ${it.stage === 'done' ? 'ok' : it.stage === 'error' ? 'bad' : it.stage === 'review' ? 'warn' : ''}`}>{STAGE_LABEL[it.stage]}</span>
+              {it.stage === 'review' && (
+                <button class="link" onClick={() => update(it.key, { expanded: !it.expanded })}>
+                  {it.expanded ? '收起' : '展开确认'}
+                </button>
+              )}
+              {['review', 'error', 'queued'].includes(it.stage) && !it.paperId && (
+                <button class="link" onClick={() => update(it.key, { stage: 'skipped', result: undefined })}>
+                  跳过
+                </button>
+              )}
+            </div>
+            {ACTIVE.includes(it.stage) && (
+              <div class="progress" style={{ marginTop: '8px' }}>
+                <div style={{ width: `${Math.round(it.progress * 100)}%` }} />
+              </div>
             )}
-            {['review', 'error', 'queued'].includes(it.stage) && !it.paperId && (
-              <button class="link" onClick={() => update(it.key, { stage: 'skipped', result: undefined })}>
-                跳过
-              </button>
+            {it.message && <div class={`small ${it.stage === 'error' || it.message.startsWith('上传失败') ? 'error' : 'muted'}`}>{it.message}</div>}
+            {it.stage === 'duplicate' && it.duplicate && (
+              <div class="small">
+                已存在：<a href={`#/papers/${it.duplicate.id}`}>{it.duplicate.title}</a>
+              </div>
+            )}
+            {it.stage === 'done' && it.paperId && (
+              <div class="small">
+                <a href={`#/papers/${it.paperId}`}>查看论文</a>
+              </div>
+            )}
+            {it.stage === 'review' && it.expanded && it.form && it.result && (
+              <ReviewForm
+                item={it}
+                aiConfigured={Boolean(aiStatus.data?.configured)}
+                journalsByTier={journalsByTier}
+                journals={journals.data ?? []}
+                onChange={(p) => updateForm(it.key, p)}
+                onRerunAi={() => rerunAiMeta(it.key)}
+                onConfirm={() => confirm(it.key)}
+              />
             )}
           </div>
-          {ACTIVE.includes(it.stage) && (
-            <div class="progress" style={{ marginTop: '8px' }}>
-              <div style={{ width: `${Math.round(it.progress * 100)}%` }} />
-            </div>
-          )}
-          {it.message && <div class={`small ${it.stage === 'error' || it.message.startsWith('上传失败') ? 'error' : 'muted'}`}>{it.message}</div>}
-          {it.stage === 'duplicate' && it.duplicate && (
-            <div class="small">
-              已存在：<a href={`#/papers/${it.duplicate.id}`}>{it.duplicate.title}</a>
-            </div>
-          )}
-          {it.stage === 'done' && it.paperId && (
-            <div class="small">
-              <a href={`#/papers/${it.paperId}`}>查看论文</a>
-            </div>
-          )}
-          {it.stage === 'review' && it.expanded && it.form && it.result && (
-            <ReviewForm
-              item={it}
-              aiConfigured={Boolean(aiStatus.data?.configured)}
-              journalsByTier={journalsByTier}
-              journals={journals.data ?? []}
-              onChange={(p) => updateForm(it.key, p)}
-              onRerunAi={() => rerunAiMeta(it.key)}
-              onConfirm={() => confirm(it.key)}
-            />
-          )}
-        </div>
-      ))}
+        );
+      })}
     </>
   );
 }
@@ -528,6 +538,7 @@ function ReviewForm({
       <input value={f[k]} onInput={(e) => onChange({ [k]: inputValue(e) } as Partial<Form>)} {...props} />
     </>
   );
+  const tierOrder = [...JOURNAL_TIERS, ...Object.keys(journalsByTier).filter((t) => !(JOURNAL_TIERS as readonly string[]).includes(t))];
 
   return (
     <div class="grid cols-2" style={{ marginTop: '12px' }}>
@@ -539,23 +550,31 @@ function ReviewForm({
         <label>期刊 *</label>
         <div>
           <select value={f.journal_id} onChange={(e) => onChange({ journal_id: inputValue(e) })} style={{ width: '100%' }}>
-            <option value="">（未选择）</option>
+            <option value="" selected={!f.journal_id}>
+              （未选择）
+            </option>
             {f.journal_id && !journals.some((j) => j.id === f.journal_id) && (
-              <option value={f.journal_id}>{item.journalHint || f.journal_id}</option>
+              <option value={f.journal_id} selected>
+                {item.journalHint || f.journal_id}
+              </option>
             )}
-            {Object.entries(journalsByTier).map(([tier, js]) => (
-              <optgroup key={tier} label={TIER_LABELS[tier as keyof typeof TIER_LABELS] ?? tier}>
-                {js.map((j) => (
-                  <option key={j.id} value={j.id}>
-                    {j.name_zh}
-                    {j.journal_group ? ` · ${GROUP_LABELS[j.journal_group as keyof typeof GROUP_LABELS] ?? ''}` : ''}
-                  </option>
-                ))}
-              </optgroup>
-            ))}
+            {tierOrder.map((tier) => {
+              const js = journalsByTier[tier];
+              if (!js?.length) return null;
+              return (
+                <optgroup key={tier} label={TIER_LABELS[tier as keyof typeof TIER_LABELS] ?? tier}>
+                  {js.map((j) => (
+                    <option key={j.id} value={j.id} selected={f.journal_id === j.id}>
+                      {j.name_zh}
+                      {j.journal_group ? ` · ${GROUP_LABELS[j.journal_group as keyof typeof GROUP_LABELS] ?? ''}` : ''}
+                    </option>
+                  ))}
+                </optgroup>
+              );
+            })}
           </select>
           {item.journalCreated && f.journal_id && (
-            <div class="small muted">已自动将新期刊「{item.journalHint || '未名期刊'}」录入期刊库。</div>
+            <div class="small muted">已自动将新期刊「{item.journalHint || '未名期刊'}」录入期刊库并选中。</div>
           )}
           {!f.journal_id && item.journalHint && (
             <div class="small muted">原文期刊名“{item.journalHint}”尚未关联；确认入库时将自动登记该期刊。</div>

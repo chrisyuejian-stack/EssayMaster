@@ -208,6 +208,27 @@ export const extractMetaRequestSchema = z.object({
 });
 export type ExtractMetaRequest = z.infer<typeof extractMetaRequestSchema>;
 
+const coerceTierValue = (v: unknown) => {
+  if (v === null || v === undefined) return null;
+  if (typeof v !== 'string') return 'OTHER';
+  const s = v.trim().toUpperCase();
+  if (!s) return null;
+  if (s === 'CSSCI_EXT' || s.includes('扩展')) return 'CSSCI_EXT';
+  if (s === 'CSSCI' || s.startsWith('CSSCI')) return 'CSSCI';
+  if (s === 'SSCI' || s.startsWith('SSCI')) return 'SSCI';
+  return 'OTHER';
+};
+
+const coerceLangValue = (v: unknown): 'zh' | 'en' | undefined => {
+  if (typeof v !== 'string') return undefined;
+  const s = v.trim().toLowerCase();
+  if (s.startsWith('en') || s === '英文') return 'en';
+  if (s.startsWith('zh') || s === 'cn' || s === '中文') return 'zh';
+  return undefined;
+};
+
+const journalTierOptSchema = z.preprocess(coerceTierValue, z.enum(['CSSCI', 'CSSCI_EXT', 'SSCI', 'OTHER']).nullable().optional());
+
 const aiMetaResponseSchema = z.object({
   title: z.string().trim().min(1).max(500),
   subtitle: z.string().trim().max(500).nullable().optional(),
@@ -224,7 +245,7 @@ const aiMetaResponseSchema = z.object({
   journal_id: z.string().trim().max(64).nullable().optional(),
   journal_hint: z.string().trim().max(200).nullable().optional(),
   journal_name_en: z.string().trim().max(200).nullable().optional(),
-  journal_tier: z.enum(['CSSCI', 'CSSCI_EXT', 'SSCI', 'OTHER']).nullable().optional(),
+  journal_tier: journalTierOptSchema,
   pub_year: z.number().int().min(1900).max(2100).nullable().optional(),
   volume: z.union([z.string(), z.number()]).nullable().optional(),
   issue: z.union([z.string(), z.number()]).nullable().optional(),
@@ -236,7 +257,7 @@ const aiMetaResponseSchema = z.object({
   fund: z.string().trim().max(2000).nullable().optional(),
   keywords: z.array(z.string().trim().min(1).max(60)).max(30).default([]),
   abstract: z.string().trim().max(20000).nullable().optional(),
-  language: z.enum(['zh', 'en']).default('zh'),
+  language: z.preprocess((v) => coerceLangValue(v) ?? 'zh', z.enum(['zh', 'en'])),
 });
 
 const normOptStr = (v: string | number | null | undefined): string | null => {
@@ -490,8 +511,8 @@ const aiTriageResponseSchema = z.object({
     .default([]),
   journal_name: z.string().trim().max(200).nullable().optional(),
   journal_name_en: z.string().trim().max(200).nullable().optional(),
-  journal_language: z.enum(['zh', 'en']).nullable().optional(),
-  journal_tier: z.enum(['CSSCI', 'CSSCI_EXT', 'SSCI', 'OTHER']).nullable().optional(),
+  journal_language: z.preprocess((v) => (v == null ? null : (coerceLangValue(v) ?? null)), z.enum(['zh', 'en']).nullable().optional()),
+  journal_tier: journalTierOptSchema,
 });
 
 export async function triagePaperWithDeepSeek(

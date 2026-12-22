@@ -224,17 +224,28 @@ export interface ResolveJournalResult {
   created: boolean;
 }
 
-/** 优先采用有效 journal_id，否则按刊名匹配或自动登记。供 DeepSeek 题录/分拣与论文写入共用。 */
+/** 优先采用有效且与刊名一致的 journal_id，否则按刊名匹配或自动登记。供 DeepSeek 题录/分拣与论文写入共用。 */
 export async function resolveJournal(
   db: D1Database,
   input: ResolveJournalInput,
   actor: Actor,
 ): Promise<ResolveJournalResult> {
+  const cleanName = input.name && !isPlaceholderJournalName(input.name) ? normalizeJournalName(input.name) : '';
+  const cleanNameEn = input.name_en && !isPlaceholderJournalName(input.name_en) ? normalizeJournalName(input.name_en) : '';
   if (input.journal_id) {
     const byId = await getJournal(db, input.journal_id);
-    if (byId) return { journal: byId, created: false };
+    if (byId) {
+      const keys = journalMatchKeys(byId);
+      const hintLower = cleanName.toLowerCase();
+      const hintEnLower = cleanNameEn.toLowerCase();
+      const consistent =
+        (!hintLower && !hintEnLower) ||
+        (hintLower ? keys.some((k) => hintLower === k || hintLower.includes(k)) : false) ||
+        (hintEnLower ? keys.some((k) => hintEnLower === k || hintEnLower.includes(k)) : false);
+      if (consistent) return { journal: byId, created: false };
+    }
   }
-  const name = input.name?.trim() || input.name_en?.trim() || '';
+  const name = cleanName || cleanNameEn || input.name?.trim() || input.name_en?.trim() || '';
   if (!name) return { journal: null, created: false };
   const result = await findOrCreateJournal(
     db,

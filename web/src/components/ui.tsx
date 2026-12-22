@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'preact/hooks';
+import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
 import type { ComponentChildren } from 'preact';
 import { PAPER_STATUS_LABELS, REVIEW_LABELS } from '../../../src/shared/constants';
 
@@ -22,25 +22,55 @@ export const navigate = (to: string) => {
   location.hash = to;
 };
 
-/** 异步数据加载 hook。 */
-export function useAsync<T>(fn: () => Promise<T>, deps: unknown[]): { data: T | undefined; error: string | null; loading: boolean; reload: () => void } {
+/** 异步数据加载 hook；reload() 返回 Promise，便于在自动录入新期刊/题录后等待下拉列表同步完成。 */
+export function useAsync<T>(
+  fn: () => Promise<T>,
+  deps: unknown[],
+): { data: T | undefined; error: string | null; loading: boolean; reload: () => Promise<T | undefined> } {
   const [data, setData] = useState<T>();
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
-  const [tick, setTick] = useState(0);
+  const fnRef = useRef(fn);
+  fnRef.current = fn;
+  const seqRef = useRef(0);
+  const mountedRef = useRef(true);
   useEffect(() => {
-    let alive = true;
-    setLoading(true);
-    fn()
-      .then((d) => alive && (setData(d), setError(null)))
-      .catch((e: unknown) => alive && setError(e instanceof Error ? e.message : String(e)))
-      .finally(() => alive && setLoading(false));
+    mountedRef.current = true;
     return () => {
-      alive = false;
+      mountedRef.current = false;
     };
+  }, []);
+
+  const reload = useCallback((): Promise<T | undefined> => {
+    const seq = ++seqRef.current;
+    setLoading(true);
+    return fnRef
+      .current()
+      .then((d) => {
+        if (mountedRef.current && seq === seqRef.current) {
+          setData(d);
+          setError(null);
+        }
+        return d;
+      })
+      .catch((e: unknown) => {
+        if (mountedRef.current && seq === seqRef.current) {
+          setError(e instanceof Error ? e.message : String(e));
+        }
+        return undefined;
+      })
+      .finally(() => {
+        if (mountedRef.current && seq === seqRef.current) {
+          setLoading(false);
+        }
+      });
+  }, []);
+
+  useEffect(() => {
+    void reload();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [...deps, tick]);
-  const reload = useCallback(() => setTick((t) => t + 1), []);
+  }, deps);
+
   return { data, error, loading, reload };
 }
 

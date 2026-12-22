@@ -46,6 +46,8 @@ export async function reextractAndRepairPaper(
   pages: number;
   offset: number | null;
   changedFields: string[];
+  journal_created?: boolean;
+  journal_name?: string | null;
   style_cards_stale?: number;
   style_cards_reverified?: number;
   preserved_manual?: number;
@@ -95,19 +97,25 @@ export async function reextractAndRepairPaper(
   });
 
   let changedFields: string[] = [];
+  let journal_created = false;
+  let journal_name: string | null = null;
   if (opts.fixMetaWithAi) {
     opts.onStep?.('DeepSeek (v4-pro · max) 核对并修复题录…');
-    const r = await api.post<{ changed: string[] }>(`/papers/${paperId}/ai-fix-meta`, {
+    const r = await api.post<{ changed: string[]; journal_created?: boolean; journal_name?: string | null }>(`/papers/${paperId}/ai-fix-meta`, {
       detected_offset: result.offset,
       sample_pages: buildSamplePagesForAi(result),
     });
     changedFields = r.changed;
+    journal_created = Boolean(r.journal_created);
+    journal_name = r.journal_name ?? null;
   }
 
   return {
     pages: result.page_count,
     offset: result.offset.value,
     changedFields,
+    journal_created,
+    journal_name,
     style_cards_stale: putRes.style_cards_stale,
     style_cards_reverified: putRes.style_cards_reverified,
     preserved_manual: putRes.preserved_manual,
@@ -115,10 +123,17 @@ export async function reextractAndRepairPaper(
 }
 
 export function summarizeReextract(
-  r: { preserved_manual?: number; style_cards_stale?: number; style_cards_reverified?: number },
+  r: {
+    preserved_manual?: number;
+    style_cards_stale?: number;
+    style_cards_reverified?: number;
+    journal_created?: boolean;
+    journal_name?: string | null;
+  },
   doneLabel: string,
 ): string {
   const bits = [doneLabel];
+  if (r.journal_created && r.journal_name) bits.push(`已自动录入新期刊「${r.journal_name}」`);
   if (r.preserved_manual) bits.push(`已保留 ${r.preserved_manual} 页人工修订（未覆盖）`);
   if (r.style_cards_stale) bits.push(`${r.style_cards_stale} 张文法卡片原文已失配，已退回草稿`);
   else if (r.style_cards_reverified) bits.push(`已复核 ${r.style_cards_reverified} 张文法卡片`);

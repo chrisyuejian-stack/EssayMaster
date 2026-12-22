@@ -1,4 +1,4 @@
-import { useState } from 'preact/hooks';
+import { useEffect, useState } from 'preact/hooks';
 import type {
   AiStatus,
   Analysis,
@@ -20,6 +20,8 @@ import { copyText, fmtSize, fmtTime, inputValue, Loading, navigate, ReviewBadge,
 import { reextractAndRepairPaper, summarizeReextract } from '../lib/reprocess';
 import {
   FACET_LABELS,
+  GROUP_LABELS,
+  JOURNAL_TIERS,
   NOTE_KIND_LABELS,
   NOTE_KINDS,
   PAPER_STATUSES,
@@ -28,6 +30,7 @@ import {
   REVIEW_STATUSES,
   SECTION_LABELS,
   SECTION_TYPES,
+  TIER_LABELS,
 } from '../../../src/shared/constants';
 
 interface Dossier {
@@ -144,13 +147,7 @@ export function PaperDetail({ id, query }: { id: string; query: URLSearchParams 
               reloadDossier={d.reload}
             />
           )}
-          {tab === 'bib' && (
-            <BibTab
-              key={`${d.data.paper.title}|${d.data.paper.doi}|${d.data.paper.printed_page_offset}|${d.data.paper.journal_id}`}
-              paper={d.data.paper}
-              reload={d.reload}
-            />
-          )}
+          {tab === 'bib' && <BibTab key={d.data.paper.id} paper={d.data.paper} reload={d.reload} />}
           {tab === 'notes' && <NotesTab id={id} notes={d.data.notes} reload={d.reload} />}
           {tab === 'admin' && <AdminTab paper={d.data.paper} reload={d.reload} />}
         </>
@@ -1297,11 +1294,8 @@ function PagesTab({
 // Tab 5：题录 / Tab 6：笔记 / Tab 7：管理
 // ---------------------------------------------------------------------------
 
-function BibTab({ paper, reload }: { paper: Paper; reload: () => void }) {
-  const journals = useAsync(() => api.get<Journal[]>('/journals'), []);
-  const aiStatus = useAsync(() => api.get<AiStatus>('/ai/status'), []);
-  const [busy, setBusy] = useState(false);
-  const [f, setF] = useState({
+function paperToBibForm(paper: Paper) {
+  return {
     title: paper.title,
     subtitle: paper.subtitle ?? '',
     title_en: paper.title_en ?? '',
@@ -1319,7 +1313,17 @@ function BibTab({ paper, reload }: { paper: Paper; reload: () => void }) {
     abstract: paper.abstract ?? '',
     language: paper.language,
     printed_page_offset: paper.printed_page_offset === null ? '' : String(paper.printed_page_offset),
-  });
+  };
+}
+
+function BibTab({ paper, reload }: { paper: Paper; reload: () => Promise<unknown> | void }) {
+  const journals = useAsync(() => api.get<Journal[]>('/journals'), []);
+  const aiStatus = useAsync(() => api.get<AiStatus>('/ai/status'), []);
+  const [busy, setBusy] = useState(false);
+  const [f, setF] = useState(() => paperToBibForm(paper));
+  useEffect(() => {
+    setF(paperToBibForm(paper));
+  }, [paper.id, paper.updated_at]);
   const [msg, setMsg] = useState<string | null>(null);
   const [overwriteManual, setOverwriteManual] = useState(false);
   const set = (k: keyof typeof f) => (e: Event) => setF({ ...f, [k]: inputValue(e) });
@@ -1355,7 +1359,7 @@ function BibTab({ paper, reload }: { paper: Paper; reload: () => void }) {
         printed_page_offset: f.printed_page_offset.trim() === '' ? null : Number(f.printed_page_offset),
       });
       setMsg('已保存');
-      reload();
+      await reload();
     } catch (e) {
       setMsg(e instanceof ApiError ? `保存失败：${e.body.error}` : String(e));
     }
@@ -1366,6 +1370,9 @@ function BibTab({ paper, reload }: { paper: Paper; reload: () => void }) {
       <input value={f[k]} onInput={set(k)} />
     </>
   );
+  const journalsByTier = (journals.data ?? []).reduce<Record<string, Journal[]>>((m, j) => ((m[j.tier] ??= []).push(j), m), {});
+  const tierOrder = [...JOURNAL_TIERS, ...Object.keys(journalsByTier).filter((t) => !(JOURNAL_TIERS as readonly string[]).includes(t))];
+
   return (
     <div class="panel" style={{ maxWidth: '820px' }}>
       <div class="form">
@@ -1375,15 +1382,28 @@ function BibTab({ paper, reload }: { paper: Paper; reload: () => void }) {
         {input('authors', '作者')}
         <label>期刊</label>
         <select value={f.journal_id} onChange={set('journal_id')}>
-          <option value="">（未归属）</option>
+          <option value="" selected={!f.journal_id}>
+            （未归属）
+          </option>
           {f.journal_id && !(journals.data ?? []).some((j) => j.id === f.journal_id) && (
-            <option value={f.journal_id}>{paper.journal_name || f.journal_id}</option>
-          )}
-          {(journals.data ?? []).map((j) => (
-            <option key={j.id} value={j.id}>
-              {j.name_zh}
+            <option value={f.journal_id} selected>
+              {paper.journal_name || f.journal_id}
             </option>
-          ))}
+          )}
+          {tierOrder.map((tier) => {
+            const js = journalsByTier[tier];
+            if (!js?.length) return null;
+            return (
+              <optgroup key={tier} label={TIER_LABELS[tier as keyof typeof TIER_LABELS] ?? tier}>
+                {js.map((j) => (
+                  <option key={j.id} value={j.id} selected={f.journal_id === j.id}>
+                    {j.name_zh}
+                    {j.journal_group ? ` · ${GROUP_LABELS[j.journal_group as keyof typeof GROUP_LABELS] ?? ''}` : ''}
+                  </option>
+                ))}
+              </optgroup>
+            );
+          })}
         </select>
         {input('pub_year', '年份')}
         {input('volume', '卷')}
@@ -1423,9 +1443,8 @@ function BibTab({ paper, reload }: { paper: Paper; reload: () => void }) {
                   overwriteManual,
                   onStep: (s) => setMsg(s),
                 });
-                journals.reload();
+                await Promise.all([journals.reload(), reload()]);
                 setMsg(summarizeReextract(r, '重提取与题录修复完成'));
-                reload();
               } catch (e) {
                 setMsg(e instanceof ApiError ? `失败：${e.body.error}` : String(e));
               } finally {
@@ -1452,10 +1471,17 @@ function BibTab({ paper, reload }: { paper: Paper; reload: () => void }) {
                 setBusy(true);
                 setMsg('DeepSeek (v4-pro · max) 核对题录中…');
                 try {
-                  const r = await api.post<{ journal_created?: boolean; journal_name?: string | null }>(`/papers/${paper.id}/ai-fix-meta`, {});
-                  journals.reload();
-                  setMsg(r.journal_created && r.journal_name ? `DeepSeek 题录修正完成，已自动录入新期刊「${r.journal_name}」` : 'DeepSeek 题录修正完成');
-                  reload();
+                  const r = await api.post<{ journal_id?: string | null; journal_created?: boolean; journal_name?: string | null }>(
+                    `/papers/${paper.id}/ai-fix-meta`,
+                    {},
+                  );
+                  await Promise.all([journals.reload(), reload()]);
+                  if (r.journal_id) setF((prev) => ({ ...prev, journal_id: r.journal_id! }));
+                  setMsg(
+                    r.journal_created && r.journal_name
+                      ? `DeepSeek 题录修正完成，已自动录入新期刊「${r.journal_name}」并选中`
+                      : 'DeepSeek 题录修正完成',
+                  );
                 } catch (e) {
                   setMsg(e instanceof ApiError ? `失败：${e.body.error}` : String(e));
                 } finally {

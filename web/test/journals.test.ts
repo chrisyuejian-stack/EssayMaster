@@ -236,4 +236,45 @@ describe('DeepSeek 题录抽取与分拣自动登记期刊', () => {
     const listed = await listJournals(db);
     expect(listed.some((j) => j.id === triage.journal_id)).toBe(true);
   });
+
+  it('纠正张冠李戴的 journal_id 并兼容非标准 journal_tier 字符串，同时保留带副刊名的正确匹配', async () => {
+    const db = new MemoryD1().asD1();
+
+    // 模型误填“国际安全研究”的 id，但 journal_hint 实为“国家安全研究”，且 tier 写成“CSSCI扩展版”
+    mockDeepSeekJson({
+      title: '总体国家安全观视域研究',
+      authors: [{ name: '李四' }],
+      journal_id: 'jn_zh_006',
+      journal_hint: '国家安全研究',
+      journal_tier: 'CSSCI扩展版',
+      language: '中文',
+      keywords: [],
+    });
+    const created = await extractMetaWithDeepSeek(dsEnv(db), {
+      page_count: 1,
+      sample_pages: [{ pdf_page: 1, body_text: '国家安全研究 2026年第1期' }],
+    });
+    expect(created.journal_created).toBe(true);
+    expect(created.meta.journal_id).not.toBe('jn_zh_006');
+    expect(created.meta.journal_name).toBe('国家安全研究');
+    const saved = await findJournalByName(db, '国家安全研究');
+    expect(saved?.tier).toBe('CSSCI_EXT');
+
+    // 刊头带括号副标题“外交评论（外交学院学报）”且 id 为 jn_zh_002 时，不误建重复新刊
+    mockDeepSeekJson({
+      title: '大国外交战略研究',
+      authors: [{ name: '王五' }],
+      journal_id: 'jn_zh_002',
+      journal_hint: '外交评论（外交学院学报）',
+      journal_tier: 'CSSCI源刊',
+      language: 'zh',
+      keywords: [],
+    });
+    const matched = await extractMetaWithDeepSeek(dsEnv(db), {
+      page_count: 1,
+      sample_pages: [{ pdf_page: 1, body_text: '外交评论（外交学院学报）' }],
+    });
+    expect(matched.journal_created).toBe(false);
+    expect(matched.meta.journal_id).toBe('jn_zh_002');
+  });
 });
