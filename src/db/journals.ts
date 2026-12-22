@@ -1,8 +1,10 @@
-import type { Actor } from '../env';
-import { newId, nowIso } from '../lib/util';
 import type { z } from 'zod';
-import type { journalPayloadSchema } from '../schemas';
+import type { Actor } from '../env';
+import { newId, nowIso, parseJson } from '../lib/util';
+import type { JournalProfilePayload, journalPayloadSchema } from '../schemas';
+import type { ReviewStatus } from '../shared/constants';
 import { activityStmt } from './activity';
+import { DomainValidationError } from './theory';
 
 export interface JournalRow {
   id: string;
@@ -18,6 +20,9 @@ export interface JournalRow {
   created_at: string;
   updated_at: string;
   paper_count?: number;
+  card_count?: number;
+  current_profile_version?: number | null;
+  current_profile_status?: ReviewStatus | null;
 }
 
 export async function listJournals(db: D1Database, opts: { tier?: string; group?: string } = {}): Promise<JournalRow[]> {
@@ -33,7 +38,11 @@ export async function listJournals(db: D1Database, opts: { tier?: string; group?
   }
   const { results } = await db
     .prepare(
-      `SELECT j.*, (SELECT count(*) FROM papers p WHERE p.journal_id = j.id) AS paper_count
+      `SELECT j.*,
+         (SELECT count(*) FROM papers p WHERE p.journal_id = j.id) AS paper_count,
+         (SELECT count(*) FROM style_cards sc WHERE sc.journal_id = j.id AND sc.review_status != 'rejected') AS card_count,
+         (SELECT jp.version FROM journal_profiles jp WHERE jp.journal_id = j.id AND jp.is_current = 1 ORDER BY jp.version DESC LIMIT 1) AS current_profile_version,
+         (SELECT jp.review_status FROM journal_profiles jp WHERE jp.journal_id = j.id AND jp.is_current = 1 ORDER BY jp.version DESC LIMIT 1) AS current_profile_status
        FROM journals j ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
        ORDER BY j.language DESC, CASE j.tier WHEN 'CSSCI' THEN 0 WHEN 'CSSCI_EXT' THEN 1 WHEN 'SSCI' THEN 2 ELSE 3 END, j.id`,
     )
@@ -43,7 +52,17 @@ export async function listJournals(db: D1Database, opts: { tier?: string; group?
 }
 
 export async function getJournal(db: D1Database, id: string): Promise<JournalRow | null> {
-  return db.prepare('SELECT * FROM journals WHERE id = ?').bind(id).first<JournalRow>();
+  return db
+    .prepare(
+      `SELECT j.*,
+         (SELECT count(*) FROM papers p WHERE p.journal_id = j.id) AS paper_count,
+         (SELECT count(*) FROM style_cards sc WHERE sc.journal_id = j.id AND sc.review_status != 'rejected') AS card_count,
+         (SELECT jp.version FROM journal_profiles jp WHERE jp.journal_id = j.id AND jp.is_current = 1 ORDER BY jp.version DESC LIMIT 1) AS current_profile_version,
+         (SELECT jp.review_status FROM journal_profiles jp WHERE jp.journal_id = j.id AND jp.is_current = 1 ORDER BY jp.version DESC LIMIT 1) AS current_profile_status
+       FROM journals j WHERE j.id = ?`,
+    )
+    .bind(id)
+    .first<JournalRow>();
 }
 
 /** 按中文名或英文名（忽略大小写、书名号）查找期刊。 */
@@ -115,4 +134,360 @@ export async function updateJournal(db: D1Database, id: string, patch: Partial<J
     db.prepare(`UPDATE journals SET ${sets.join(', ')} WHERE id = ?`).bind(...params, id),
     activityStmt(db, actor, { action: 'update', entity_type: 'journal', entity_id: id, diff: patch }),
   ]);
+}
+
+// ---------------------------------------------------------------------------
+// P3：多版本期刊风格档案（journal_profiles）与实时语料统计
+// ---------------------------------------------------------------------------
+
+export interface JournalProfileRow {
+  id: string;
+  journal_id: string;
+  version: number;
+  is_current: boolean;
+  based_on_paper_ids: string[];
+  structure_patterns: string | null;
+  preferred_moves: string | null;
+  stylistic_traits: string | null;
+  taboos: string | null;
+  citation_format: string | null;
+  summary: string | null;
+  created_by: 'user' | 'ai';
+  client: string | null;
+  model: string | null;
+  review_status: ReviewStatus;
+  created_at: string;
+  updated_at: string;
+  reviewed_at: string | null;
+}
+
+type RawJournalProfile = Omit<JournalProfileRow, 'based_on_paper_ids' | 'is_current'> & {
+  based_on_paper_ids: string;
+  is_current: number;
+};
+
+const toJournalProfile = (r: RawJournalProfile): JournalProfileRow => ({
+  ...r,
+  is_current: Boolean(r.is_current),
+  based_on_paper_ids: parseJson<string[]>(r.based_on_paper_ids, []),
+});
+
+export interface JournalCorpusStats {
+  paper_count: number;
+  reviewed_paper_count: number;
+  deep_read_paper_count: number;
+  avg_page_count: number | null;
+  theory_model_count: number;
+  style_card_count: number;
+  approved_card_count: number;
+  section_distribution: { section_type: string; count: number }[];
+  top_rhetorical_moves: { move_name: string; count: number; share_pct: number }[];
+  top_paradigms: { name: string; count: number }[];
+  top_methodologies: { name: string; count: number }[];
+  papers: { id: string; title: string; pub_year: number | null; issue: string | null; page_count: number; status: string }[];
+}
+
+export async function getJournalCorpusStats(db: D1Database, journalId: string): Promise<JournalCorpusStats> {
+  const [countsRes, secRes, moveRes, tagRes, papersRes] = await db.batch([
+    db
+      .prepare(
+        `SELECT
+           (SELECT count(*) FROM papers WHERE journal_id = ?1) AS paper_count,
+           (SELECT count(*) FROM papers WHERE journal_id = ?1 AND status = 'reviewed') AS reviewed_paper_count,
+           (SELECT count(*) FROM papers WHERE journal_id = ?1 AND status IN ('theory_done', 'style_done', 'reviewed')) AS deep_read_paper_count,
+           (SELECT round(avg(page_count), 1) FROM papers WHERE journal_id = ?1 AND page_count > 0) AS avg_page_count,
+           (SELECT count(*) FROM theory_models tm JOIN papers p ON p.id = tm.paper_id WHERE p.journal_id = ?1 AND tm.review_status != 'rejected') AS theory_model_count,
+           (SELECT count(*) FROM style_cards WHERE journal_id = ?1 AND review_status != 'rejected') AS style_card_count,
+           (SELECT count(*) FROM style_cards WHERE journal_id = ?1 AND review_status = 'approved') AS approved_card_count`,
+      )
+      .bind(journalId),
+    db
+      .prepare(
+        `SELECT section_type, count(*) AS count
+         FROM style_cards WHERE journal_id = ? AND review_status != 'rejected'
+         GROUP BY section_type ORDER BY count DESC`,
+      )
+      .bind(journalId),
+    db
+      .prepare(
+        `SELECT coalesce(t.name, '未分类动作') AS move_name, count(*) AS count
+         FROM style_cards sc LEFT JOIN taxonomy_terms t ON t.id = sc.move_term_id
+         WHERE sc.journal_id = ? AND sc.review_status != 'rejected'
+         GROUP BY move_name ORDER BY count DESC LIMIT 12`,
+      )
+      .bind(journalId),
+    db
+      .prepare(
+        `SELECT t.facet, t.name, count(*) AS count
+         FROM paper_tags pt
+         JOIN papers p ON p.id = pt.paper_id
+         JOIN taxonomy_terms t ON t.id = pt.term_id
+         WHERE p.journal_id = ? AND pt.review_status != 'rejected' AND t.facet IN ('paradigm', 'methodology')
+         GROUP BY t.id ORDER BY count DESC`,
+      )
+      .bind(journalId),
+    db
+      .prepare(
+        `SELECT id, title, pub_year, issue, page_count, status
+         FROM papers WHERE journal_id = ? ORDER BY coalesce(pub_year, 0) DESC, created_at DESC LIMIT 50`,
+      )
+      .bind(journalId),
+  ]);
+
+  const c = (countsRes?.results?.[0] ?? {}) as {
+    paper_count?: number;
+    reviewed_paper_count?: number;
+    deep_read_paper_count?: number;
+    avg_page_count?: number | null;
+    theory_model_count?: number;
+    style_card_count?: number;
+    approved_card_count?: number;
+  };
+  const totalCards = c.style_card_count ?? 0;
+  const movesRaw = (moveRes?.results ?? []) as { move_name: string; count: number }[];
+  const tagsRaw = (tagRes?.results ?? []) as { facet: string; name: string; count: number }[];
+
+  return {
+    paper_count: c.paper_count ?? 0,
+    reviewed_paper_count: c.reviewed_paper_count ?? 0,
+    deep_read_paper_count: c.deep_read_paper_count ?? 0,
+    avg_page_count: c.avg_page_count ?? null,
+    theory_model_count: c.theory_model_count ?? 0,
+    style_card_count: totalCards,
+    approved_card_count: c.approved_card_count ?? 0,
+    section_distribution: (secRes?.results ?? []) as { section_type: string; count: number }[],
+    top_rhetorical_moves: movesRaw.map((m) => ({
+      move_name: m.move_name,
+      count: m.count,
+      share_pct: totalCards > 0 ? Math.round((m.count / totalCards) * 1000) / 10 : 0,
+    })),
+    top_paradigms: tagsRaw.filter((t) => t.facet === 'paradigm').map(({ name, count }) => ({ name, count })),
+    top_methodologies: tagsRaw.filter((t) => t.facet === 'methodology').map(({ name, count }) => ({ name, count })),
+    papers: (papersRes?.results ?? []) as JournalCorpusStats['papers'],
+  };
+}
+
+export async function getJournalProfileById(db: D1Database, id: string): Promise<JournalProfileRow | null> {
+  const r = await db.prepare('SELECT * FROM journal_profiles WHERE id = ?').bind(id).first<RawJournalProfile>();
+  return r ? toJournalProfile(r) : null;
+}
+
+export async function listJournalProfiles(db: D1Database, journalId: string): Promise<JournalProfileRow[]> {
+  const { results } = await db
+    .prepare('SELECT * FROM journal_profiles WHERE journal_id = ? ORDER BY version DESC')
+    .bind(journalId)
+    .all<RawJournalProfile>();
+  return results.map(toJournalProfile);
+}
+
+export async function getJournalProfileBundle(
+  db: D1Database,
+  journalId: string,
+  opts: { version?: number; include_stats?: boolean } = {},
+): Promise<{
+  journal: JournalRow;
+  current_profile: JournalProfileRow | null;
+  pending_draft: JournalProfileRow | null;
+  requested_profile: JournalProfileRow | null;
+  versions: JournalProfileRow[];
+  corpus_stats?: JournalCorpusStats;
+} | null> {
+  const journal = await getJournal(db, journalId);
+  if (!journal) return null;
+  const versions = await listJournalProfiles(db, journalId);
+  const current = versions.find((v) => v.is_current) ?? versions.find((v) => v.review_status === 'approved') ?? versions[0] ?? null;
+  const pendingDraft = versions.find((v) => v.review_status === 'draft' && v.id !== current?.id) ?? null;
+  const requested = opts.version !== undefined ? (versions.find((v) => v.version === opts.version) ?? null) : current;
+  const stats = opts.include_stats !== false ? await getJournalCorpusStats(db, journalId) : undefined;
+  return {
+    journal,
+    current_profile: current,
+    pending_draft: pendingDraft,
+    requested_profile: requested,
+    versions,
+    ...(stats ? { corpus_stats: stats } : {}),
+  };
+}
+
+/**
+ * 新增期刊风格档案版本：
+ * - 用户直接写入时：review_status = 'approved' 并直接切换为 is_current = 1；
+ * - AI 写入时：review_status = 'draft'；若该刊已有 approved 的当前版本，则保持已认可版本为 is_current = 1，
+ *   新草稿作为待审新版本（避免 AI 草稿静默覆盖用户已定稿的期刊档案）；若尚无 approved 版本，则新草稿设为 is_current = 1。
+ */
+export async function createJournalProfileVersion(
+  db: D1Database,
+  journalId: string,
+  input: JournalProfilePayload,
+  actor: Actor,
+): Promise<JournalProfileRow> {
+  const journal = await getJournal(db, journalId);
+  if (!journal) throw new DomainValidationError('journal_not_found', `未找到期刊 ${journalId}。`);
+
+  const paperIds = [...new Set((input.based_on_paper_ids ?? []).map((s) => s.trim()).filter(Boolean))];
+  if (paperIds.length > 0) {
+    const placeholders = paperIds.map(() => '?').join(',');
+    const { results: found } = await db
+      .prepare(`SELECT id FROM papers WHERE id IN (${placeholders})`)
+      .bind(...paperIds)
+      .all<{ id: string }>();
+    const foundSet = new Set((found ?? []).map((r) => r.id));
+    const missing = paperIds.filter((pid) => !foundSet.has(pid));
+    if (missing.length > 0) {
+      throw new DomainValidationError('paper_not_found', `based_on_paper_ids 中存在未知论文 ID：${missing.join('、')}。`);
+    }
+  } else {
+    // 未传时自动采集该刊当前库内所有论文 ID 作为依据快照
+    const { results: jPapers } = await db
+      .prepare('SELECT id FROM papers WHERE journal_id = ? ORDER BY created_at ASC')
+      .bind(journalId)
+      .all<{ id: string }>();
+    for (const r of jPapers ?? []) paperIds.push(r.id);
+  }
+
+  const meta = await db
+    .prepare(
+      `SELECT
+         coalesce(max(version), 0) AS max_ver,
+         sum(CASE WHEN is_current = 1 AND review_status = 'approved' THEN 1 ELSE 0 END) AS has_approved_current
+       FROM journal_profiles WHERE journal_id = ?`,
+    )
+    .bind(journalId)
+    .first<{ max_ver: number; has_approved_current: number | null }>();
+
+  const nextVersion = (meta?.max_ver ?? 0) + 1;
+  const review: ReviewStatus = actor.actor === 'user' ? 'approved' : 'draft';
+  const makeCurrent = actor.actor === 'user' || !(meta?.has_approved_current && meta.has_approved_current > 0);
+  const id = newId('jp');
+  const now = nowIso();
+
+  const stmts: D1PreparedStatement[] = [];
+  if (makeCurrent) {
+    stmts.push(db.prepare('UPDATE journal_profiles SET is_current = 0 WHERE journal_id = ? AND is_current = 1').bind(journalId));
+  }
+  stmts.push(
+    db
+      .prepare(
+        `INSERT INTO journal_profiles (
+           id, journal_id, version, is_current, based_on_paper_ids,
+           structure_patterns, preferred_moves, stylistic_traits, taboos, citation_format, summary,
+           created_by, client, model, review_status, created_at, updated_at, reviewed_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .bind(
+        id,
+        journalId,
+        nextVersion,
+        makeCurrent ? 1 : 0,
+        JSON.stringify(paperIds),
+        input.structure_patterns ?? null,
+        input.preferred_moves ?? null,
+        input.stylistic_traits ?? null,
+        input.taboos ?? null,
+        input.citation_format ?? null,
+        input.summary,
+        actor.actor,
+        actor.client,
+        actor.model ?? null,
+        review,
+        now,
+        now,
+        review === 'approved' ? now : null,
+      ),
+    activityStmt(db, actor, {
+      action: 'create_profile',
+      entity_type: 'journal_profile',
+      entity_id: id,
+      summary: `${journal.name_zh} v${nextVersion}（${review}）`,
+      diff: { version: nextVersion, based_on_count: paperIds.length },
+    }),
+  );
+
+  await db.batch(stmts);
+  return (await getJournalProfileById(db, id))!;
+}
+
+export async function updateJournalProfileById(
+  db: D1Database,
+  id: string,
+  patch: Partial<JournalProfilePayload>,
+  actor: Actor,
+): Promise<JournalProfileRow | null> {
+  const existing = await getJournalProfileById(db, id);
+  if (!existing) return null;
+  const now = nowIso();
+  const merged = {
+    based_on_paper_ids: patch.based_on_paper_ids ?? existing.based_on_paper_ids,
+    summary: patch.summary ?? existing.summary ?? '',
+    structure_patterns: patch.structure_patterns !== undefined ? patch.structure_patterns : existing.structure_patterns,
+    preferred_moves: patch.preferred_moves !== undefined ? patch.preferred_moves : existing.preferred_moves,
+    stylistic_traits: patch.stylistic_traits !== undefined ? patch.stylistic_traits : existing.stylistic_traits,
+    taboos: patch.taboos !== undefined ? patch.taboos : existing.taboos,
+    citation_format: patch.citation_format !== undefined ? patch.citation_format : existing.citation_format,
+  };
+  await db.batch([
+    db
+      .prepare(
+        `UPDATE journal_profiles
+         SET based_on_paper_ids = ?, structure_patterns = ?, preferred_moves = ?, stylistic_traits = ?,
+             taboos = ?, citation_format = ?, summary = ?, updated_at = ?
+         WHERE id = ?`,
+      )
+      .bind(
+        JSON.stringify(merged.based_on_paper_ids),
+        merged.structure_patterns ?? null,
+        merged.preferred_moves ?? null,
+        merged.stylistic_traits ?? null,
+        merged.taboos ?? null,
+        merged.citation_format ?? null,
+        merged.summary,
+        now,
+        id,
+      ),
+    activityStmt(db, actor, {
+      action: 'update',
+      entity_type: 'journal_profile',
+      entity_id: id,
+      summary: `v${existing.version}`,
+      diff: patch,
+    }),
+  ]);
+  return getJournalProfileById(db, id);
+}
+
+/** 审核或切换期刊档案当前生效版本。当状态设为 approved 时自动切换为该刊当前生效版本（is_current = 1）。 */
+export async function reviewJournalProfile(
+  db: D1Database,
+  id: string,
+  status: ReviewStatus,
+  actor: Actor,
+  opts: { set_current?: boolean } = {},
+): Promise<JournalProfileRow | null> {
+  const existing = await getJournalProfileById(db, id);
+  if (!existing) return null;
+  const now = nowIso();
+  const makeCurrent = opts.set_current ?? status === 'approved';
+  const stmts: D1PreparedStatement[] = [];
+  if (makeCurrent) {
+    stmts.push(
+      db.prepare('UPDATE journal_profiles SET is_current = 0 WHERE journal_id = ? AND is_current = 1').bind(existing.journal_id),
+    );
+  }
+  stmts.push(
+    db
+      .prepare(
+        `UPDATE journal_profiles
+         SET review_status = ?, reviewed_at = ?, updated_at = ?, is_current = CASE WHEN ? = 1 THEN 1 ELSE is_current END
+         WHERE id = ?`,
+      )
+      .bind(status, now, now, makeCurrent ? 1 : 0, id),
+    activityStmt(db, actor, {
+      action: status === 'approved' ? 'approve' : status === 'rejected' ? 'reject' : 'update',
+      entity_type: 'journal_profile',
+      entity_id: id,
+      summary: `v${existing.version}${makeCurrent ? '（设为当前版本）' : ''}`,
+    }),
+  );
+  await db.batch(stmts);
+  return getJournalProfileById(db, id);
 }

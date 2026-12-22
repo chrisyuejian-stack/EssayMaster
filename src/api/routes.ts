@@ -15,7 +15,16 @@ import {
 } from '../auth/auth';
 import { listOAuthGrants, revokeOAuthGrantById } from '../auth/oauth';
 import { listActivity } from '../db/activity';
-import { createJournal, getJournal, listJournals, updateJournal } from '../db/journals';
+import {
+  createJournal,
+  createJournalProfileVersion,
+  getJournal,
+  getJournalProfileBundle,
+  listJournals,
+  reviewJournalProfile,
+  updateJournal,
+  updateJournalProfileById,
+} from '../db/journals';
 import {
   advanceStatus,
   createPaper,
@@ -52,10 +61,12 @@ import {
   reviewTheoryModel,
   saveTheoryModel,
 } from '../db/theory';
+import { compareJournals } from '../db/writing';
 import {
   bibliographicPatchSchema,
   createPaperSchema,
   journalPayloadSchema,
+  journalProfilePayloadSchema,
   notePayloadSchema,
   pagesUploadSchema,
   styleCardPayloadSchema,
@@ -70,7 +81,7 @@ import {
   getDeepSeekStatus,
   triagePaperWithDeepSeek,
 } from '../ai/deepseek';
-import { MAX_PDF_BYTES, PAPER_STATUSES, REVIEW_STATUSES } from '../shared/constants';
+import { MAX_PDF_BYTES, PAPER_STATUSES, REVIEW_STATUSES, SECTION_TYPES } from '../shared/constants';
 
 type AppEnv = { Bindings: Env };
 const USER: Actor = { actor: 'user', client: 'web' };
@@ -495,6 +506,51 @@ api.patch('/journals/:id', async (c) => {
   if (body instanceof Response) return body;
   await updateJournal(c.env.DB, c.req.param('id'), body, USER);
   return c.json({ ok: true });
+});
+
+api.get('/journals/:id/profile', async (c) => {
+  const ver = c.req.query('version');
+  const bundle = await getJournalProfileBundle(c.env.DB, c.req.param('id'), {
+    version: ver ? Number(ver) : undefined,
+    include_stats: true,
+  });
+  return bundle ? c.json(bundle) : bad(c, 'not_found', 404);
+});
+
+api.post('/journals/:id/profiles', async (c) => {
+  const body = await parseBody(c, journalProfilePayloadSchema);
+  if (body instanceof Response) return body;
+  const created = await createJournalProfileVersion(c.env.DB, c.req.param('id'), body, USER);
+  return c.json({ ok: true, profile: created });
+});
+
+api.patch('/journal-profiles/:id', async (c) => {
+  const body = await parseBody(c, journalProfilePayloadSchema.partial());
+  if (body instanceof Response) return body;
+  const updated = await updateJournalProfileById(c.env.DB, c.req.param('id'), body, USER);
+  return updated ? c.json({ ok: true, profile: updated }) : bad(c, 'not_found', 404);
+});
+
+api.post('/journal-profiles/:id/review', async (c) => {
+  const body = await parseBody(c, z.object({ status: z.enum(REVIEW_STATUSES), set_current: z.boolean().optional() }));
+  if (body instanceof Response) return body;
+  const updated = await reviewJournalProfile(c.env.DB, c.req.param('id'), body.status, USER, {
+    set_current: body.set_current,
+  });
+  return updated ? c.json({ ok: true, profile: updated }) : bad(c, 'not_found', 404);
+});
+
+api.post('/journals/compare', async (c) => {
+  const body = await parseBody(
+    c,
+    z.object({
+      journals: z.array(z.string().trim().min(1).max(200)).min(2).max(5),
+      section_type: z.enum(SECTION_TYPES).optional(),
+      rhetorical_move: z.string().trim().max(100).optional(),
+    }),
+  );
+  if (body instanceof Response) return body;
+  return c.json(await compareJournals(c.env.DB, body));
 });
 
 // ---------------------------------------------------------------------------

@@ -141,6 +141,9 @@ export interface Journal {
   citation_style: string | null;
   submission_notes: string | null;
   paper_count?: number;
+  card_count?: number;
+  current_profile_version?: number | null;
+  current_profile_status?: string | null;
 }
 
 export interface Term {
@@ -315,4 +318,97 @@ export interface OAuthGrant {
   access_expires_at: string;
   refresh_expires_at: string;
   revoked_at: string | null;
+}
+
+export interface JournalProfile {
+  id: string;
+  journal_id: string;
+  version: number;
+  is_current: boolean;
+  based_on_paper_ids: string[];
+  structure_patterns: string | null;
+  preferred_moves: string | null;
+  stylistic_traits: string | null;
+  taboos: string | null;
+  citation_format: string | null;
+  summary: string | null;
+  created_by: 'user' | 'ai';
+  client: string | null;
+  model: string | null;
+  review_status: string;
+  created_at: string;
+  updated_at: string;
+  reviewed_at: string | null;
+}
+
+export interface JournalCorpusStats {
+  paper_count: number;
+  reviewed_paper_count: number;
+  deep_read_paper_count: number;
+  avg_page_count: number | null;
+  theory_model_count: number;
+  style_card_count: number;
+  approved_card_count: number;
+  section_distribution: { section_type: string; count: number }[];
+  top_rhetorical_moves: { move_name: string; count: number; share_pct: number }[];
+  top_paradigms: { name: string; count: number }[];
+  top_methodologies: { name: string; count: number }[];
+  papers: { id: string; title: string; pub_year: number | null; issue: string | null; page_count: number; status: string }[];
+}
+
+export interface JournalProfileBundle {
+  journal: Journal;
+  current_profile: JournalProfile | null;
+  pending_draft: JournalProfile | null;
+  requested_profile: JournalProfile | null;
+  versions: JournalProfile[];
+  corpus_stats?: JournalCorpusStats;
+}
+
+export interface JournalComparisonItem {
+  journal: {
+    id: string;
+    name_zh: string;
+    name_en: string | null;
+    tier: string;
+    group: string | null;
+    sponsor: string | null;
+    citation_style: string | null;
+    submission_notes: string | null;
+  };
+  profile: {
+    version: number;
+    review_status: string;
+    based_on_count: number;
+    summary: string | null;
+    structure_patterns: string | null;
+    preferred_moves: string | null;
+    stylistic_traits: string | null;
+    taboos: string | null;
+    citation_format: string | null;
+  } | null;
+  corpus_metrics: {
+    paper_count: number;
+    avg_page_count: number | null;
+    theory_model_count: number;
+    style_card_count: number;
+    top_paradigms: { name: string; count: number }[];
+    top_methodologies: { name: string; count: number }[];
+    section_distribution: { section_type: string; count: number }[];
+    focused_moves: { move_name: string; count: number }[];
+  };
+  representative_skeletons: {
+    id: string;
+    section_type: string;
+    rhetorical_move: string | null;
+    abstract_skeleton: string;
+    connectors: string[];
+    usage_notes: string | null;
+    review_status: string;
+  }[];
+}
+
+export interface JournalComparisonResult {
+  focus: { section_type: string | null; section_label: string | null; rhetorical_move: string | null };
+  journals: JournalComparisonItem[];
 }

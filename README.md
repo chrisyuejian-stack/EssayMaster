@@ -9,17 +9,17 @@
 
 设计文档见 [docs/design.md](docs/design.md)。
 
-> 状态：**P1 与 P2（深度阅读、理论模型、去事实化文法卡片与 OAuth 2.1）均已完成并部署**。
+> 状态：**P1（基础可用 + DeepSeek 旗舰初筛）、P2（理论模型 + 逐字核验文法卡 + OAuth 2.1）与 P3（多版本期刊风格档案 + 协同写作支持 + 引文页码防幻觉核查）均已完成并部署**。
 
 ## 目录
 
 | 路径 | 内容 |
 |---|---|
-| `src/` | Worker：`/api/*`（Hono）、`/mcp`（20 个 MCP 工具）、`src/auth/oauth.ts`（OAuth 2.1）、`src/domain/excerpt.ts`（原文逐字核验与去事实化校验）、`src/ai/deepseek.ts`、D1 访问层 |
-| `web/` | Web 后台（Vite + Preact），含 pdf.js 分栏/页下注提取、理论模型与文法卡审核编辑、OAuth 授权管理与 Tesseract OCR |
-| `guides/` | 给 AI 的三阶精读规范（总则、分拣、理论因果解构、去事实化文法卡片），经 `get_reading_guide` 工具提供 |
-| `migrations/` | D1 schema、种子数据（45 种期刊、47 个词条）与 OAuth 2.1 持久化表 |
-| `scripts/` | 种子生成、密码哈希、端到端冒烟测试（含 OAuth 2.1 PKCE 与 P2 校验）、测试 PDF 生成 |
+| `src/` | Worker：`/api/*`（Hono）、`/mcp`（26 个 MCP 工具 + 3 个 MCP Prompts）、`src/auth/oauth.ts`（OAuth 2.1）、`src/domain/excerpt.ts`（原文逐字核验与去事实化校验）、`src/db/writing.ts`（理论矩阵/句法调取/跨刊对比/引文核查）、`src/ai/deepseek.ts` |
+| `web/` | Web 后台（Vite + Preact），含 pdf.js 分栏/页下注提取、理论模型与文法卡审核、多版本期刊风格档案与跨刊对比工作台、OAuth 授权管理与 Tesseract OCR |
+| `guides/` | 给 AI 的五阶规范（总则、分拣、理论因果解构、去事实化文法卡、期刊风格档案、学术协同写作），经 `get_reading_guide` 与自然语言指令路由自动调用 |
+| `migrations/` | D1 schema、种子数据（45 种期刊、47 个词条）、OAuth 2.1 持久化表与检索加固迁移 |
+| `scripts/` | 种子生成、密码哈希、端到端冒烟测试（含 OAuth 2.1 PKCE 与 P1+P2+P3 全流程）、测试 PDF 生成 |
 
 ## 部署
 

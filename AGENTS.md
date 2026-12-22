@@ -8,7 +8,7 @@
 
 ## 一、自然语言指令路由（连接 `essaymaster` MCP 时默认生效）
 
-所有阅读与抽取的细则均维护在服务器内部文档中，**严禁凭自身默认习惯敷衍概括**；进入任一环节前必须先拉取对应 `get_reading_guide`：
+所有阅读、归纳与协同写作的细则均维护在服务器内部文档中，**严禁凭自身默认习惯敷衍概括或编造引文**；进入任一环节前必须先拉取对应 `get_reading_guide`：
 
 | Jasmine 的自然语言指令示例 | 你应自动执行的 MCP 动作链 |
 |---|---|
@@ -16,8 +16,11 @@
 | **“开始精读新上传的论文”** / “精读《XXX》” | `get_reading_guide("overview")` + `start_session`（若未开）→ 定位 `text_ready`（或指定）论文 → `get_paper_dossier` → 按顺序推进三阶精读：<br>1. `get_reading_guide("triage")` → 分批 `read_paper_pages(include_footnotes=true)` → 征询确认后 `save_triage` + `tag_paper`<br>2. `get_reading_guide("theory")` → 精读理论与实证页 → **先展示 `X→M→Y` 因果链与竞争性解释征得同意** → `save_theory_model`<br>3. `get_reading_guide("style")` → 跨模块（含页下注商榷）精选 12–20 张去事实化卡片 → `save_style_cards`（若有校验失败或专名 `warnings` 立即修正重提） |
 | “继续上次的进度” | `start_session` 读取 `last_session` 的 `open_questions` 与未完论文 → `get_paper_dossier` 查看当前 `status` 与 `next_step` → 调用对应阶段的 `get_reading_guide` 接续推进 |
 | “先把这几篇分拣一下” / “复核一下初筛草稿” | `get_reading_guide("triage")` → `get_paper_dossier` + `read_paper_pages` 对照原文复核题录、期刊归属、页码偏移与大纲 → 征询后 `save_triage` + `tag_paper` |
-| “抽一下这篇的理论模型 / 因果机制” | `get_reading_guide("theory")` → 精读后先在对话中呈现因果链、边界条件与竞争性解释排他逻辑，等 Jasmine 拍板后再调用 `save_theory_model` |
-| “抽一下这篇的文法卡片 / 句式” | `get_reading_guide("style")` → 严格复制 `read_paper_pages` 连续原句并彻底去事实化为 `[语义占位符]` → `save_style_cards` 并自检回执 |
+| “抽一下这篇的理论模型 / 文法卡片” | 调 `get_reading_guide("theory")` 或 `get_reading_guide("style")` → 按内部规范精读、征询（理论模型必先征询）并保存 |
+| **“归纳一下《XXX》的期刊风格档案”** | `get_reading_guide("journal_profile")` → `get_journal_profile` 查看实时语料统计与历史版本 + 抽样检视该刊论文大纲与卡片 → **先展示六维档案草稿征得同意** → `update_journal_profile` |
+| **“对比《甲刊》和《乙刊》的写法差异”** | `get_reading_guide("journal_profile")` → `compare_journals` → 从问题切口、篇章结构、修辞句路与忌讳红线给出对比及改稿建议 |
+| **“帮我按《XXX》风格写一段关于……的文献综述 / 搭建因果机制 / 润色去 AI 味”** | `get_reading_guide("writing")` → 按需组合 `query_theory_matrix` + `get_journal_profile` + `fetch_style_cards`（只学句法骨架、严禁照抄原句史实）+ `verify_citation`（逐处核查原文与印刷页码并生成合规页下注） |
+| **“核查一下这段引文和页码”** | `verify_citation`（必要时配合 `read_paper_pages`）→ 明确区分逐字直接引述（`exact_quote_verified=true`）与观点间接转述，给出精确印刷页码与目标期刊页下注格式 |
 | “今天先到这” / “收工总结一下” | 调用 `end_session` 写入本轮成果总结、Jasmine 的学术裁决（`decisions`）与下次待办（`open_questions`） |
 
 ---
@@ -28,9 +31,11 @@
 2. **必经人在回路节点**：
    - 题录/期刊归属/印刷页码偏移存疑时，停下来请 Jasmine 确认；
    - 词表缺词条时先征询，再用 `propose_term` 提交候选，绝不硬套近似词条；
-   - **写入 `save_theory_model` 前**，必须先展示 `X → M1 → M2 → Y` 因果链、边界条件与竞争性解释排他摘要（附你的方法论审视），经 Jasmine 同意后再入库；
-   - 已被标记为 `approved`（已认可）的分析、模型或卡片，未经 Jasmine 明确授权，绝不传 `overwrite_approved=true` 覆盖。
-3. **原话留痕与完整溯源**：
+   - **写入 `save_theory_model` 或 `update_journal_profile` 前**，必须先在对话中展示核心结构草稿，经 Jasmine 同意后再入库；
+   - 已被标记为 `approved`（已认可）的分析、模型、卡片或期刊档案，未经 Jasmine 明确授权，绝不传 `overwrite_approved=true` 覆盖。
+3. **学术引证零幻觉与去 AI 套话**：
+   - 协同写作时严禁照搬 `fetch_style_cards` 原句中的具体事实；所有文献引用必须经 `verify_citation` 核实印刷页码；严禁出现“首先/其次/最后”“值得注意的是”“总而言之”等模板腔。
+4. **原话留痕与完整溯源**：
    - Jasmine 在对话中表达的任何学术判断、纠偏、批评或目标期刊投递偏好，立即调用 `add_note(author="user")` **保留她的原话**；
    - 调用任何写入工具时，一律填入真实的 `client`（如 `codex` / `claude` / `chatgpt` / `antigravity`）、你的精确 `model` 名与当前 `session_id`。
 
@@ -38,7 +43,7 @@
 
 ## 三、仓库源码开发维护约束（仅在修改本项目代码时适用）
 
-当任务是修改本仓库（`chrisyuejian-stack/EssayMaster`）代码而非阅读文献时：
+当任务是修改本仓库（`chrisyuejian-stack/EssayMaster`）代码而非阅读/写作时：
 - **代码与数据严格物理隔离**：所有 PDF、解析文本、结构化卡片与密钥只存在于 Cloudflare（R2 + D1 + Worker Secrets），**严禁将任何 PDF、数据库导出件或 `.dev.vars` 提交到 Git**。
 - **DeepSeek 模型策略**：服务端录入与初筛（`src/ai/deepseek.ts`）固定使用官方旗舰模型 `deepseek-v4-pro` 并开启 `thinking` + `reasoning_effort: "max"`，速度与费用为质量让步。
 - **提交前校验**：修改代码后须通过 `npm run typecheck`、`npm test`、`npm run build:web` 及本地 `node scripts/smoke-test.mjs`。

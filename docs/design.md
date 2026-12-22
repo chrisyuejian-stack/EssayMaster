@@ -1,8 +1,8 @@
-# EssayMaster 设计文档（v0.3）
+# EssayMaster 设计文档（v0.4）
 
 > 个人自用的学术文献库 + 远程 MCP 服务器，服务于中文国际关系 CSSCI 论文（兼容英文 SSCI）的深度阅读、分类标注与协同写作。
 >
-> 状态：**P1 与 P2 已实现并部署**（见 §15、§17）；P3 写作支持待下一阶段实现。
+> 状态：**P1、P2 与 P3 均已实现并部署**（见 §15、§17）；P4 可选增强按后续实际需要决定。
 
 ---
 
@@ -513,7 +513,7 @@ stateDiagram-v2
 |---|---|---|
 | **P1 基础可用** ✅ | 项目骨架、D1 schema 与种子数据、Web 登录、上传与浏览器端提取（含 OCR 兜底）、分页文本与全文检索、静态令牌认证；Web 后台全部页面（含审核、标签、词表、活动日志、阅读会话）；MCP 14 个工具 | 用真实知网论文验证提取质量；Codex/Antigravity 能连上并完成分拣 |
 | **P2 深度阅读** ✅ | 跨页全局字号 + 分栏独立页下注分离；理论模型与去事实化文法卡片写入及校验（原文连续逐字匹配、`[语义占位符]` 约束、专名残留告警）；对应 Web 审核编辑界面与国关阅读规范（`20-theory.md` / `30-style-cards.md`）；纯 D1 版 OAuth 2.1（RFC 9728 / RFC 8414 / DCR / CIMD / PKCE `S256` / `refresh_token` 轮换，接入 Claude/ChatGPT 网页版）；MCP 工具扩充至 20 个 | 本地与云端客户端均可完成“分拣 → 理论模型 → 去事实化文法卡”完整三阶精读流程 |
-| **P3 写作支持** | `query_theory_matrix` `fetch_style_cards` `compare_journals` `verify_citation`、期刊风格档案、MCP Prompts | 能基于库内数据完成一段文献综述的协同写作 |
+| **P3 写作支持** ✅ | `query_theory_matrix`、`fetch_style_cards`（同组期刊降级补齐 + 防抄袭/去 AI 约束）、`compare_journals`、`verify_citation`（逐字引文校验 + CSSCI/SSCI 页下注格式化）、多版本期刊风格档案（`get_journal_profile` / `update_journal_profile` + Web「期刊」工作台）、3 个内置 MCP Prompts（`literature-dialogue` / `mechanism-architect` / `de-ai-polisher`）；MCP 工具扩充至 26 个 | 能基于库内数据完成学术史对话型文献综述、因果机制构建与去 AI 润色全流程 |
 | **P4 可选增强** | Workers AI 向量检索、OCR 改进、数据导出与备份脚本 | 按实际需要决定 |
 
 ---

@@ -235,12 +235,27 @@ await fetch(`${BASE}/oauth/revoke`, {
 });
 check((await mcp(rotated.access_token, 'tools/list', {})).status === 401, 'OAuth /revoke 吊销生效');
 
-console.log('— 静态令牌与 P1+P2 MCP 全流程');
+console.log('— 静态令牌与 P1+P2+P3 MCP 全流程');
 const tok = (await api('POST', '/api/tokens', { name: 'smoke' })).json;
 check(tok.token?.startsWith('em_'), '创建静态令牌');
 const list = await mcp(tok.token, 'tools/list', {});
 const names = (list.json.result?.tools ?? []).map((t) => t.name);
-check(names.length === 20, `tools/list（${names.length}）: ${names.join(', ')}`, list.json);
+check(names.length === 26, `tools/list（${names.length}）: ${names.join(', ')}`, list.json);
+const promptList = await mcp(tok.token, 'prompts/list', {});
+const promptNames = (promptList.json.result?.prompts ?? []).map((p) => p.name);
+check(
+  promptNames.length === 3 && promptNames.includes('literature-dialogue') && promptNames.includes('de-ai-polisher'),
+  `prompts/list（${promptNames.length}）: ${promptNames.join(', ')}`,
+  promptList.json,
+);
+const gotPrompt = await mcp(tok.token, 'prompts/get', {
+  name: 'literature-dialogue',
+  arguments: { topic: '中等强国对冲分化', target_journal: '外交评论' },
+});
+check(
+  gotPrompt.json.result?.messages?.[0]?.content?.text?.includes('query_theory_matrix'),
+  'prompts/get("literature-dialogue")',
+);
 
 const ss = toolJson(await call(tok.token, 'start_session', { goal: '冒烟测试', model: 'smoke-model' }));
 check(ss.session_id, 'start_session');
@@ -392,10 +407,88 @@ check(
   dos.counts,
 );
 
-console.log('— 审核保护');
+console.log('— 审核保护与 P3 协同写作支持');
 check((await api('POST', `/api/papers/${pid}/review`, { status: 'approved' })).status === 200, '用户认可分拣分析');
 check((await api('POST', `/api/theory-models/${tmJson.id}/review`, { status: 'approved' })).status === 200, '用户认可理论模型');
-check((await api('POST', `/api/papers/${pid}/style-cards/approve-all`, {})).json.approved === 3, '一键批量认可全部草稿卡片');
+const batchApp = (await api('POST', `/api/papers/${pid}/style-cards/approve-all`, {})).json;
+check(
+  batchApp.approved === 2 && batchApp.skipped === 1,
+  `一键批量认可跳过含专名警告卡片（approved=${batchApp.approved}, skipped=${batchApp.skipped}）`,
+  batchApp,
+);
+
+// P3：期刊风格档案、理论矩阵、句法卡调取、跨刊对比与引文页码核查
+const smokeJournalName = `冒烟测试学刊_${sha.slice(0, 6)}`;
+const createdJ = await api('POST', '/api/journals', {
+  name_zh: smokeJournalName,
+  language: 'zh',
+  tier: 'CSSCI',
+  journal_group: 'theory',
+  citation_style: '页下注每页重新编号',
+});
+check(createdJ.status === 200, '创建测试期刊用于风格档案版本校验');
+
+const upProf1 = toolJson(
+  await call(tok.token, 'update_journal_profile', {
+    journal: smokeJournalName,
+    based_on_paper_ids: [pid],
+    summary: '初版测试档案：偏重微观因果机制与比较案例过程追踪。',
+    taboos: '忌空泛对策口号',
+    model: 'smoke-model',
+    session_id: ss.session_id,
+  }),
+);
+check(upProf1.profile?.version === 1 && upProf1.profile?.is_current === true, 'update_journal_profile 创建 v1 草稿', upProf1);
+check(
+  (await api('POST', `/api/journal-profiles/${upProf1.profile.id}/review`, { status: 'approved' })).status === 200,
+  '后台认可期刊档案 v1',
+);
+const upProf2 = toolJson(
+  await call(tok.token, 'update_journal_profile', {
+    journal: smokeJournalName,
+    based_on_paper_ids: [pid],
+    summary: 'v2 草稿：新增定量混合设计观察。',
+    model: 'smoke-model',
+  }),
+);
+check(upProf2.profile?.version === 2 && upProf2.profile?.is_current === false, '已有 approved 档案时 AI 新草稿不覆盖 is_current');
+const gotProf = toolJson(await call(tok.token, 'get_journal_profile', { journal: smokeJournalName }));
+check(
+  gotProf.current_profile?.version === 1 && gotProf.pending_draft?.version === 2,
+  'get_journal_profile 同时返回当前生效版与待审新草稿',
+);
+
+const qtm = toolJson(await call(tok.token, 'query_theory_matrix', { topic: '结构压力 动员', paradigm: '新古典现实主义' }));
+check(qtm.count >= 1 && qtm.items?.[0]?.causal_chain_summary?.includes('体系结构压力'), 'query_theory_matrix 联合召回因果矩阵', qtm);
+
+const fsc = toolJson(
+  await call(tok.token, 'fetch_style_cards', {
+    journal: '外交评论',
+    section_type: 'literature_review',
+    limit: 5,
+  }),
+);
+check(fsc.cards?.length >= 1 && fsc.writing_constraints?.length >= 3, 'fetch_style_cards 返回目标期刊句法卡与防抄袭约束', fsc);
+
+const cmpJ = toolJson(await call(tok.token, 'compare_journals', { journals: ['外交评论', smokeJournalName] }));
+check(cmpJ.journals?.length === 2, 'compare_journals 跨刊风格与语料对比');
+
+const vc = toolJson(
+  await call(tok.token, 'verify_citation', {
+    claim_or_query: '需要指出的是，本文并非否认制度约束的独立效用，而是强调其作用受制于安全认知边界。',
+    author: '张三',
+    target_journal: smokeJournalName,
+  }),
+);
+check(
+  vc.hit_count >= 1 &&
+    vc.hits?.[0]?.exact_quote_verified === true &&
+    vc.hits?.[0]?.matched_in === 'footnote' &&
+    vc.hits?.[0]?.printed_page === '45' &&
+    vc.hits?.[0]?.formatted_citations?.cssci_footnote?.includes('第45页'),
+  'verify_citation 原句逐字核实 + 页下注精确印刷页码格式化',
+  vc,
+);
 
 const blocked = await call(tok.token, 'save_triage', { paper_id: pid, core_question: '改写' });
 check(blocked.json.result?.isError, '已认可的分拣分析不被静默覆盖');

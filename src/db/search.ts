@@ -140,6 +140,8 @@ export async function corpusOverview(db: D1Database) {
          (SELECT count(*) FROM theory_models WHERE review_status = 'draft') AS draft_theory_models,
          (SELECT count(*) FROM style_cards) AS total_style_cards,
          (SELECT count(*) FROM style_cards WHERE review_status = 'draft') AS draft_style_cards,
+         (SELECT count(*) FROM journal_profiles WHERE is_current = 1) AS total_journal_profiles,
+         (SELECT count(*) FROM journal_profiles WHERE review_status = 'draft') AS draft_journal_profiles,
          (SELECT count(*) FROM papers WHERE journal_id IS NULL) AS papers_without_journal,
          (SELECT count(*) FROM papers) AS total_papers,
          (SELECT count(*) FROM paper_pages) AS total_pages,

@@ -185,3 +185,37 @@ export const styleCardPayloadSchema = z.object({
 });
 export type StyleCardPayload = z.infer<typeof styleCardPayloadSchema>;
 
+// ---------------------------------------------------------------------------
+// P3：多版本期刊风格档案（journal_profiles）
+// ---------------------------------------------------------------------------
+
+export const journalProfilePayloadSchema = z.object({
+  based_on_paper_ids: z
+    .array(z.string().trim().min(1).max(64))
+    .max(200)
+    .default([])
+    .describe('本版风格档案归纳所依据的库内论文 ID 列表'),
+  summary: z.string().trim().min(1).max(4000).describe('一段话概括该刊的学术定位、问题意识偏好与整体行文气质'),
+  structure_patterns: longText
+    .nullable()
+    .optional()
+    .describe('常见篇章结构模式（Markdown）：各模块篇幅分配、引言破题节奏、理论与实证衔接习惯'),
+  preferred_moves: longText
+    .nullable()
+    .optional()
+    .describe('高频修辞动作偏好：文献对话切口、机制推演句路、页下注商榷习惯'),
+  stylistic_traits: longText
+    .nullable()
+    .optional()
+    .describe('句法与语域特征：理论抽象度、史料/数据颗粒度、长短句节奏与常用学术连接词'),
+  taboos: longText
+    .nullable()
+    .optional()
+    .describe('该刊忌讳的写法：如空泛对策口号、教材式文献罗列、生硬西式翻译腔等'),
+  citation_format: longText
+    .nullable()
+    .optional()
+    .describe('注释与引文体例细则：页下注/尾注规范、首次引用与再次引用格式、外文及网络文献著录要点'),
+});
+export type JournalProfilePayload = z.infer<typeof journalProfilePayloadSchema>;
+

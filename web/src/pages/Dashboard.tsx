@@ -11,6 +11,8 @@ interface Overview {
     draft_theory_models?: number;
     total_style_cards?: number;
     draft_style_cards?: number;
+    total_journal_profiles?: number;
+    draft_journal_profiles?: number;
     papers_without_journal?: number;
     total_papers?: number;
     total_pages?: number;
@@ -38,7 +40,11 @@ export function Dashboard() {
   const t = data?.totals ?? {};
   const total = Object.values(data?.by_status ?? {}).reduce((s, v) => s + v, 0);
   const pendingDrafts =
-    (t.draft_analyses ?? 0) + (t.draft_tags ?? 0) + (t.draft_theory_models ?? 0) + (t.draft_style_cards ?? 0);
+    (t.draft_analyses ?? 0) +
+    (t.draft_tags ?? 0) +
+    (t.draft_theory_models ?? 0) +
+    (t.draft_style_cards ?? 0) +
+    (t.draft_journal_profiles ?? 0);
 
   return (
     <Loading error={error} loading={loading}>
@@ -55,12 +61,12 @@ export function Dashboard() {
                 {t.total_theory_models ?? 0} <span class="muted" style={{ fontSize: '15px', fontWeight: 400 }}>/</span>{' '}
                 {t.total_style_cards ?? 0}
               </div>
-              <div class="l">理论模型 / 去事实化文法卡</div>
+              <div class="l">理论模型 / 去事实化文法卡（期刊档案 {t.total_journal_profiles ?? 0}）</div>
             </div>
             <a class={`stat ${pendingDrafts > 0 ? 'alert' : ''}`} href="#/papers">
               <div class="n">{pendingDrafts}</div>
               <div class="l">
-                待审草稿（分拣 {t.draft_analyses ?? 0} · 理论 {t.draft_theory_models ?? 0} · 卡片 {t.draft_style_cards ?? 0} · 标签 {t.draft_tags ?? 0}）
+                待审草稿（分拣 {t.draft_analyses ?? 0} · 理论 {t.draft_theory_models ?? 0} · 卡片 {t.draft_style_cards ?? 0} · 档案 {t.draft_journal_profiles ?? 0}）
               </div>
             </a>
             <a class={`stat ${(t.proposed_terms ?? 0) > 0 ? 'alert' : ''}`} href="#/taxonomy">

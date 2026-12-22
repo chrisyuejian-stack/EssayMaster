@@ -98,10 +98,18 @@ export async function listStyleCards(
     .map((s) => s.trim())
     .filter(Boolean)
     .slice(0, 6);
+  const longTerms = terms.filter((t) => [...t].length >= 3);
+  const shortTerms = terms.filter((t) => [...t].length < 3);
 
-  if (terms.length > 0 && terms.every((t) => [...t].length >= 3)) {
+  for (const term of shortTerms) {
+    const like = `%${term}%`;
+    where.push('(sc.abstract_skeleton LIKE ? OR sc.connectors LIKE ? OR sc.usage_notes LIKE ? OR sc.original_excerpt LIKE ?)');
+    params.push(like, like, like, like);
+  }
+
+  if (longTerms.length > 0) {
     searchMode = 'fts';
-    const match = terms.map((t) => `"${t.replace(/"/g, '""')}"`).join(' ');
+    const match = longTerms.map((t) => `"${t.replace(/"/g, '""')}"`).join(' ');
     const ftsWhere = ['style_cards_fts MATCH ?', ...where].join(' AND ');
     const ftsParams = [match, ...params];
     const total =
@@ -134,13 +142,8 @@ export async function listStyleCards(
     return { total, items: results.map(toStyleCard), search_mode: searchMode };
   }
 
-  if (terms.length > 0) {
+  if (shortTerms.length > 0) {
     searchMode = 'like';
-    for (const term of terms) {
-      const like = `%${term}%`;
-      where.push('(sc.abstract_skeleton LIKE ? OR sc.connectors LIKE ? OR sc.usage_notes LIKE ? OR sc.original_excerpt LIKE ?)');
-      params.push(like, like, like, like);
-    }
   }
 
   const w = where.length ? `WHERE ${where.join(' AND ')}` : '';
