@@ -302,7 +302,12 @@ export async function deletePaper(env: Env, id: string, actor: Actor): Promise<b
   if (!p) return false;
   if (p.r2_key) await env.PAPERS.delete(p.r2_key);
   await env.DB.batch([
-    env.DB.prepare('DELETE FROM notes WHERE target_type = ? AND target_id = ?').bind('paper', id),
+    env.DB.prepare(
+      `DELETE FROM notes
+       WHERE (target_type = 'paper' AND target_id = ?)
+          OR (target_type = 'theory_model' AND target_id IN (SELECT id FROM theory_models WHERE paper_id = ?))
+          OR (target_type = 'style_card' AND target_id IN (SELECT id FROM style_cards WHERE paper_id = ?))`,
+    ).bind(id, id, id),
     env.DB.prepare('DELETE FROM papers WHERE id = ?').bind(id),
     activityStmt(env.DB, actor, { action: 'delete', entity_type: 'paper', entity_id: id, summary: p.title }),
   ]);

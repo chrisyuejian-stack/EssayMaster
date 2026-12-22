@@ -11,7 +11,18 @@
     "directory": "web/dist",
     "binding": "ASSETS",
     "not_found_handling": "single-page-application",
-    "run_worker_first": ["/api/*", "/mcp", "/mcp/*", "/healthz"]
+    "run_worker_first": [
+      "/api/*",
+      "/mcp",
+      "/mcp/*",
+      "/.well-known/*",
+      "/oauth/*",
+      "/register",
+      "/authorize",
+      "/token",
+      "/revoke",
+      "/healthz"
+    ]
   },
   "d1_databases": [
     {

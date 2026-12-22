@@ -227,3 +227,91 @@ export interface AiExtractedMeta {
   abstract: string | null;
   language: 'zh' | 'en';
 }
+
+export interface IndependentVar {
+  name: string;
+  description: string;
+}
+
+export interface MechanismStep {
+  step: string;
+  description: string;
+  evidence_pages: number[];
+}
+
+export interface CompetingExplanation {
+  explanation: string;
+  proponents?: string | null;
+  how_ruled_out: string;
+  evidence_pages?: number[];
+}
+
+export interface EmpiricalCase {
+  case: string;
+  period?: string | null;
+  role?: string | null;
+}
+
+export interface TheoryModel {
+  id: string;
+  paper_id: string;
+  paper_title?: string;
+  journal_id?: string | null;
+  journal_name?: string | null;
+  pub_year?: number | null;
+  label: string;
+  paradigm_term_id: string | null;
+  paradigm_name: string | null;
+  literature_critique: string | null;
+  independent_vars: IndependentVar[];
+  mechanism_chain: MechanismStep[];
+  dependent_var: string | null;
+  scope_conditions: string | null;
+  competing_explanations: CompetingExplanation[];
+  empirical_cases: EmpiricalCase[];
+  created_by: 'user' | 'ai';
+  client: string | null;
+  model: string | null;
+  review_status: string;
+  created_at: string;
+  updated_at: string;
+  reviewed_at: string | null;
+}
+
+export interface StyleCard {
+  id: string;
+  paper_id: string;
+  paper_title?: string;
+  pub_year?: number | null;
+  journal_id: string | null;
+  journal_name: string | null;
+  language: 'zh' | 'en';
+  section_type: string;
+  move_term_id: string | null;
+  move_name: string | null;
+  abstract_skeleton: string;
+  original_excerpt: string;
+  excerpt_pdf_page: number;
+  printed_page: string | null;
+  connectors: string[];
+  usage_notes: string | null;
+  created_by: 'user' | 'ai';
+  client: string | null;
+  model: string | null;
+  review_status: string;
+  created_at: string;
+  updated_at: string;
+  reviewed_at: string | null;
+}
+
+export interface OAuthGrant {
+  id: string;
+  client_id: string;
+  client_name: string;
+  scope: string;
+  created_at: string;
+  last_used_at: string | null;
+  access_expires_at: string;
+  refresh_expires_at: string;
+  revoked_at: string | null;
+}

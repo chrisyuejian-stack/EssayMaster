@@ -63,7 +63,7 @@ export function Papers({ query }: { query: URLSearchParams }) {
     setSelected(next);
   };
 
-  async function runBatch(mode: 'repair' | 'triage') {
+  async function runBatch(mode: 'reextract_only' | 'repair' | 'triage') {
     const targets = items.filter((p) => selected.has(p.id));
     if (!targets.length) return;
     stopRef.current = false;
@@ -92,7 +92,14 @@ export function Papers({ query }: { query: URLSearchParams }) {
         });
 
       try {
-        if (mode === 'repair') {
+        if (mode === 'reextract_only') {
+          await reextractAndRepairPaper(p.id, {
+            autoOcr: false,
+            fixMetaWithAi: false,
+            preserveOffset: p.printed_page_offset !== null,
+            onStep: updateStep,
+          });
+        } else if (mode === 'repair') {
           await reextractAndRepairPaper(p.id, {
             autoOcr: false,
             fixMetaWithAi: aiReady,
@@ -230,11 +237,20 @@ export function Papers({ query }: { query: URLSearchParams }) {
                     </button>
                     <button
                       disabled={selected.size === 0 || Boolean(batchState?.running)}
-                      onClick={() => runBatch('repair')}
-                      title="拉取 R2 原 PDF 重新提取无空格干净正文与页码偏移，并调用 DeepSeek 旗舰模型修正题录"
+                      onClick={() => runBatch('reextract_only')}
+                      title="仅重新提取干净正文并分离页下注（不改动已核对的题录与期刊归属，速度极快）"
                     >
-                      {aiReady ? '重提取正文 + DeepSeek 修复题录' : '批量重提取正文'}
+                      仅重提取正文与页下注
                     </button>
+                    {aiReady && (
+                      <button
+                        disabled={selected.size === 0 || Boolean(batchState?.running)}
+                        onClick={() => runBatch('repair')}
+                        title="拉取 R2 原 PDF 重新提取正文与页下注，并调用 DeepSeek 旗舰模型重新核对题录"
+                      >
+                        重提取 + DeepSeek 修题录
+                      </button>
+                    )}
                     {aiReady && (
                       <button
                         class="primary"

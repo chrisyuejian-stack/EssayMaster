@@ -84,11 +84,13 @@ def main(out):
     footnotes(c, ['② 参见肯尼思·华尔兹：《国际政治理论》，信强译，上海人民出版社 2003 年版，第 102 页。',
                   '③ Gideon Rose, "Neoclassical Realism and Theories of Foreign Policy," World Politics, Vol. 51, No. 1, 1998, pp. 144-172.'])
     c.showPage()
-    # 第 3 页：双栏
+    # 第 3 页：双栏（右栏底部带小字号页下注，模拟《当代世界》等双栏期刊）
     header(c, 47)
     mid = W / 2
-    yl = para(c, H - 90, '三、理论框架 ' + BODY + BODY[:80], x0=L, x1=mid - 12)
-    yr = para(c, H - 90, '四、案例检验 ' + BODY[30:] + BODY[:100], x0=mid + 12, x1=R)
+    yl = para(c, H - 90, '三、理论框架 ' + BODY + BODY, x0=L, x1=mid - 12)
+    yr = para(c, H - 90, '四、案例检验 ' + BODY[30:] + '①', x0=mid + 12, x1=R)
+    c.line(mid + 12, 134, mid + 100, 134)
+    para(c, 120, '① 双栏页右栏底部注释：参见某国国家安全战略报告，2025 年第 12 页。', size=8, indent=False, x0=mid + 12, x1=R, lead=1.5)
     c.showPage()
     # 第 4 页：纯图像（模拟扫描页）
     img = Image.new('L', (1240, 1754), 255)

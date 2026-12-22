@@ -1,5 +1,5 @@
 import { useState } from 'preact/hooks';
-import type { AiStatus, TokenRow } from '../api';
+import type { AiStatus, OAuthGrant, TokenRow } from '../api';
 import { api } from '../api';
 import { copyText, fmtTime, inputValue, Loading, useAsync } from '../components/ui';
 
@@ -24,6 +24,7 @@ function CodeBlock({ code }: { code: string }) {
 
 export function Settings() {
   const tokens = useAsync(() => api.get<TokenRow[]>('/tokens'), []);
+  const grants = useAsync(() => api.get<OAuthGrant[]>('/oauth/grants'), []);
   const aiStatus = useAsync(() => api.get<AiStatus>('/ai/status'), []);
   const [name, setName] = useState('');
   const [fresh, setFresh] = useState<{ name: string; token: string } | null>(null);
@@ -48,7 +49,9 @@ export function Settings() {
             <span>
               模型：<strong class="mono">{aiStatus.data.model}</strong>
             </span>
-            <span>· 深度思考：开启（最高推理档位 <strong class="mono">{aiStatus.data.reasoning_effort}</strong>）</span>
+            <span>
+              · 深度思考：开启（最高推理档位 <strong class="mono">{aiStatus.data.reasoning_effort}</strong>）
+            </span>
           </div>
         ) : (
           <div class="muted small">检查中…</div>
@@ -57,10 +60,92 @@ export function Settings() {
           用于上传时精准抽取题录（主副标题合并、多作者与单位拆分、期刊归属、DOI 清理）以及一键/批量生成论文全文初筛分拣草稿（标记为 deepseek / draft）。
         </p>
       </div>
+
       <div class="panel">
-        <h2>MCP 访问令牌</h2>
+        <h2>云端客户端连接（Claude 网页版 / ChatGPT 网页版 · OAuth 2.1）</h2>
         <p class="small muted">
-          每个 AI 客户端建议单独生成一个令牌，令牌名称会作为默认的客户端标识写进活动日志（如 codex、antigravity、claude-code），便于溯源与单独吊销。服务器只保存令牌哈希，明文仅在生成时显示一次。
+          已内置完整的 <strong>OAuth 2.1 + 动态客户端注册（DCR）+ PKCE</strong>。在 Claude 网页版（claude.ai）或 ChatGPT 网页版（chatgpt.com）添加自定义远程 MCP 连接器时，<strong>无需手动填写令牌或 Client ID</strong>，只需填入下方服务器地址并在弹出的授权页登录你的后台账号即可：
+        </p>
+        <CodeBlock code={mcpUrl} />
+        <ul class="small muted" style={{ margin: '8px 0 14px', paddingLeft: '18px' }}>
+          <li>
+            <strong>Claude 网页版 / 桌面版</strong>：Settings → Integrations（或 Connectors）→ Add Custom Connector → 名称填{' '}
+            <span class="mono">EssayMaster</span>，Remote MCP Server URL 填 <span class="mono">{mcpUrl}</span>（高级 OAuth Client ID/Secret 留空）→ 点击 Connect 登录授权。
+          </li>
+          <li>
+            <strong>ChatGPT 网页版</strong>：Settings → Connectors / Developer Mode → Create MCP Connector → URL 填{' '}
+            <span class="mono">{mcpUrl}</span>，Authentication 选 <span class="mono">OAuth</span>（自动发现）→ 登录授权。
+          </li>
+        </ul>
+
+        <h3>已通过 OAuth 授权的客户端</h3>
+        <Loading error={grants.error} loading={grants.loading}>
+          <table>
+            <thead>
+              <tr>
+                <th>客户端</th>
+                <th>权限范围</th>
+                <th>授权时间</th>
+                <th>最近使用</th>
+                <th>状态</th>
+                <th />
+              </tr>
+            </thead>
+            <tbody>
+              {(grants.data ?? []).map((g) => {
+                const expired = !g.revoked_at && g.refresh_expires_at <= new Date().toISOString();
+                return (
+                  <tr key={g.id}>
+                    <td>
+                      <strong>{g.client_name}</strong>
+                      <div class="small muted mono">{g.client_id.slice(0, 28)}</div>
+                    </td>
+                    <td class="small mono">{g.scope}</td>
+                    <td class="small muted">{fmtTime(g.created_at)}</td>
+                    <td class="small muted">{fmtTime(g.last_used_at) || '尚未调用'}</td>
+                    <td>
+                      {g.revoked_at ? (
+                        <span class="badge rejected">已吊销</span>
+                      ) : expired ? (
+                        <span class="badge warn">已过期</span>
+                      ) : (
+                        <span class="badge ok">有效</span>
+                      )}
+                    </td>
+                    <td>
+                      {!g.revoked_at && (
+                        <button
+                          class="link"
+                          onClick={async () => {
+                            if (confirm(`吊销客户端「${g.client_name}」的 OAuth 授权？吊销后该客户端需重新登录授权才能访问。`)) {
+                              await api.del(`/oauth/grants/${g.id}`);
+                              grants.reload();
+                            }
+                          }}
+                        >
+                          吊销
+                        </button>
+                      )}
+                    </td>
+                  </tr>
+                );
+              })}
+              {!(grants.data ?? []).length && (
+                <tr>
+                  <td colSpan={6} class="muted small">
+                    暂无 OAuth 授权记录（从 Claude 或 ChatGPT 网页版首次连接后将显示在此处）。
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </Loading>
+      </div>
+
+      <div class="panel">
+        <h2>静态访问令牌（Codex / Antigravity / Claude Code 本地客户端）</h2>
+        <p class="small muted">
+          本地命令行或 IDE 客户端建议每个工具单独生成一个静态 Bearer 令牌，令牌名称会作为默认的客户端标识写进活动日志（如 codex、antigravity、claude-code），便于溯源与单独吊销。服务器只保存令牌哈希，明文仅在生成时显示一次。
         </p>
         <div class="row">
           <input placeholder="令牌名称，如 codex" value={name} onInput={(e) => setName(inputValue(e))} />
@@ -119,7 +204,7 @@ export function Settings() {
       </div>
 
       <div class="panel">
-        <h2>连接配置</h2>
+        <h2>本地客户端配置模板</h2>
         <p class="small">
           MCP 地址：<span class="mono">{mcpUrl}</span>（Streamable HTTP，鉴权头 <span class="mono">Authorization: Bearer &lt;令牌&gt;</span>）
         </p>
@@ -143,15 +228,12 @@ export function Settings() {
         <h3>其他支持远程 MCP 的客户端（Cursor 等）</h3>
         <CodeBlock code={JSON.stringify({ mcpServers: { essaymaster: { url: mcpUrl, headers: { Authorization: `Bearer ${tk}` } } } }, null, 2)} />
 
-        <div class="notice small" style={{ marginTop: '14px' }}>
-          Claude 网页版 / ChatGPT 网页版的“自定义连接器”需要 OAuth 授权，计划在第二阶段（P2）提供；届时授权页就是本后台的账号密码登录。
-        </div>
-
-        <h3>第一次使用时对 AI 说</h3>
+        <h3>协同精读开场提示词（可直接复制给 AI）</h3>
         <CodeBlock
           code={
-            '请连接 essaymaster MCP，先调用 get_reading_guide("overview") 阅读工作总则，然后 start_session，' +
-            '看看库里有哪些论文处于“文本就绪”状态，我们从中挑 2–3 篇开始分拣。分拣前先读 get_reading_guide("triage")。'
+            '请连接 essaymaster MCP，先调用 get_reading_guide("overview") 阅读工作总则，然后调用 start_session 与 corpus_overview。' +
+            '我们按“分拣(triage) → 理论与因果机制解构(theory) → 去事实化学术文法卡片(style)”三阶流程精读论文：' +
+            '每进入一阶前请先读取对应的 get_reading_guide，在写入理论模型前先向我展示 X→M→Y 因果链与竞争性解释摘要征求我的意见。'
           }
         />
       </div>

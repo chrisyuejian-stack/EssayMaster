@@ -34,7 +34,10 @@ export async function listTerms(
   params.push(...statuses);
   const { results } = await db
     .prepare(
-      `SELECT t.*, (SELECT count(*) FROM paper_tags pt WHERE pt.term_id = t.id) AS usage_count
+      `SELECT t.*,
+         ((SELECT count(*) FROM paper_tags pt WHERE pt.term_id = t.id) +
+          (SELECT count(*) FROM theory_models tm WHERE tm.paradigm_term_id = t.id) +
+          (SELECT count(*) FROM style_cards sc WHERE sc.move_term_id = t.id)) AS usage_count
        FROM taxonomy_terms t WHERE ${where.join(' AND ')} ORDER BY t.facet, t.id`,
     )
     .bind(...params)

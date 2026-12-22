@@ -1,8 +1,8 @@
-# EssayMaster 设计文档（v0.2）
+# EssayMaster 设计文档（v0.3）
 
 > 个人自用的学术文献库 + 远程 MCP 服务器，服务于中文国际关系 CSSCI 论文（兼容英文 SSCI）的深度阅读、分类标注与协同写作。
 >
-> 状态：**P1 已实现并部署**（见 §15、§17）。P2 起的内容仍为设计。
+> 状态：**P1 与 P2 已实现并部署**（见 §15、§17）；P3 写作支持待下一阶段实现。
 
 ---
 
@@ -10,11 +10,11 @@
 
 | 原则 | 含义 |
 |---|---|
-| **智能在客户端，记忆在服务器** | 服务器不调用任何外部 AI API。论文的阅读、抽取、归纳由 AI 客户端（GPT/Codex、Claude、Antigravity）在与用户的对话中完成，通过 MCP 工具读取原文、写回结构化结果。 |
+| **智能分工：DeepSeek 初筛 + 主力 AI 深度协同** | 可选由服务端 `deepseek-v4-pro`（`thinking` + `max`）完成题录精准修复与初筛分拣草稿；深度阅读、因果解构、去事实化文法提炼与写作均由客户端（GPT/Codex、Claude、Antigravity）在与用户的对话中经 MCP 协同完成。 |
 | **人在回路** | AI 在关键节点必须征询用户意见；所有 AI 写入默认是"草稿"，经用户认可后才算定稿。 |
 | **期刊是一等公民** | 期刊之间的结构、文法、修辞偏好差异是核心资产，所有卡片和档案都按期刊组织、可跨期刊对比。 |
-| **引文可核查** | 原文按页存储并记录期刊印刷页码；AI 写入的原文摘录必须能在原文中逐字匹配到。 |
-| **代码与数据分离** | 代码在 GitHub；PDF、文本、卡片、笔记等全部数据只存在 Cloudflare（R2 + D1；P2 起 OAuth 状态用 KV），绝不进入 Git。 |
+| **引文可核查** | 原文按页存储并记录期刊印刷页码；AI 写入的原文摘录必须在指定页（或相邻页）正文或页下注中连续逐字匹配到。 |
+| **代码与数据分离** | 代码在 GitHub；PDF、文本、卡片、笔记与 OAuth 状态全部只存在 Cloudflare（R2 + D1，零 KV 依赖），绝不进入 Git。 |
 | **简单优先** | 不使用 Workflows、AI Search、Vectorize；语义检索留作后续可选项。 |
 
 ---
@@ -24,17 +24,16 @@
 ```mermaid
 flowchart LR
   U["用户"] -- "账号密码登录 / 上传 PDF / 审核" --> WEB["Web 后台 (SPA)"]
-  WEB -- "浏览器内：pdf.js 分页提取 + Tesseract OCR 兜底" --> API["/api/*"]
-  C["AI 客户端<br/>GPT/Codex · Claude · Antigravity"] -- "MCP Streamable HTTP<br/>OAuth 或静态令牌" --> MCP["/mcp"]
+  WEB -- "浏览器内：pdf.js 分栏与页下注提取 + Tesseract OCR 兜底" --> API["/api/*"]
+  C["AI 客户端<br/>GPT/Codex · Claude · ChatGPT · Antigravity"] -- "MCP Streamable HTTP<br/>OAuth 2.1 (PKCE) 或静态令牌" --> MCP["/mcp"]
   U <-- "对话：确认、补充意见" --> C
   subgraph W["Cloudflare Worker (单一项目)"]
     API
     MCP
-    AUTH["认证：登录会话 + OAuth Provider + 令牌"]
+    AUTH["认证：登录会话 + OAuth 2.1 (DCR/CIMD) + 静态令牌"]
   end
   W --> R2["R2：原始 PDF"]
-  W --> D1["D1：页文本 / 题录 / 分析 / 卡片 / 标签 / 笔记 / 日志"]
-  W -.-> KV["KV：OAuth 状态（P2）"]
+  W --> D1["D1：页文本 / 题录 / 分析 / 理论模型 / 文法卡 / 标签 / 笔记 / OAuth"]
 ```
 
 ### 1.1 代码与数据边界
@@ -512,8 +511,8 @@ stateDiagram-v2
 
 | 阶段 | 范围 | 完成标准 |
 |---|---|---|
-| **P1 基础可用** ✅ | 项目骨架、D1 schema 与种子数据、Web 登录、上传与浏览器端提取（含 OCR 兜底）、分页文本与全文检索、静态令牌认证；Web 后台全部页面（含审核、标签、词表、活动日志、阅读会话）；MCP 14 个工具：`corpus_overview` `list_papers` `list_journals` `get_paper_dossier` `read_paper_pages` `search_fulltext` `get_reading_guide` `get_taxonomy` `propose_term` `save_triage` `tag_paper` `add_note` `start_session` `end_session` | 用 5–10 篇真实知网论文验证提取质量；Codex/Antigravity 能连上并完成分拣 |
-| **P2 深度阅读** | 理论模型与文法卡片写入及校验（摘录逐字匹配）、对应审核界面与阅读规范、OAuth（接入 Claude/ChatGPT 网页版） | 三个客户端都能完成一篇论文的完整流程 |
+| **P1 基础可用** ✅ | 项目骨架、D1 schema 与种子数据、Web 登录、上传与浏览器端提取（含 OCR 兜底）、分页文本与全文检索、静态令牌认证；Web 后台全部页面（含审核、标签、词表、活动日志、阅读会话）；MCP 14 个工具 | 用真实知网论文验证提取质量；Codex/Antigravity 能连上并完成分拣 |
+| **P2 深度阅读** ✅ | 跨页全局字号 + 分栏独立页下注分离；理论模型与去事实化文法卡片写入及校验（原文连续逐字匹配、`[语义占位符]` 约束、专名残留告警）；对应 Web 审核编辑界面与国关阅读规范（`20-theory.md` / `30-style-cards.md`）；纯 D1 版 OAuth 2.1（RFC 9728 / RFC 8414 / DCR / CIMD / PKCE `S256` / `refresh_token` 轮换，接入 Claude/ChatGPT 网页版）；MCP 工具扩充至 20 个 | 本地与云端客户端均可完成“分拣 → 理论模型 → 去事实化文法卡”完整三阶精读流程 |
 | **P3 写作支持** | `query_theory_matrix` `fetch_style_cards` `compare_journals` `verify_citation`、期刊风格档案、MCP Prompts | 能基于库内数据完成一段文献综述的协同写作 |
 | **P4 可选增强** | Workers AI 向量检索、OCR 改进、数据导出与备份脚本 | 按实际需要决定 |
 
@@ -522,8 +521,8 @@ stateDiagram-v2
 ## 16. 实现阶段的验证结论
 
 1. 英文 SSCI 期刊：已预置 8 种（共 45 种期刊、47 个初始词条）。
-2. D1 FTS5 `trigram`：**已验证可用**。≥3 字的查询走 FTS，1–2 字的查询退化为 `LIKE`。
-3. MCP：采用官方 SDK 的 Web 标准传输（无状态，每个请求新建 server/transport），未使用 Agents SDK。OAuth 留到 P2 用 `workers-oauth-provider`。
+2. D1 FTS5 `trigram`：**已验证可用**（`paper_pages_fts` 与 `style_cards_fts` 均已启用）。≥3 字的查询走 FTS，1–2 字的查询退化为 `LIKE`。
+3. MCP 与 OAuth 2.1：采用官方 MCP SDK 的 Web 标准无状态传输；OAuth 2.1（`0003_oauth.sql` + `src/auth/oauth.ts`）直接持久化在 D1，无需额外绑定 Cloudflare KV，同时支持动态客户端注册（DCR）、客户端元数据文档（CIMD）与静态 `em_...` Bearer 令牌共存。
 4. 套餐：Workers 付费版（\$5/月），`cpu_ms` 设为 30000。
 5. 备份：D1 Time Travel（付费版 30 天）+ 定期 `wrangler d1 export` 到本地（不进 Git）。注意 `wrangler d1 export` 不能导出 FTS 虚拟表——恢复后需重建索引（P4 提供脚本）。
 

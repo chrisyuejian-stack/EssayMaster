@@ -99,3 +99,88 @@ export const journalPayloadSchema = z.object({
   citation_style: longText.nullable().optional(),
   submission_notes: longText.nullable().optional(),
 });
+
+// ---------------------------------------------------------------------------
+// P2：理论与因果机制模型 + 去事实化学术文法卡片
+// ---------------------------------------------------------------------------
+
+export const independentVarSchema = z.object({
+  name: z.string().trim().min(1).max(200).describe('自变量/前置条件名称（如“体系权力转移压力”）'),
+  description: z.string().trim().min(1).max(4000).describe('变量内涵、操作化方式或变化方向'),
+});
+
+export const mechanismStepSchema = z.object({
+  step: z
+    .union([z.string(), z.number()])
+    .transform((v) => String(v).trim())
+    .pipe(z.string().min(1).max(120))
+    .describe('传导步骤标识或简称（如“M1：精英威胁认知过滤”或“1”）'),
+  description: z.string().trim().min(1).max(4000).describe('该步微观因果传导机制（谁在什么约束下做出了何种反应，如何推向下一环节）'),
+  evidence_pages: z
+    .array(z.number().int().min(1))
+    .max(50)
+    .default([])
+    .describe('论证或经验证据所在的 PDF 页码列表（1..page_count）'),
+});
+
+export const competingExplanationSchema = z.object({
+  explanation: z.string().trim().min(1).max(300).describe('竞争性解释/既有假说名称与核心主张'),
+  proponents: z.string().trim().max(500).nullable().optional().describe('代表学者或流派（可选）'),
+  how_ruled_out: z.string().trim().min(1).max(4000).describe('作者如何从逻辑盲区或经验反例上对其加以排他/限定边界'),
+  evidence_pages: z.array(z.number().int().min(1)).max(50).optional().default([]).describe('排他论证所在的 PDF 页码'),
+});
+
+export const empiricalCaseSchema = z.object({
+  case: z.string().trim().min(1).max(300).describe('经验案例/数据集名称（如“冷战后越南与菲律宾对华对冲战略比较”）'),
+  period: z.string().trim().max(200).nullable().optional().describe('时间跨度（如“1991—2023 年”）'),
+  role: z.string().trim().max(500).nullable().optional().describe('案例在研究设计中的功能（如“最可能案例/关键过程追踪案例/跨期对照”）'),
+});
+
+export const theoryModelPayloadSchema = z.object({
+  label: z.string().trim().min(1).max(300).describe('理论模型简称（如“结构压力—国内动员能力双层传导模型”）'),
+  paradigm_term_id: z.string().trim().max(64).nullable().optional().describe('理论流派词条 ID（与 paradigm 二选一）'),
+  paradigm: z.string().trim().max(100).nullable().optional().describe('理论流派名称或别名（须为 active 的 paradigm 词条；无流派归属可留空）'),
+  literature_critique: longText.nullable().optional().describe('既有文献梳理与批判策略：作者如何归类前人研究并指明机制黑箱或适用偏差'),
+  independent_vars: z.array(independentVarSchema).max(20).default([]).describe('核心自变量（X）列表'),
+  mechanism_chain: z.array(mechanismStepSchema).max(25).default([]).describe('微观因果传导链条（M1 → M2 → …）'),
+  dependent_var: z.string().trim().max(2000).nullable().optional().describe('因变量（Y）：被解释的结果变量及其类型分化'),
+  scope_conditions: longText.nullable().optional().describe('理论适用边界/前提条件（Scope Conditions）'),
+  competing_explanations: z.array(competingExplanationSchema).max(20).default([]).describe('竞争性解释及其排他证伪逻辑'),
+  empirical_cases: z.array(empiricalCaseSchema).max(30).default([]).describe('经验检验案例或实证样本'),
+});
+export type TheoryModelPayload = z.infer<typeof theoryModelPayloadSchema>;
+
+export const styleCardPayloadSchema = z.object({
+  id: z.string().trim().max(64).optional().describe('更新既有卡片时传入卡片 ID；新建时省略'),
+  section_type: z.enum(SECTION_TYPES).describe('所属论文模块'),
+  move_term_id: z.string().trim().max(64).nullable().optional().describe('修辞动作词条 ID（与 rhetorical_move 二选一）'),
+  rhetorical_move: z.string().trim().max(100).nullable().optional().describe('修辞动作名称或别名（须为 active 的 rhetorical_move 词条）'),
+  abstract_skeleton: z
+    .string()
+    .trim()
+    .min(6)
+    .max(4000)
+    .describe('去事实化可复用句法骨架：剥离具体国家/事件/年份名词，至少含一个 [语义占位符]（如 [既有解释维度]、[核心传导机制]）'),
+  original_excerpt: z
+    .string()
+    .trim()
+    .min(8)
+    .max(4000)
+    .describe('原文连续示范句（严禁使用省略号删节中间字词；服务端将在 excerpt_pdf_page 及相邻页逐字核验）'),
+  excerpt_pdf_page: z.number().int().min(1).describe('示范句所在的 PDF 页码（1..page_count）'),
+  connectors: z
+    .array(z.string().trim().min(1).max(200))
+    .max(20)
+    .default([])
+    .describe('提取的高频学术连接词与动词搭配（如“既有解释虽触及……却未能廓清……”）'),
+  usage_notes: z
+    .string()
+    .trim()
+    .max(4000)
+    .nullable()
+    .optional()
+    .describe('语域与去 AI 套话要点：该句式在目标期刊中的分寸感、如何避免生硬翻译腔或总分总模板腔'),
+  language: z.enum(['zh', 'en']).optional().describe('卡片语种（默认继承论文语种）'),
+});
+export type StyleCardPayload = z.infer<typeof styleCardPayloadSchema>;
+

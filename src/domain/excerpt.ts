@@ -1,0 +1,248 @@
+import type { PageRow } from '../db/papers';
+
+export type PageExcerptSource = Pick<PageRow, 'pdf_page' | 'body_text' | 'footnote_text'>;
+
+export type ExcerptCheckResult =
+  | {
+      ok: true;
+      matched_pdf_page: number;
+      matched_in: 'body' | 'footnote' | 'cross_page';
+      adjusted_from?: number;
+    }
+  | {
+      ok: false;
+      code: 'page_out_of_range' | 'excerpt_too_short' | 'ellipsis_elision' | 'excerpt_not_found';
+      reason: string;
+    };
+
+/** 全角英数字转半角。 */
+function halfwidthAlnum(s: string): string {
+  return s.replace(/[\uff10-\uff19\uff21-\uff3a\uff41-\uff5a]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0xfee0));
+}
+
+/**
+ * 归一化文本以做逐字子串核验：
+ * 1. 转半角英数字并小写；
+ * 2. 剥离行内上标注号（①-⑳、[1]、〔2〕、∗ 等），使摘录保留或省略注号均能匹配；
+ * 3. 仅保留汉字、字母与常规数字，忽略全部空白、换行连字符与中英文标点差异。
+ */
+export function normalizeForExcerptMatch(raw: string): string {
+  return halfwidthAlnum(raw)
+    .toLowerCase()
+    .replace(/\[\d{1,3}\]|［\d{1,3}］|〔\d{1,3}〕|[①-⑳]|[⁰¹²³⁴⁵⁶⁷⁸⁹]+|[*∗＊※†‡]+/g, '')
+    .replace(/[^\p{Script=Han}a-z0-9]+/gu, '');
+}
+
+/**
+ * 在指定页（或相邻页 / 跨页边界）核验 original_excerpt 是否逐字存在于原文正文或页下注中。
+ */
+export function verifyExcerptOnPages(
+  excerpt: string,
+  pageNum: number,
+  pages: PageExcerptSource[],
+  pageCount: number,
+): ExcerptCheckResult {
+  if (!Number.isInteger(pageNum) || pageNum < 1 || pageNum > Math.max(pageCount, 1)) {
+    return {
+      ok: false,
+      code: 'page_out_of_range',
+      reason: `excerpt_pdf_page=${pageNum} 超出本文 PDF 页码范围（1..${pageCount}）。`,
+    };
+  }
+
+  const normExcerpt = normalizeForExcerptMatch(excerpt);
+  const hasCjk = /\p{Script=Han}/u.test(normExcerpt);
+  const minLen = hasCjk ? 8 : 20;
+  if (normExcerpt.length < minLen) {
+    return {
+      ok: false,
+      code: 'excerpt_too_short',
+      reason: `original_excerpt 有效文字过短（归一化后仅 ${normExcerpt.length} 字，需不少于 ${minLen} 字），请摘录完整示范句。`,
+    };
+  }
+
+  const byPage = new Map<number, { body: string; fn: string }>();
+  for (const p of pages) {
+    byPage.set(p.pdf_page, {
+      body: normalizeForExcerptMatch(p.body_text ?? ''),
+      fn: normalizeForExcerptMatch(p.footnote_text ?? ''),
+    });
+  }
+
+  const checkSingle = (n: number): 'body' | 'footnote' | null => {
+    const pg = byPage.get(n);
+    if (!pg) return null;
+    if (pg.body.includes(normExcerpt)) return 'body';
+    if (pg.fn.includes(normExcerpt)) return 'footnote';
+    if ((pg.body + pg.fn).includes(normExcerpt)) return 'body';
+    return null;
+  };
+
+  // 1. 优先匹配指定页
+  const direct = checkSingle(pageNum);
+  if (direct) return { ok: true, matched_pdf_page: pageNum, matched_in: direct };
+
+  // 2. 相邻单页（容忍跨页阅读时页码标偏 ±1 页）
+  for (const adj of [pageNum - 1, pageNum + 1]) {
+    if (adj < 1 || adj > pageCount) continue;
+    const hit = checkSingle(adj);
+    if (hit) return { ok: true, matched_pdf_page: adj, matched_in: hit, adjusted_from: pageNum };
+  }
+
+  // 3. 跨页连续句（上一页末尾接本页开头，或本页末尾接下一页开头）
+  const prev = byPage.get(pageNum - 1);
+  const cur = byPage.get(pageNum);
+  const next = byPage.get(pageNum + 1);
+  if (prev && cur && ((prev.body + cur.body).includes(normExcerpt) || (prev.fn + cur.fn).includes(normExcerpt))) {
+    return { ok: true, matched_pdf_page: pageNum, matched_in: 'cross_page' };
+  }
+  if (cur && next && ((cur.body + next.body).includes(normExcerpt) || (cur.fn + next.fn).includes(normExcerpt))) {
+    return { ok: true, matched_pdf_page: pageNum, matched_in: 'cross_page' };
+  }
+
+  if (/…|\.{3,}|⋯/.test(excerpt)) {
+    return {
+      ok: false,
+      code: 'ellipsis_elision',
+      reason: `original_excerpt 未在第 ${pageNum} 页（及相邻页）匹配成功，且摘录中含有省略号。original_excerpt 必须是连续原句（不可用“……”删节中间字词）；带省略号的关联词搭配请放入 connectors 字段。`,
+    };
+  }
+
+  return {
+    ok: false,
+    code: 'excerpt_not_found',
+    reason: `original_excerpt 未能在 PDF 第 ${pageNum} 页（及相邻页）的正文或页下注中逐字匹配。请先调用 read_paper_pages 读取对应页，复制真实连续原句。`,
+  };
+}
+
+export interface SkeletonValidationResult {
+  ok: boolean;
+  normalized_skeleton: string;
+  placeholders: string[];
+  warnings: string[];
+  code?: 'missing_placeholder' | 'skeleton_too_bare';
+  reason?: string;
+}
+
+const GENERIC_CASE_WORDS = new Set([
+  '大国',
+  '小国',
+  '强国',
+  '弱国',
+  '中等强国',
+  '霸权国',
+  '崛起国',
+  '守成国',
+  '国际',
+  '国家',
+  '地区',
+  '区域',
+  '全球',
+  '世界',
+  '体系',
+  '双边',
+  '多边',
+  '同盟',
+  '联盟',
+  '伙伴',
+  '组织',
+  '制度',
+  '政府',
+  '外交',
+  '安全',
+  '经济',
+  '战略',
+  '政策',
+  '危机',
+  '冲突',
+  '合作',
+  '竞争',
+  '谈判',
+  '改革',
+]);
+
+const COMMON_PROPER_NOUN_RE =
+  /(?:美国|中国|俄罗斯|苏联|日本|德国|英国|法国|印度|朝鲜|韩国|越南|菲律宾|印度尼西亚|印尼|马来西亚|新加坡|泰国|缅甸|澳大利亚|加拿大|巴西|伊朗|以色列|沙特|土耳其|乌克兰|欧盟|东盟|北约|联合国|世贸组织|世界银行|国际货币基金组织|亚投行|一带一路|门罗主义|冷战|二战|一战|特朗普|拜登|奥巴马|普京)(?![^\[]*\])/g;
+
+function extractCaseProperTerms(empiricalCases: string[]): string[] {
+  const out = new Set<string>();
+  for (const raw of empiricalCases) {
+    const cleaned = raw.trim();
+    if (!cleaned) continue;
+    if (cleaned.length >= 2 && cleaned.length <= 16 && !GENERIC_CASE_WORDS.has(cleaned)) {
+      out.add(cleaned);
+    }
+    const parts = cleaned
+      .split(/[\s,，、；;/／()（）【】[\]—\-:：]+|(?:与|和|及|对|在|的|之)/)
+      .map((p) => p.replace(/(?:案例|事件|时期|阶段|问题|战略|政策|外交|关系|危机|战争|冲突)$/, '').trim())
+      .filter((p) => p.length >= 2 && !GENERIC_CASE_WORDS.has(p) && !/^\d+$/.test(p));
+    for (const p of parts) out.add(p);
+  }
+  return [...out];
+}
+
+/**
+ * 校验并规范化去事实化句法骨架 abstract_skeleton：
+ * - 将中文方括号【占位符】统一转为 [占位符]；
+ * - 必须至少含 1 个 [占位符]，且剥离占位符后仍保留足够的句法骨架文字；
+ * - 检查骨架非占位符部分是否残留了本文案例专有名词、常见国名/机构名或具体年份（返回 warnings 供标记待审）。
+ */
+export function validateSkeleton(rawSkeleton: string, empiricalCases: string[] = []): SkeletonValidationResult {
+  const normalized = rawSkeleton
+    .trim()
+    .replace(/【([^【】\n]{1,40})】/g, '[$1]')
+    .replace(/［([^［］\n]{1,40})］/g, '[$1]');
+
+  const placeholders = [...normalized.matchAll(/\[([^\[\]\n]{1,40})\]/g)].map((m) => m[1]!.trim()).filter(Boolean);
+  if (placeholders.length === 0) {
+    return {
+      ok: false,
+      normalized_skeleton: normalized,
+      placeholders: [],
+      warnings: [],
+      code: 'missing_placeholder',
+      reason: 'abstract_skeleton 必须至少包含一个 [语义占位符]（例如 [体系层结构压力]、[单元层认知过滤机制]），以完成去事实化抽象。',
+    };
+  }
+
+  const withoutPlaceholders = normalized.replace(/\[[^\[\]\n]{1,40}\]/g, '');
+  const syntaxChars = withoutPlaceholders.replace(/[^\p{Script=Han}A-Za-z]+/gu, '');
+  const minSyntax = /\p{Script=Han}/u.test(syntaxChars) ? 4 : 10;
+  if (syntaxChars.length < minSyntax) {
+    return {
+      ok: false,
+      normalized_skeleton: normalized,
+      placeholders,
+      warnings: [],
+      code: 'skeleton_too_bare',
+      reason: 'abstract_skeleton 除占位符外几乎没有句法连接词与谓语结构，请保留目标期刊完整的转折、递进或立论句式骨架。',
+    };
+  }
+
+  const warnings: string[] = [];
+  const leakedCaseTerms: string[] = [];
+  for (const term of extractCaseProperTerms(empiricalCases)) {
+    if (withoutPlaceholders.includes(term)) leakedCaseTerms.push(term);
+  }
+  if (leakedCaseTerms.length > 0) {
+    warnings.push(`句法骨架中疑似残留本文经验案例专有名词（${leakedCaseTerms.slice(0, 5).join('、')}），建议替换为抽象语义占位符。`);
+  }
+
+  const commonHits = [...new Set([...withoutPlaceholders.matchAll(COMMON_PROPER_NOUN_RE)].map((m) => m[0]))];
+  const extraCommon = commonHits.filter((h) => !leakedCaseTerms.includes(h));
+  if (extraCommon.length > 0) {
+    warnings.push(`句法骨架非占位符处含有具体国名/机构/历史专名（${extraCommon.slice(0, 5).join('、')}），请确认是否应抽象为 [行为体] / [特定历史情境]。`);
+  }
+
+  const yearHits = [...new Set([...withoutPlaceholders.matchAll(/(?:18|19|20)\d{2}\s*(?:年|年代)?/g)].map((m) => m[0].trim()))];
+  if (yearHits.length > 0) {
+    warnings.push(`句法骨架非占位符处含有具体年份（${yearHits.slice(0, 4).join('、')}），建议替换为 [特定时期/关键节点]。`);
+  }
+
+  return {
+    ok: true,
+    normalized_skeleton: normalized,
+    placeholders,
+    warnings,
+  };
+}

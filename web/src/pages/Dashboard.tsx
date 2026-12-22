@@ -7,6 +7,10 @@ interface Overview {
     proposed_terms?: number;
     draft_analyses?: number;
     draft_tags?: number;
+    total_theory_models?: number;
+    draft_theory_models?: number;
+    total_style_cards?: number;
+    draft_style_cards?: number;
     papers_without_journal?: number;
     total_papers?: number;
     total_pages?: number;
@@ -33,6 +37,8 @@ export function Dashboard() {
   const { data, error, loading } = useAsync(() => api.get<Overview>('/overview'), []);
   const t = data?.totals ?? {};
   const total = Object.values(data?.by_status ?? {}).reduce((s, v) => s + v, 0);
+  const pendingDrafts =
+    (t.draft_analyses ?? 0) + (t.draft_tags ?? 0) + (t.draft_theory_models ?? 0) + (t.draft_style_cards ?? 0);
 
   return (
     <Loading error={error} loading={loading}>
@@ -42,16 +48,19 @@ export function Dashboard() {
           <div class="grid cols-4" style={{ marginBottom: '16px' }}>
             <div class="stat">
               <div class="n">{t.total_papers ?? 0}</div>
-              <div class="l">论文</div>
+              <div class="l">论文（共 {t.total_pages ?? 0} 页）</div>
             </div>
             <div class="stat">
-              <div class="n">{t.total_pages ?? 0}</div>
-              <div class="l">已入库页数</div>
+              <div class="n">
+                {t.total_theory_models ?? 0} <span class="muted" style={{ fontSize: '15px', fontWeight: 400 }}>/</span>{' '}
+                {t.total_style_cards ?? 0}
+              </div>
+              <div class="l">理论模型 / 去事实化文法卡</div>
             </div>
-            <a class={`stat ${(t.draft_analyses ?? 0) + (t.draft_tags ?? 0) > 0 ? 'alert' : ''}`} href="#/papers?status=triaged">
-              <div class="n">{(t.draft_analyses ?? 0) + (t.draft_tags ?? 0)}</div>
+            <a class={`stat ${pendingDrafts > 0 ? 'alert' : ''}`} href="#/papers">
+              <div class="n">{pendingDrafts}</div>
               <div class="l">
-                待审核（分析 {t.draft_analyses ?? 0} · 标签 {t.draft_tags ?? 0}）
+                待审草稿（分拣 {t.draft_analyses ?? 0} · 理论 {t.draft_theory_models ?? 0} · 卡片 {t.draft_style_cards ?? 0} · 标签 {t.draft_tags ?? 0}）
               </div>
             </a>
             <a class={`stat ${(t.proposed_terms ?? 0) > 0 ? 'alert' : ''}`} href="#/taxonomy">

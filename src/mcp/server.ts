@@ -18,13 +18,33 @@ import {
   endSession,
   getAnalysis,
   lastEndedSession,
-  listNotes,
+  type NoteRow,
   startSession,
   upsertAnalysis,
 } from '../db/reading';
 import { corpusOverview, searchFulltext } from '../db/search';
+import {
+  deleteStyleCard,
+  getStyleCard,
+  listStyleCards,
+  listStyleCardsForPaper,
+  saveStyleCardsBatch,
+} from '../db/style';
 import { addPaperTags, createTerm, findTerm, listPaperTags, listTerms } from '../db/taxonomy';
-import { analysisSchema, bibliographicPatchSchema } from '../schemas';
+import {
+  deleteTheoryModel,
+  DomainValidationError,
+  getTheoryModel,
+  listTheoryModels,
+  listTheoryModelsForPaper,
+  saveTheoryModel,
+} from '../db/theory';
+import {
+  analysisSchema,
+  bibliographicPatchSchema,
+  styleCardPayloadSchema,
+  theoryModelPayloadSchema,
+} from '../schemas';
 import {
   FACETS,
   FACET_LABELS,
@@ -35,20 +55,26 @@ import {
   NOTE_TARGETS,
   PAPER_STATUSES,
   PAPER_STATUS_LABELS,
+  REVIEW_STATUSES,
+  SECTION_TYPES,
 } from '../shared/constants';
 import type { PaperStatus } from '../shared/constants';
 import { GUIDE_STAGES, GUIDES } from './guides';
 
-export const SERVER_VERSION = '0.1.0';
+export const SERVER_VERSION = '0.2.0';
 
-const INSTRUCTIONS = `EssayMaster：国际关系（中文 CSSCI / 英文 SSCI）论文资料库。服务器只存储、校验与检索，阅读与抽取由你（AI 客户端）在对话中完成，并随时征询用户。
-开始工作前请先调用 get_reading_guide("overview") 阅读工作总则；处理某一阶段前调用对应阶段的规范（如 "triage"）。
-典型流程：start_session → corpus_overview / list_papers → get_paper_dossier → read_paper_pages（每次 ≤${MAX_PAGES_PER_READ} 页）→ 向用户展示草稿并征询 → save_triage / tag_paper → add_note 记录用户意见 → end_session。
-AI 写入的内容均为草稿，由用户在 Web 后台审核认可。`;
+const INSTRUCTIONS = `EssayMaster：国际关系（中文 CSSCI / 英文 SSCI）论文资料库与深度解构引擎。服务器负责存储、原文逐字校验与检索；阅读、抽取与判断由你（AI 客户端）在对话中与用户协同完成。
+开始工作前请先调用 get_reading_guide("overview") 阅读工作总则；进入各阶段前调用对应规范（"triage" / "theory" / "style"）。
+典型三阶精读流程：
+1. start_session → corpus_overview / list_papers → get_paper_dossier → read_paper_pages（每次 ≤${MAX_PAGES_PER_READ} 页）
+2. 分拣：向用户展示题录/问题/论点/大纲/标签并征询 → save_triage + tag_paper（状态 → triaged）
+3. 理论解构：精读理论与实证章节 → 向用户展示 X→M→Y 因果链与竞争性解释并征询 → save_theory_model（状态 → theory_done）
+4. 文法卡片：按模块精选 12–20 张去事实化句法卡（original_excerpt 须与原文连续逐字一致，abstract_skeleton 须剥离国名/事件/年份并用 [语义占位符]）→ save_style_cards（状态 → style_done）
+5. 随时用 add_note 记录用户原话意见，结束时调用 end_session。AI 写入内容均为草稿，由用户在 Web 后台审核认可。`;
 
 interface Ctx {
   env: Env;
-  /** 令牌名称，作为默认客户端名 */
+  /** 令牌或 OAuth 客户端名称，作为默认客户端名 */
   tokenName: string;
 }
 
@@ -70,8 +96,8 @@ const fail = (message: string, data?: unknown): CallToolResult => ({
 
 /** 所有写入工具共享的溯源参数。 */
 const writeMeta = {
-  client: z.string().trim().max(40).optional().describe('客户端名称，如 codex / claude / antigravity；缺省为令牌名称'),
-  model: z.string().trim().max(80).optional().describe('你的模型名称，如 gpt-6.3-astra；强烈建议填写'),
+  client: z.string().trim().max(40).optional().describe('客户端名称，如 codex / claude / chatgpt / antigravity；缺省为令牌或 OAuth 客户端名'),
+  model: z.string().trim().max(80).optional().describe('你的模型名称，如 gpt-6.3-astra / claude-opus；强烈建议填写'),
   session_id: z.string().max(64).optional().describe('当前阅读会话 ID（start_session 返回）'),
 };
 
@@ -100,13 +126,27 @@ async function findTermAnyFacet(db: D1Database, name: string) {
   return null;
 }
 
+async function listNotesForPaperBundle(db: D1Database, paperId: string): Promise<NoteRow[]> {
+  const { results } = await db
+    .prepare(
+      `SELECT * FROM notes
+       WHERE (target_type = 'paper' AND target_id = ?1)
+          OR (target_type = 'theory_model' AND target_id IN (SELECT id FROM theory_models WHERE paper_id = ?1))
+          OR (target_type = 'style_card' AND target_id IN (SELECT id FROM style_cards WHERE paper_id = ?1))
+       ORDER BY created_at DESC LIMIT 80`,
+    )
+    .bind(paperId)
+    .all<NoteRow>();
+  return results;
+}
+
 const NEXT_STEP: Record<PaperStatus, string> = {
   uploaded: '文本尚未入库，需用户在 Web 后台重新上传或提取文本。',
-  text_ready: '下一步：分拣。调用 get_reading_guide("triage")。',
-  triaged: '下一步：理论与因果机制抽取（P2 开放，当前可讨论并用 add_note 记录）。',
-  theory_done: '下一步：文法与修辞卡片抽取（P2 开放）。',
-  style_done: '等待用户审核。',
-  reviewed: '已审核完成。',
+  text_ready: '下一步：分拣。调用 get_reading_guide("triage") 阅读规范后进行分拣。',
+  triaged: '下一步：理论与因果机制解构。调用 get_reading_guide("theory")，精读后向用户展示因果链与竞争性解释并调用 save_theory_model。',
+  theory_done: '下一步：去事实化学术文法与修辞卡片抽取。调用 get_reading_guide("style")，跨模块精选 12–20 张卡片调用 save_style_cards。',
+  style_done: '分拣、理论模型与文法卡片均已入库（含草稿项），等待用户在 Web 后台审核认可。',
+  reviewed: '已全部审核完成。',
 };
 
 const compactPaper = (p: Awaited<ReturnType<typeof getPaper>>) =>
@@ -139,7 +179,7 @@ export function buildServer(ctx: Ctx): McpServer {
     'corpus_overview',
     {
       title: '文库总览',
-      description: '返回文库统计：各状态论文数、按期刊与级别分布、常用标签、待审核数量、最近入库论文与最近活动。',
+      description: '返回文库统计：各状态论文数、按期刊与级别分布、常用标签、理论模型与文法卡片总数及待审草稿数、最近入库论文与最近活动。',
       inputSchema: {},
       annotations: { readOnlyHint: true },
     },
@@ -225,34 +265,32 @@ export function buildServer(ctx: Ctx): McpServer {
     'get_paper_dossier',
     {
       title: '论文档案',
-      description: '返回单篇论文的完整档案：题录、分拣分析（含审核状态）、标签、笔记（含用户意见）、分页文本质量，以及下一步建议。不含全文。',
+      description:
+        '返回单篇论文的完整结构化档案：题录、分拣分析、理论因果模型（theory_models）、去事实化文法卡片（style_cards）、受控标签、全部关联笔记（含用户意见）、分页文本质量，以及下一步建议。不含全文。',
       inputSchema: { paper_id: z.string().max(64) },
       annotations: { readOnlyHint: true },
     },
     async ({ paper_id }) => {
       const paper = await getPaper(db, paper_id);
       if (!paper) return fail(`论文 ${paper_id} 不存在。`);
-      const [analysis, tags, notes, quality, counts] = await Promise.all([
+      const [analysis, theory_models, style_cards, tags, notes, quality] = await Promise.all([
         getAnalysis(db, paper_id),
+        listTheoryModelsForPaper(db, paper_id),
+        listStyleCardsForPaper(db, paper_id),
         listPaperTags(db, paper_id),
-        listNotes(db, { target_type: 'paper', target_id: paper_id, limit: 50 }),
+        listNotesForPaperBundle(db, paper_id),
         pageQualitySummary(db, paper_id),
-        db
-          .prepare(
-            `SELECT (SELECT count(*) FROM theory_models WHERE paper_id = ?1) AS theory_models,
-                    (SELECT count(*) FROM style_cards WHERE paper_id = ?1) AS style_cards`,
-          )
-          .bind(paper_id)
-          .first<{ theory_models: number; style_cards: number }>(),
       ]);
       const { r2_key: _r2, file_sha256: _sha, ...bib } = paper;
       return ok({
         paper: { ...bib, status_label: PAPER_STATUS_LABELS[paper.status] },
         analysis,
+        theory_models,
+        style_cards,
         tags,
         notes,
         page_quality: quality,
-        counts,
+        counts: { theory_models: theory_models.length, style_cards: style_cards.length },
         next_step: NEXT_STEP[paper.status],
       });
     },
@@ -327,6 +365,96 @@ export function buildServer(ctx: Ctx): McpServer {
     },
   );
 
+  server.registerTool(
+    'list_theory_models',
+    {
+      title: '检索理论模型',
+      description: '跨文库检索已抽取的理论与因果机制模型，可按论文、期刊、理论流派、审核状态及关键词筛选。',
+      inputSchema: {
+        paper_id: z.string().max(64).optional(),
+        journal: z.string().max(200).optional().describe('期刊中文名或英文名'),
+        paradigm: z.string().max(100).optional().describe('理论流派名称或别名'),
+        review_status: z.enum(REVIEW_STATUSES).optional(),
+        q: z.string().max(200).optional().describe('在模型名、文献批判、变量、机制链、边界条件与竞争性解释中检索'),
+        limit: z.number().int().min(1).max(100).default(20),
+        offset: z.number().int().min(0).default(0),
+      },
+      annotations: { readOnlyHint: true },
+    },
+    async (a) => {
+      let journal_id: string | undefined;
+      if (a.journal) {
+        const j = await findJournalByName(db, a.journal);
+        if (!j) return fail(`未找到期刊“${a.journal}”。`);
+        journal_id = j.id;
+      }
+      let paradigm_term_id: string | undefined;
+      if (a.paradigm) {
+        const t = await findTerm(db, 'paradigm', a.paradigm);
+        if (!t) return fail(`词表（paradigm）中未找到“${a.paradigm}”。`);
+        paradigm_term_id = t.id;
+      }
+      return ok(
+        await listTheoryModels(db, {
+          paper_id: a.paper_id,
+          journal_id,
+          paradigm_term_id,
+          review_status: a.review_status,
+          q: a.q,
+          limit: a.limit,
+          offset: a.offset,
+        }),
+      );
+    },
+  );
+
+  server.registerTool(
+    'list_style_cards',
+    {
+      title: '检索文法与修辞卡片',
+      description: '跨文库检索去事实化学术文法与修辞卡片，可按论文、期刊、章节模块、修辞动作、审核状态及全文关键词（≥3 字走 FTS5）筛选。',
+      inputSchema: {
+        paper_id: z.string().max(64).optional(),
+        journal: z.string().max(200).optional().describe('期刊中文名或英文名'),
+        section_type: z.enum(SECTION_TYPES).optional().describe('论文模块类型'),
+        rhetorical_move: z.string().max(100).optional().describe('修辞动作名称或别名'),
+        review_status: z.enum(REVIEW_STATUSES).optional(),
+        language: z.enum(['zh', 'en']).optional(),
+        q: z.string().max(200).optional().describe('在句法骨架、学术连接词与使用要点中检索'),
+        limit: z.number().int().min(1).max(100).default(20),
+        offset: z.number().int().min(0).default(0),
+      },
+      annotations: { readOnlyHint: true },
+    },
+    async (a) => {
+      let journal_id: string | undefined;
+      if (a.journal) {
+        const j = await findJournalByName(db, a.journal);
+        if (!j) return fail(`未找到期刊“${a.journal}”。`);
+        journal_id = j.id;
+      }
+      let move_term_id: string | undefined;
+      if (a.rhetorical_move) {
+        const t = await findTerm(db, 'rhetorical_move', a.rhetorical_move);
+        if (!t) return fail(`词表（rhetorical_move）中未找到“${a.rhetorical_move}”。`);
+        move_term_id = t.id;
+      }
+      return ok(
+        await listStyleCards(db, {
+          paper_id: a.paper_id,
+          journal_id,
+          section_type: a.section_type,
+          move_term_id,
+          review_status: a.review_status,
+          language: a.language,
+          q: a.q,
+          limit: a.limit,
+          offset: a.offset,
+        }),
+      );
+    },
+  );
+
   // ----- 阅读规范与词表 ----------------------------------------------------
 
   server.registerTool(
@@ -345,7 +473,7 @@ export function buildServer(ctx: Ctx): McpServer {
     'get_taxonomy',
     {
       title: '受控词表',
-      description: '返回受控词表（子领域、理论流派、研究方法、修辞动作、区域国别、议题），含别名与使用次数。打标签只能使用 active 词条。',
+      description: '返回受控词表（子领域、理论流派、研究方法、修辞动作、区域国别、议题），含别名与使用次数。引用或打标签只能使用 active 词条。',
       inputSchema: {
         facet: z.enum(FACETS).optional(),
         include_proposed: z.boolean().default(false).describe('是否包含待用户批准的提议词条'),
@@ -361,6 +489,7 @@ export function buildServer(ctx: Ctx): McpServer {
       for (const t of terms) {
         grouped[t.facet] ??= { label: FACET_LABELS[t.facet], terms: [] };
         grouped[t.facet]!.terms.push({
+          id: t.id,
           name: t.name,
           ...(t.aliases.length ? { aliases: t.aliases } : {}),
           ...(t.description ? { description: t.description } : {}),
@@ -376,7 +505,7 @@ export function buildServer(ctx: Ctx): McpServer {
     'propose_term',
     {
       title: '提议新词条',
-      description: '向受控词表提议新词条（状态为 proposed，须用户在后台批准后才能用于打标签）。提议前务必先征得用户同意。',
+      description: '向受控词表提议新词条（状态为 proposed，须用户在后台批准后才能用于打标签或引用）。提议前务必先征得用户同意。',
       inputSchema: {
         facet: z.enum(FACETS),
         name: z.string().trim().min(1).max(60),
@@ -503,6 +632,171 @@ export function buildServer(ctx: Ctx): McpServer {
   );
 
   server.registerTool(
+    'save_theory_model',
+    {
+      title: '保存理论与因果机制模型',
+      description:
+        '新建或更新（传 id 时更新）论文的理论与因果机制模型（X → M1 → M2 → Y、适用边界条件、竞争性解释排他逻辑与经验案例）。写入前必须先调用 get_reading_guide("theory") 并向用户展示因果链与竞争性解释摘要征得同意。成功后状态推进到 theory_done。',
+      inputSchema: {
+        paper_id: z.string().max(64),
+        id: z.string().max(64).optional().describe('更新既有模型时传入其 ID；新建模型时省略'),
+        ...theoryModelPayloadSchema.shape,
+        overwrite_approved: z
+          .boolean()
+          .default(false)
+          .describe('模型已被用户审核认可时，必须取得用户明确同意才可设为 true'),
+        ...writeMeta,
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
+    },
+    async (a) => {
+      const paper = await getPaper(db, a.paper_id);
+      if (!paper) return fail(`论文 ${a.paper_id} 不存在。`);
+      if (paper.status === 'uploaded') return fail('该论文尚无分页文本，请先补充文本并完成分拣。');
+
+      const actor = actorOf(ctx, a);
+      try {
+        const res = await saveTheoryModel(
+          db,
+          paper,
+          {
+            label: a.label,
+            paradigm_term_id: a.paradigm_term_id,
+            paradigm: a.paradigm,
+            literature_critique: a.literature_critique,
+            independent_vars: a.independent_vars,
+            mechanism_chain: a.mechanism_chain,
+            dependent_var: a.dependent_var,
+            scope_conditions: a.scope_conditions,
+            competing_explanations: a.competing_explanations,
+            empirical_cases: a.empirical_cases,
+          },
+          actor,
+          { id: a.id, overwrite_approved: a.overwrite_approved },
+        );
+        const advanced = await advanceStatus(db, paper.id, 'theory_done', actor);
+        await touchSession(db, a.session_id, paper.id);
+        const curStatus = advanced ? 'theory_done' : (await getPaper(db, paper.id))?.status;
+        return ok(
+          {
+            id: res.id,
+            created: res.created,
+            paper_id: paper.id,
+            paper_status: curStatus,
+            theory_model: res.model,
+          },
+          `已${res.created ? '创建' : '更新'}理论模型（草稿，待用户审核）。下一步可调用 get_reading_guide("style") 抽取去事实化文法卡片。`,
+        );
+      } catch (e) {
+        if (e instanceof DomainValidationError) return fail(e.message, { code: e.code });
+        throw e;
+      }
+    },
+  );
+
+  server.registerTool(
+    'delete_theory_model',
+    {
+      title: '删除理论模型',
+      description: '删除指定 ID 的理论模型（若已被用户认可，须传 overwrite_approved=true）。',
+      inputSchema: {
+        id: z.string().max(64),
+        overwrite_approved: z.boolean().default(false),
+        ...writeMeta,
+      },
+      annotations: { readOnlyHint: false, destructiveHint: true },
+    },
+    async (a) => {
+      try {
+        const deleted = await deleteTheoryModel(db, a.id, actorOf(ctx, a), { overwrite_approved: a.overwrite_approved });
+        return deleted ? ok({ id: a.id, deleted: true }) : fail(`理论模型 ${a.id} 不存在。`);
+      } catch (e) {
+        if (e instanceof DomainValidationError) return fail(e.message, { code: e.code });
+        throw e;
+      }
+    },
+  );
+
+  server.registerTool(
+    'save_style_cards',
+    {
+      title: '批量保存去事实化文法与修辞卡片',
+      description:
+        '批量校验并保存（1..30 张）去事实化学术文法与修辞卡片。服务端会对每张卡片逐条执行：① original_excerpt 在 excerpt_pdf_page（或相邻页）正文/页下注中连续逐字匹配（禁止用省略号删节中间词句）；② abstract_skeleton 至少含一个 [语义占位符] 且检查是否残留案例专有名词；③ rhetorical_move 须为 active 词条。校验通过的卡片直接入库，失败项在 results 中逐条返回原因以便修正重提。≥1 张入库后论文状态推进到 style_done。',
+      inputSchema: {
+        paper_id: z.string().max(64),
+        cards: z.array(styleCardPayloadSchema).min(1).max(30),
+        overwrite_approved: z
+          .boolean()
+          .default(false)
+          .describe('更新已被用户认可的卡片时，必须取得用户明确同意才可设为 true'),
+        ...writeMeta,
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false },
+    },
+    async (a) => {
+      const paper = await getPaper(db, a.paper_id);
+      if (!paper) return fail(`论文 ${a.paper_id} 不存在。`);
+      if (paper.status === 'uploaded') return fail('该论文尚无分页文本，无法校验与保存文法卡片。');
+
+      const actor = actorOf(ctx, a);
+      try {
+        const batchRes = await saveStyleCardsBatch(db, paper, a.cards, actor, {
+          overwrite_approved: a.overwrite_approved,
+          require_move: true,
+        });
+        let curStatus: PaperStatus = paper.status;
+        if (batchRes.saved_count > 0) {
+          const advanced = await advanceStatus(db, paper.id, 'style_done', actor);
+          curStatus = advanced ? 'style_done' : ((await getPaper(db, paper.id))?.status ?? paper.status);
+          await touchSession(db, a.session_id, paper.id);
+        }
+        const warnedCount = batchRes.results.filter((r) => r.ok && r.warnings?.length).length;
+        if (batchRes.saved_count === 0) {
+          return fail('所有卡片均未通过服务端校验，未写入任何卡片。请按 results 中的错误逐条核对原文后重新提交。', {
+            paper_id: paper.id,
+            ...batchRes,
+          });
+        }
+        const notes: string[] = [`成功保存 ${batchRes.saved_count} 张文法卡片（草稿，待用户审核）。`];
+        if (batchRes.failed_count > 0) {
+          notes.push(`另有 ${batchRes.failed_count} 张未通过校验（见 results 中 ok=false 的条目），请调用 read_paper_pages 核对连续原句或补全占位符后单独补交。`);
+        }
+        if (warnedCount > 0) {
+          notes.push(`其中 ${warnedCount} 张卡片触发了专有名词/年份残留提示（见 warnings），请检查并传入对应 id 更新彻底脱敏。`);
+        }
+        return ok({ paper_id: paper.id, paper_status: curStatus, ...batchRes }, notes.join(''));
+      } catch (e) {
+        if (e instanceof DomainValidationError) return fail(e.message, { code: e.code });
+        throw e;
+      }
+    },
+  );
+
+  server.registerTool(
+    'delete_style_card',
+    {
+      title: '删除文法卡片',
+      description: '删除指定 ID 的文法卡片（若已被用户认可，须传 overwrite_approved=true）。',
+      inputSchema: {
+        id: z.string().max(64),
+        overwrite_approved: z.boolean().default(false),
+        ...writeMeta,
+      },
+      annotations: { readOnlyHint: false, destructiveHint: true },
+    },
+    async (a) => {
+      try {
+        const deleted = await deleteStyleCard(db, a.id, actorOf(ctx, a), { overwrite_approved: a.overwrite_approved });
+        return deleted ? ok({ id: a.id, deleted: true }) : fail(`文法卡片 ${a.id} 不存在。`);
+      } catch (e) {
+        if (e instanceof DomainValidationError) return fail(e.message, { code: e.code });
+        throw e;
+      }
+    },
+  );
+
+  server.registerTool(
     'tag_paper',
     {
       title: '打标签',
@@ -543,7 +837,7 @@ export function buildServer(ctx: Ctx): McpServer {
     {
       title: '记录笔记/意见',
       description:
-        '记录用户在对话中给出的意见、更正、疑问（author="user"，请尽量保留原话），或你自己的重要观察（author="ai"）。可挂在论文、期刊、词条、会话上，或作为通用笔记。',
+        '记录用户在对话中给出的意见、更正、疑问（author="user"，请尽量保留原话），或你自己的重要观察（author="ai"）。可挂在论文、理论模型、文法卡片、期刊、词条、会话上，或作为通用笔记。',
       inputSchema: {
         target_type: z.enum(NOTE_TARGETS),
         target_id: z.string().max(64).optional().describe('目标 ID；general 类型可省略'),
@@ -556,13 +850,25 @@ export function buildServer(ctx: Ctx): McpServer {
     },
     async (a) => {
       if (a.target_type !== 'general' && !a.target_id) return fail('除 general 外，target_id 必填。');
-      if (a.target_type === 'paper' && !(await getPaper(db, a.target_id!))) return fail(`论文 ${a.target_id} 不存在。`);
+      let touchPaperId: string | undefined;
+      if (a.target_type === 'paper') {
+        if (!(await getPaper(db, a.target_id!))) return fail(`论文 ${a.target_id} 不存在。`);
+        touchPaperId = a.target_id!;
+      } else if (a.target_type === 'theory_model') {
+        const tm = await getTheoryModel(db, a.target_id!);
+        if (!tm) return fail(`理论模型 ${a.target_id} 不存在。`);
+        touchPaperId = tm.paper_id;
+      } else if (a.target_type === 'style_card') {
+        const sc = await getStyleCard(db, a.target_id!);
+        if (!sc) return fail(`文法卡片 ${a.target_id} 不存在。`);
+        touchPaperId = sc.paper_id;
+      }
       const id = await addNote(
         db,
         { target_type: a.target_type, target_id: a.target_id, author: a.author, kind: a.kind, content: a.content, session_id: a.session_id },
         actorOf(ctx, a),
       );
-      if (a.target_type === 'paper') await touchSession(db, a.session_id, a.target_id!);
+      if (touchPaperId) await touchSession(db, a.session_id, touchPaperId);
       return ok({ id }, '已记录。');
     },
   );
@@ -573,7 +879,7 @@ export function buildServer(ctx: Ctx): McpServer {
     'start_session',
     {
       title: '开始阅读会话',
-      description: '开始一次阅读会话，返回 session_id、上一次会话的总结与遗留问题、当前待处理队列。请先向用户复述遗留问题。',
+      description: '开始一次阅读会话，返回 session_id、上一次会话的总结与遗留问题、当前各阶段待处理队列。请先向用户复述遗留问题。',
       inputSchema: {
         goal: z.string().trim().max(2000).optional().describe('本次会话目标'),
         paper_ids: z.array(z.string().max(64)).max(50).optional(),
@@ -586,7 +892,7 @@ export function buildServer(ctx: Ctx): McpServer {
       const last = await lastEndedSession(db);
       const id = await startSession(db, a.goal ?? null, a.paper_ids ?? [], actorOf(ctx, a));
       const queue = await db
-        .prepare(`SELECT status, count(*) AS n FROM papers WHERE status IN ('text_ready', 'triaged', 'uploaded') GROUP BY status`)
+        .prepare(`SELECT status, count(*) AS n FROM papers WHERE status != 'reviewed' GROUP BY status`)
         .all<{ status: string; n: number }>();
       return ok({
         session_id: id,

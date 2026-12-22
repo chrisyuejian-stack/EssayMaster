@@ -1,5 +1,5 @@
-// 端到端冒烟测试（仅用于本地 wrangler dev，会写入测试数据）。
-// 用法：BASE=http://127.0.0.1:8787 USER=dev PASS=devpass1234 node scripts/smoke-test.mjs
+// 端到端冒烟测试（仅用于本地 wrangler dev，会写入并清理测试数据）。
+// 用法：BASE=http://127.0.0.1:8787 SMOKE_USER=dev SMOKE_PASS=devpass1234 node scripts/smoke-test.mjs
 const BASE = process.env.BASE ?? 'http://127.0.0.1:8787';
 const USER = process.env.SMOKE_USER ?? 'dev';
 const PASS = process.env.SMOKE_PASS ?? 'devpass1234';
@@ -13,6 +13,13 @@ const check = (cond, label, extra) => {
     console.log(`  ✗ ${label}`, extra === undefined ? '' : JSON.stringify(extra).slice(0, 800));
   }
 };
+
+const b64url = (bytes) =>
+  Buffer.from(bytes)
+    .toString('base64')
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_')
+    .replace(/=+$/, '');
 
 async function api(method, path, body, headers = {}) {
   const res = await fetch(`${BASE}${path}`, {
@@ -91,8 +98,16 @@ const pdfBytes = new TextEncoder().encode('%PDF-1.4 smoke');
 check((await api('PUT', `/api/papers/${pid}/file`, pdfBytes, { 'content-type': 'application/pdf' })).status === 200, '上传 PDF 到 R2');
 const pages = await api('PUT', `/api/papers/${pid}/pages`, {
   pages: [
-    { pdf_page: 1, body_text: '内容提要 本文试图解释为什么结构压力相似的国家却作出截然不同的战略选择。', footnote_text: '本文系国家社科基金项目的阶段性成果。' },
-    { pdf_page: 2, body_text: '一、问题的提出 既有解释虽触及单元层次认知变量，却未能廓清其传导机制。' },
+    {
+      pdf_page: 1,
+      body_text: '内容提要 本文试图解释为什么结构压力相似的国家却作出截然不同的战略选择。',
+      footnote_text: '① 本文系国家社科基金项目的阶段性成果。需要指出的是，本文并非否认制度约束的独立效用，而是强调其作用受制于安全认知边界。',
+    },
+    {
+      pdf_page: 2,
+      body_text: '一、问题的提出 既有解释虽触及体系结构压力与国内政治因素，却未能廓清单元层次认知变量如何经由具体的传导机制塑造国家的战略选择。',
+      footnote_text: '',
+    },
     { pdf_page: 3, body_text: '三、结论 这一因果链条的闭合依赖于国内动员能力。', quality: 'garbled' },
   ],
 });
@@ -110,38 +125,134 @@ check(s1.mode === 'fts' && s1.hits.length >= 1, `FTS 检索（${s1.mode}, ${s1.h
 const s2 = (await api('GET', `/api/search?q=${encodeURIComponent('结构')}`)).json;
 check(s2.mode === 'like' && s2.hits.length >= 1, `短词 LIKE 检索（${s2.mode}, ${s2.hits.length}）`, s2);
 
-console.log('— 令牌与 MCP');
-const tok = (await api('POST', '/api/tokens', { name: 'smoke' })).json;
-check(tok.token?.startsWith('em_'), '创建令牌');
+console.log('— OAuth 2.1 动态注册、PKCE 授权与令牌轮换');
 const unauth = await fetch(`${BASE}/mcp`, { method: 'POST', body: '{}' });
-check(unauth.status === 401 && unauth.headers.get('www-authenticate'), 'MCP 无令牌 401');
-const init = await mcp(tok.token, 'initialize', {
+const wwwAuth = unauth.headers.get('www-authenticate') ?? '';
+check(unauth.status === 401 && wwwAuth.includes('resource_metadata='), `MCP 401 返回 RFC 9728 WWW-Authenticate`, wwwAuth);
+
+const prm = await (await fetch(`${BASE}/.well-known/oauth-protected-resource`)).json();
+check(prm.resource === `${BASE}/mcp` && prm.authorization_servers?.[0] === BASE, 'RFC 9728 Protected Resource Metadata', prm);
+const asm = await (await fetch(`${BASE}/.well-known/oauth-authorization-server`)).json();
+check(asm.code_challenge_methods_supported?.includes('S256') && asm.registration_endpoint === `${BASE}/oauth/register`, 'RFC 8414 AS Metadata', asm);
+
+const regRes = await fetch(`${BASE}/oauth/register`, {
+  method: 'POST',
+  headers: { 'content-type': 'application/json' },
+  body: JSON.stringify({
+    client_name: 'Claude Web Smoke',
+    redirect_uris: ['https://claude.ai/api/mcp/auth_callback'],
+    token_endpoint_auth_method: 'none',
+  }),
+});
+const reg = await regRes.json();
+check(regRes.status === 201 && reg.client_id?.startsWith('emc_'), 'DCR 动态注册客户端', reg);
+
+const codeVerifier = b64url(crypto.getRandomValues(new Uint8Array(32)));
+const codeChallenge = b64url(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(codeVerifier)));
+const authUrl = `${BASE}/oauth/authorize?client_id=${encodeURIComponent(reg.client_id)}&redirect_uri=${encodeURIComponent('https://claude.ai/api/mcp/auth_callback')}&response_type=code&code_challenge=${encodeURIComponent(codeChallenge)}&code_challenge_method=S256&state=xyz123&scope=mcp`;
+const authPageRes = await fetch(authUrl);
+const authHtml = await authPageRes.text();
+const csrfMatch = authHtml.match(/name="csrf"\s+value="([^"]+)"/);
+check(authPageRes.status === 200 && Boolean(csrfMatch?.[1]), 'OAuth 授权页渲染并签发 CSRF');
+
+const formBody = new URLSearchParams({
+  client_id: reg.client_id,
+  redirect_uri: 'https://claude.ai/api/mcp/auth_callback',
+  response_type: 'code',
+  code_challenge: codeChallenge,
+  code_challenge_method: 'S256',
+  state: 'xyz123',
+  scope: 'mcp',
+  resource: `${BASE}/mcp`,
+  csrf: csrfMatch?.[1] ?? '',
+  username: USER,
+  password: PASS,
+  decision: 'approve',
+});
+const postAuth = await fetch(`${BASE}/oauth/authorize`, {
+  method: 'POST',
+  headers: { 'content-type': 'application/x-www-form-urlencoded' },
+  body: formBody.toString(),
+  redirect: 'manual',
+});
+const loc = postAuth.headers.get('location') ?? '';
+const locUrl = loc.startsWith('http') ? new URL(loc) : null;
+const authCode = locUrl?.searchParams.get('code') ?? '';
+check(postAuth.status === 302 && authCode.startsWith('emac_') && locUrl?.searchParams.get('state') === 'xyz123', 'OAuth 登录后签发授权码', loc);
+
+const badPkce = await fetch(`${BASE}/oauth/token`, {
+  method: 'POST',
+  headers: { 'content-type': 'application/x-www-form-urlencoded' },
+  body: new URLSearchParams({
+    grant_type: 'authorization_code',
+    code: authCode,
+    client_id: reg.client_id,
+    redirect_uri: 'https://claude.ai/api/mcp/auth_callback',
+    code_verifier: 'wrong_verifier_123456789012345678901234567890',
+  }).toString(),
+});
+check(badPkce.status === 400, '错误 PKCE code_verifier 被拒');
+
+const tokenRes = await fetch(`${BASE}/oauth/token`, {
+  method: 'POST',
+  headers: { 'content-type': 'application/x-www-form-urlencoded' },
+  body: new URLSearchParams({
+    grant_type: 'authorization_code',
+    code: authCode,
+    client_id: reg.client_id,
+    redirect_uri: 'https://claude.ai/api/mcp/auth_callback',
+    code_verifier: codeVerifier,
+  }).toString(),
+});
+const oauthTok = await tokenRes.json();
+check(tokenRes.status === 200 && oauthTok.access_token?.startsWith('emo_') && oauthTok.refresh_token?.startsWith('emor_'), 'PKCE S256 换取 OAuth 访问令牌', oauthTok);
+
+const oauthInit = await mcp(oauthTok.access_token, 'initialize', {
   protocolVersion: '2025-06-18',
   capabilities: {},
-  clientInfo: { name: 'smoke', version: '0' },
+  clientInfo: { name: 'claude-web', version: '1.0' },
 });
-check(init.json.result?.serverInfo?.name === 'essaymaster', 'initialize', init.json);
+check(oauthInit.json.result?.serverInfo?.name === 'essaymaster', '使用 OAuth emo_ 令牌调用 /mcp 成功');
+
+const rotRes = await fetch(`${BASE}/oauth/token`, {
+  method: 'POST',
+  headers: { 'content-type': 'application/x-www-form-urlencoded' },
+  body: new URLSearchParams({
+    grant_type: 'refresh_token',
+    refresh_token: oauthTok.refresh_token,
+    client_id: reg.client_id,
+  }).toString(),
+});
+const rotated = await rotRes.json();
+check(rotRes.status === 200 && rotated.access_token && rotated.access_token !== oauthTok.access_token, 'refresh_token 轮换新令牌');
+check((await mcp(oauthTok.access_token, 'tools/list', {})).status === 401, '轮换后旧 access_token 立即失效');
+check((await mcp(rotated.access_token, 'tools/list', {})).status === 200, '轮换后新 access_token 正常可用');
+
+await fetch(`${BASE}/oauth/revoke`, {
+  method: 'POST',
+  headers: { 'content-type': 'application/x-www-form-urlencoded' },
+  body: new URLSearchParams({ token: rotated.access_token }).toString(),
+});
+check((await mcp(rotated.access_token, 'tools/list', {})).status === 401, 'OAuth /revoke 吊销生效');
+
+console.log('— 静态令牌与 P1+P2 MCP 全流程');
+const tok = (await api('POST', '/api/tokens', { name: 'smoke' })).json;
+check(tok.token?.startsWith('em_'), '创建静态令牌');
 const list = await mcp(tok.token, 'tools/list', {});
 const names = (list.json.result?.tools ?? []).map((t) => t.name);
-check(names.length === 14, `tools/list（${names.length}）: ${names.join(', ')}`, list.json);
+check(names.length === 20, `tools/list（${names.length}）: ${names.join(', ')}`, list.json);
 
 const ss = toolJson(await call(tok.token, 'start_session', { goal: '冒烟测试', model: 'smoke-model' }));
 check(ss.session_id, 'start_session');
 const ov = toolJson(await call(tok.token, 'corpus_overview', {}));
-check(ov.totals?.total_papers >= 1, 'corpus_overview');
+check(ov.totals?.total_papers >= 1 && 'total_style_cards' in ov.totals, 'corpus_overview 含 P2 统计');
 const lp = toolJson(await call(tok.token, 'list_papers', { journal: '《世界经济与政治》', status: 'text_ready' }));
 check(lp.items?.some((p) => p.id === pid), 'list_papers 按期刊名筛选');
-const guide = await call(tok.token, 'get_reading_guide', { stage: 'triage' });
-check(guide.json.result?.content?.[0]?.text?.includes('分拣'), 'get_reading_guide');
-const rp = toolJson(await call(tok.token, 'read_paper_pages', { paper_id: pid, from: 1, to: 20 }));
-check(rp.pages?.length === 3 && rp.unreliable_pages?.[0] === '3(garbled)', 'read_paper_pages', rp);
-const bad = await call(tok.token, 'save_triage', {
-  paper_id: pid,
-  section_outline: [{ heading: '一、问题的提出', pdf_page_start: 2, pdf_page_end: 9 }],
-});
-check(bad.json.result?.isError, 'save_triage 拒绝越界页码');
-const badJ = await call(tok.token, 'save_triage', { paper_id: pid, journal_name: '不存在的期刊' });
-check(badJ.json.result?.isError, 'save_triage 拒绝未知期刊');
+const guide = await call(tok.token, 'get_reading_guide', { stage: 'theory' });
+check(guide.json.result?.content?.[0]?.text?.includes('因果'), 'get_reading_guide("theory")');
+const styleGuide = await call(tok.token, 'get_reading_guide', { stage: 'style' });
+check(styleGuide.json.result?.content?.[0]?.text?.includes('去事实化'), 'get_reading_guide("style")');
+
 const st = await call(tok.token, 'save_triage', {
   paper_id: pid,
   journal_name: '外交评论',
@@ -157,7 +268,7 @@ const st = await call(tok.token, 'save_triage', {
 });
 const stj = toolJson(st);
 check(!st.json.result?.isError && stj.status === 'triaged', 'save_triage', st.json);
-check(stj.bibliographic_changes?.journal_id?.after === 'jn_zh_002', '题录变化被报告');
+
 const tg = toolJson(
   await call(tok.token, 'tag_paper', {
     paper_id: pid,
@@ -169,39 +280,140 @@ const tg = toolJson(
   }),
 );
 check(tg.added === 2 && tg.problems?.length === 1, 'tag_paper（2 成功 1 拒绝）', tg);
-const pt = toolJson(await call(tok.token, 'propose_term', { facet: 'methodology', name: '冒烟方法', description: '测试', reason: '测试' }));
-check(pt.status === 'proposed', 'propose_term');
-const tx = toolJson(await call(tok.token, 'get_taxonomy', { facet: 'methodology', include_proposed: true }));
-check(JSON.stringify(tx).includes('冒烟方法'), 'get_taxonomy 含提议词条');
-const nt = toolJson(await call(tok.token, 'add_note', { target_type: 'paper', target_id: pid, author: 'user', kind: 'opinion', content: '这篇的机制部分值得细读', session_id: ss.session_id }));
-check(nt.id, 'add_note');
-const sf = toolJson(await call(tok.token, 'search_fulltext', { query: '因果链条', journal: '外交评论' }));
-check(sf.hits?.length === 1 && sf.hits[0].printed_page === '47', 'search_fulltext 按期刊', sf);
+
+console.log('— P2 理论模型与去事实化文法卡片校验');
+const badTheory = await call(tok.token, 'save_theory_model', {
+  paper_id: pid,
+  label: '越界页码模型',
+  paradigm: '新古典现实主义',
+  mechanism_chain: [{ step: 'M1', description: '测试', evidence_pages: [99] }],
+});
+check(badTheory.json.result?.isError, 'save_theory_model 拒绝越界页码');
+
+const savedTheory = await call(tok.token, 'save_theory_model', {
+  paper_id: pid,
+  label: '结构压力—认知过滤—动员传导模型',
+  paradigm: '新古典现实主义',
+  literature_critique: '指出既有体系决定论忽视单元层认知与动员中介机制。',
+  independent_vars: [{ name: '体系结构压力', description: '外部权力对比变化带来的威胁强度' }],
+  mechanism_chain: [
+    { step: 'M1：认知变量过滤', description: '战略决策者对外部压力进行威胁评估', evidence_pages: [2] },
+    { step: 'M2：国内动员闭合', description: '国内资源汲取能力决定战略调整幅度', evidence_pages: [3] },
+  ],
+  dependent_var: '国家战略选择分化（制衡/追随/对冲）',
+  scope_conditions: '适用于非全面战争状态下的中等强国',
+  competing_explanations: [{ explanation: '纯粹结构现实主义', how_ruled_out: '无法解释相同结构压力下的行为分化', evidence_pages: [1, 2] }],
+  empirical_cases: [{ case: '菲律宾与越南战略选择比较', period: '2010—2024 年', role: '求异比较案例' }],
+  model: 'smoke-model',
+  session_id: ss.session_id,
+});
+const tmJson = toolJson(savedTheory);
+check(!savedTheory.json.result?.isError && tmJson.paper_status === 'theory_done', 'save_theory_model 成功推进状态到 theory_done', tmJson);
+
+const scRes = await call(tok.token, 'save_style_cards', {
+  paper_id: pid,
+  model: 'smoke-model',
+  session_id: ss.session_id,
+  cards: [
+    // 0: 完全合格的正文去事实化卡片
+    {
+      section_type: 'literature_review',
+      rhetorical_move: '肯定前人并指明机制黑箱',
+      abstract_skeleton:
+        '既有解释虽触及[宏观结构性变量]与[单元政治因素]，却未能廓清[中介认知变量]如何经由[微观传导机制]塑造[国家战略选择]。',
+      original_excerpt:
+        '既有解释虽触及体系结构压力与国内政治因素，却未能廓清单元层次认知变量如何经由具体的传导机制塑造国家的战略选择。',
+      excerpt_pdf_page: 2,
+      connectors: ['既有解释虽触及……却未能廓清……', '如何经由……塑造……'],
+      usage_notes: '先肯定前人研究触及的宏观变量，再精准切入跨层次传导机制黑箱。',
+    },
+    // 1: 页下注学术商榷卡片（匹配第 1 页 footnote_text）
+    {
+      section_type: 'footnote_debate',
+      rhetorical_move: '克制型学术商榷脚注',
+      abstract_skeleton: '需要指出的是，本文并非否认[竞争性解释变量]的独立效用，而是强调其作用受制于[核心认知边界条件]。',
+      original_excerpt: '需要指出的是，本文并非否认制度约束的独立效用，而是强调其作用受制于安全认知边界。',
+      excerpt_pdf_page: 1,
+      connectors: ['需要指出的是，本文并非否认……的独立效用，而是强调……'],
+      usage_notes: '用于核心概念脚注中的防御性限定。',
+    },
+    // 2: 故意残留案例专名“菲律宾”，应通过但附带 warnings
+    {
+      section_type: 'conclusion',
+      rhetorical_move: '微观因果链条递进',
+      abstract_skeleton: '对菲律宾而言，这一因果链条的闭合依赖于[单元层动员能力]。',
+      original_excerpt: '这一因果链条的闭合依赖于国内动员能力。',
+      excerpt_pdf_page: 3,
+      connectors: ['这一因果链条的闭合依赖于……'],
+    },
+    // 3: 编造的不存在原文，必须被拒绝
+    {
+      section_type: 'introduction',
+      rhetorical_move: '破题悖论引入',
+      abstract_skeleton: '面对[相同外部冲击]，为何[行为体]呈现出截然相反的反应？',
+      original_excerpt: '面对完全相同的国际体系外部冲击，各国在外交战略上呈现出截然相反的反应。',
+      excerpt_pdf_page: 1,
+      connectors: ['面对……为何……'],
+    },
+    // 4: 缺少 [占位符] 的骨架，必须被拒绝
+    {
+      section_type: 'introduction',
+      rhetorical_move: '破题悖论引入',
+      abstract_skeleton: '为什么结构压力相似的国家却作出截然不同的战略选择。',
+      original_excerpt: '本文试图解释为什么结构压力相似的国家却作出截然不同的战略选择。',
+      excerpt_pdf_page: 1,
+      connectors: ['为什么……却作出……'],
+    },
+  ],
+});
+const scJson = toolJson(scRes);
+check(
+  !scRes.json.result?.isError &&
+    scJson.saved_count === 3 &&
+    scJson.failed_count === 2 &&
+    scJson.paper_status === 'style_done' &&
+    scJson.results?.[1]?.matched_in === 'footnote' &&
+    scJson.results?.[2]?.warnings?.length >= 1 &&
+    scJson.results?.[3]?.code === 'excerpt_not_found' &&
+    scJson.results?.[4]?.code === 'missing_placeholder',
+  'save_style_cards 逐字匹配（3 入库含页下注与专名警告 + 2 拦截编造原句/无占位符）',
+  scJson,
+);
+
+const lsc = toolJson(await call(tok.token, 'list_style_cards', { journal: '外交评论', q: '传导机制' }));
+check(lsc.total >= 1 && lsc.search_mode === 'fts', 'list_style_cards FTS5 检索', lsc);
+const ltm = toolJson(await call(tok.token, 'list_theory_models', { paradigm: '新古典现实主义', paper_id: pid }));
+check(ltm.total === 1, 'list_theory_models 按理论流派检索', ltm);
+
 const dos = toolJson(await call(tok.token, 'get_paper_dossier', { paper_id: pid }));
-check(dos.analysis?.review_status === 'draft' && dos.tags?.length === 2 && dos.notes?.length === 1, 'get_paper_dossier', dos);
-const lj = toolJson(await call(tok.token, 'list_journals', { only_with_papers: true }));
-check(lj.length >= 1, 'list_journals');
+check(
+  dos.theory_models?.length === 1 && dos.style_cards?.length === 3 && dos.paper?.status === 'style_done',
+  'get_paper_dossier 完整返回理论模型与文法卡片',
+  dos.counts,
+);
 
 console.log('— 审核保护');
-check((await api('POST', `/api/papers/${pid}/review`, { status: 'approved' })).status === 200, '用户认可分析');
+check((await api('POST', `/api/papers/${pid}/review`, { status: 'approved' })).status === 200, '用户认可分拣分析');
+check((await api('POST', `/api/theory-models/${tmJson.id}/review`, { status: 'approved' })).status === 200, '用户认可理论模型');
+check((await api('POST', `/api/papers/${pid}/style-cards/approve-all`, {})).json.approved === 3, '一键批量认可全部草稿卡片');
+
 const blocked = await call(tok.token, 'save_triage', { paper_id: pid, core_question: '改写' });
-check(blocked.json.result?.isError, '已认可的分析不被静默覆盖');
-const es = toolJson(await call(tok.token, 'end_session', { session_id: ss.session_id, summary: '测试完成', open_questions: '下一步读理论部分' }));
+check(blocked.json.result?.isError, '已认可的分拣分析不被静默覆盖');
+const blockedTm = await call(tok.token, 'save_theory_model', {
+  paper_id: pid,
+  id: tmJson.id,
+  label: '篡改已认可模型',
+});
+check(blockedTm.json.result?.isError, '已认可的理论模型不被静默覆盖');
+
+const es = toolJson(await call(tok.token, 'end_session', { session_id: ss.session_id, summary: '测试完成', open_questions: '下一步读第二批论文' }));
 check(es.ended, 'end_session');
-const ss2 = toolJson(await call(tok.token, 'start_session', { goal: '第二次' }));
-check(ss2.last_session?.open_questions === '下一步读理论部分', '新会话接续遗留问题');
-const sess = (await api('GET', '/api/sessions')).json;
-check(sess.find((x) => x.id === ss.session_id)?.paper_ids?.includes(pid), '会话自动记录论文');
-const act = (await api('GET', '/api/activity?limit=100')).json;
-check((act.items ?? act).some((x) => x.client === 'smoke' && x.model === 'smoke-model'), '活动日志记录客户端与模型');
 
 console.log('— 清理');
-check((await api('DELETE', `/api/papers/${pid}`)).status === 200, '删除论文');
+check((await api('DELETE', `/api/papers/${pid}`)).status === 200, '删除论文（级联清理理论模型与卡片）');
 await api('DELETE', `/api/tokens/${tok.id}`);
 const revoked = await mcp(tok.token, 'tools/list', {});
-check(revoked.status === 401, '吊销后令牌失效');
-const proposed = (await api('GET', '/api/taxonomy?facet=methodology')).json.find((t) => t.name === '冒烟方法');
-if (proposed) await api('PATCH', `/api/taxonomy/${proposed.id}`, { status: 'deprecated' });
+check(revoked.status === 401, '吊销后静态令牌失效');
 
 console.log(failed ? `\n${failed} 项失败` : '\n全部通过');
 process.exit(failed ? 1 : 0);

@@ -13,6 +13,7 @@ import {
   sessionCookieHeader,
   verifySession,
 } from '../auth/auth';
+import { listOAuthGrants, revokeOAuthGrantById } from '../auth/oauth';
 import { listActivity } from '../db/activity';
 import { createJournal, getJournal, listJournals, updateJournal } from '../db/journals';
 import {
@@ -31,14 +32,34 @@ import {
 } from '../db/papers';
 import { addNote, deleteNote, getAnalysis, listNotes, listSessions, reviewAnalysis } from '../db/reading';
 import { corpusOverview, searchFulltext } from '../db/search';
+import {
+  approveDraftStyleCardsForPaper,
+  deleteStyleCard,
+  getStyleCard,
+  listStyleCards,
+  listStyleCardsForPaper,
+  reviewStyleCard,
+  saveStyleCardsBatch,
+} from '../db/style';
 import { addPaperTags, createTerm, getTerm, listPaperTags, listTerms, removePaperTag, reviewPaperTag, updateTerm } from '../db/taxonomy';
+import {
+  deleteTheoryModel,
+  DomainValidationError,
+  getTheoryModel,
+  listTheoryModels,
+  listTheoryModelsForPaper,
+  reviewTheoryModel,
+  saveTheoryModel,
+} from '../db/theory';
 import {
   bibliographicPatchSchema,
   createPaperSchema,
   journalPayloadSchema,
   notePayloadSchema,
   pagesUploadSchema,
+  styleCardPayloadSchema,
   termPayloadSchema,
+  theoryModelPayloadSchema,
 } from '../schemas';
 import {
   DeepSeekError,
@@ -211,13 +232,15 @@ api.get('/papers/:id', async (c) => {
   const id = c.req.param('id');
   const paper = await getPaper(c.env.DB, id);
   if (!paper) return bad(c, 'not_found', 404);
-  const [analysis, tags, notes, quality] = await Promise.all([
+  const [analysis, theory_models, style_cards, tags, notes, quality] = await Promise.all([
     getAnalysis(c.env.DB, id),
+    listTheoryModelsForPaper(c.env.DB, id),
+    listStyleCardsForPaper(c.env.DB, id),
     listPaperTags(c.env.DB, id),
     listNotes(c.env.DB, { target_type: 'paper', target_id: id }),
     pageQualitySummary(c.env.DB, id),
   ]);
-  return c.json({ paper, analysis, tags, notes, page_quality: quality });
+  return c.json({ paper, analysis, theory_models, style_cards, tags, notes, page_quality: quality });
 });
 
 api.patch('/papers/:id', async (c) => {
@@ -280,6 +303,138 @@ api.post('/papers/:id/tags/:termId/review', async (c) => {
 api.delete('/papers/:id/tags/:termId', async (c) => {
   await removePaperTag(c.env.DB, c.req.param('id'), c.req.param('termId'), USER);
   return c.json({ ok: true });
+});
+
+// ---------------------------------------------------------------------------
+// 理论模型（P2）
+// ---------------------------------------------------------------------------
+
+api.get('/theory-models', async (c) => {
+  const q = c.req.query();
+  return c.json(
+    await listTheoryModels(c.env.DB, {
+      paper_id: q.paper_id || undefined,
+      journal_id: q.journal_id || undefined,
+      paradigm_term_id: q.paradigm_term_id || undefined,
+      review_status: q.review_status || undefined,
+      q: q.q || undefined,
+      limit: q.limit ? Number(q.limit) : 50,
+      offset: q.offset ? Number(q.offset) : 0,
+    }),
+  );
+});
+
+api.get('/papers/:id/theory-models', async (c) => c.json(await listTheoryModelsForPaper(c.env.DB, c.req.param('id'))));
+
+api.post('/papers/:id/theory-models', async (c) => {
+  const paper = await getPaper(c.env.DB, c.req.param('id'));
+  if (!paper) return bad(c, 'not_found', 404);
+  const body = await parseBody(c, theoryModelPayloadSchema);
+  if (body instanceof Response) return body;
+  const saved = await saveTheoryModel(c.env.DB, paper, body, USER);
+  await advanceStatus(c.env.DB, paper.id, 'theory_done', USER);
+  return c.json(saved);
+});
+
+api.patch('/theory-models/:id', async (c) => {
+  const existing = await getTheoryModel(c.env.DB, c.req.param('id'));
+  if (!existing) return bad(c, 'not_found', 404);
+  const paper = await getPaper(c.env.DB, existing.paper_id);
+  if (!paper) return bad(c, 'not_found', 404);
+  const body = await parseBody(c, theoryModelPayloadSchema);
+  if (body instanceof Response) return body;
+  const saved = await saveTheoryModel(c.env.DB, paper, body, USER, { id: existing.id, overwrite_approved: true });
+  return c.json(saved);
+});
+
+api.post('/theory-models/:id/review', async (c) => {
+  const body = await parseBody(c, z.object({ status: z.enum(REVIEW_STATUSES) }));
+  if (body instanceof Response) return body;
+  const updated = await reviewTheoryModel(c.env.DB, c.req.param('id'), body.status, USER);
+  return updated ? c.json({ ok: true, model: updated }) : bad(c, 'not_found', 404);
+});
+
+api.delete('/theory-models/:id', async (c) => {
+  const deleted = await deleteTheoryModel(c.env.DB, c.req.param('id'), USER, { overwrite_approved: true });
+  return deleted ? c.json({ ok: true }) : bad(c, 'not_found', 404);
+});
+
+// ---------------------------------------------------------------------------
+// 文法与修辞卡片（P2）
+// ---------------------------------------------------------------------------
+
+api.get('/style-cards', async (c) => {
+  const q = c.req.query();
+  return c.json(
+    await listStyleCards(c.env.DB, {
+      paper_id: q.paper_id || undefined,
+      journal_id: q.journal_id || undefined,
+      section_type: q.section_type || undefined,
+      move_term_id: q.move_term_id || undefined,
+      review_status: q.review_status || undefined,
+      language: q.language || undefined,
+      q: q.q || undefined,
+      limit: q.limit ? Number(q.limit) : 50,
+      offset: q.offset ? Number(q.offset) : 0,
+    }),
+  );
+});
+
+api.get('/papers/:id/style-cards', async (c) => c.json(await listStyleCardsForPaper(c.env.DB, c.req.param('id'))));
+
+api.post('/papers/:id/style-cards', async (c) => {
+  const paper = await getPaper(c.env.DB, c.req.param('id'));
+  if (!paper) return bad(c, 'not_found', 404);
+  const body = await parseBody(
+    c,
+    z.union([z.object({ cards: z.array(styleCardPayloadSchema).min(1).max(30) }), styleCardPayloadSchema]),
+  );
+  if (body instanceof Response) return body;
+  const cards = 'cards' in body ? body.cards : [body];
+  const res = await saveStyleCardsBatch(c.env.DB, paper, cards, USER, { overwrite_approved: true, require_move: false });
+  if (res.saved_count === 0) {
+    return bad(c, res.results[0]?.error ?? '文法卡片校验未通过', 400, { results: res.results });
+  }
+  await advanceStatus(c.env.DB, paper.id, 'style_done', USER);
+  return c.json(res);
+});
+
+api.patch('/style-cards/:id', async (c) => {
+  const existing = await getStyleCard(c.env.DB, c.req.param('id'));
+  if (!existing) return bad(c, 'not_found', 404);
+  const paper = await getPaper(c.env.DB, existing.paper_id);
+  if (!paper) return bad(c, 'not_found', 404);
+  const body = await parseBody(c, styleCardPayloadSchema);
+  if (body instanceof Response) return body;
+  const res = await saveStyleCardsBatch(
+    c.env.DB,
+    paper,
+    [{ ...body, id: existing.id }],
+    USER,
+    { overwrite_approved: true, require_move: false },
+  );
+  if (res.saved_count === 0) {
+    return bad(c, res.results[0]?.error ?? '文法卡片校验未通过', 400, { results: res.results });
+  }
+  return c.json({ ok: true, result: res.results[0], card: await getStyleCard(c.env.DB, existing.id) });
+});
+
+api.post('/style-cards/:id/review', async (c) => {
+  const body = await parseBody(c, z.object({ status: z.enum(REVIEW_STATUSES) }));
+  if (body instanceof Response) return body;
+  const updated = await reviewStyleCard(c.env.DB, c.req.param('id'), body.status, USER);
+  return updated ? c.json({ ok: true, card: updated }) : bad(c, 'not_found', 404);
+});
+
+api.post('/papers/:id/style-cards/approve-all', async (c) => {
+  if (!(await getPaper(c.env.DB, c.req.param('id')))) return bad(c, 'not_found', 404);
+  const approved = await approveDraftStyleCardsForPaper(c.env.DB, c.req.param('id'), USER);
+  return c.json({ ok: true, approved });
+});
+
+api.delete('/style-cards/:id', async (c) => {
+  const deleted = await deleteStyleCard(c.env.DB, c.req.param('id'), USER, { overwrite_approved: true });
+  return deleted ? c.json({ ok: true }) : bad(c, 'not_found', 404);
 });
 
 // ---------------------------------------------------------------------------
@@ -383,6 +538,13 @@ api.delete('/tokens/:id', async (c) => {
   return c.json({ ok: true });
 });
 
+api.get('/oauth/grants', async (c) => c.json(await listOAuthGrants(c.env.DB)));
+
+api.delete('/oauth/grants/:id', async (c) => {
+  await revokeOAuthGrantById(c.env.DB, c.req.param('id'));
+  return c.json({ ok: true });
+});
+
 // ---------------------------------------------------------------------------
 // DeepSeek 旗舰模型辅助（题录识别、存量修复、全文深度分拣）
 // ---------------------------------------------------------------------------
@@ -432,6 +594,10 @@ api.post('/papers/:id/ai-triage', async (c) => {
 });
 
 api.onError((err, c) => {
+  if (err instanceof DomainValidationError) {
+    const status = err.code === 'not_found' ? 404 : err.code === 'already_approved' ? 409 : 400;
+    return c.json({ error: err.message, code: err.code }, status);
+  }
   if (err instanceof DeepSeekError) {
     return c.json(
       { error: err.message, code: err.code },

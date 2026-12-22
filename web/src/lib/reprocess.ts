@@ -26,6 +26,7 @@ export async function reextractAndRepairPaper(
   opts: {
     autoOcr?: boolean;
     fixMetaWithAi?: boolean;
+    preserveOffset?: boolean;
     onStep?: (step: string) => void;
   } = {},
 ): Promise<{ pages: number; offset: number | null; changedFields: string[] }> {
@@ -34,7 +35,7 @@ export async function reextractAndRepairPaper(
   if (!res.ok) throw new Error(`下载 PDF 失败 (HTTP ${res.status})`);
   const buf = await res.arrayBuffer();
 
-  opts.onStep?.('提取分页文本…');
+  opts.onStep?.('提取分页文本与分离页下注…');
   const { doc, close } = await openPdf(buf);
   let result: ExtractResult;
   try {
@@ -53,9 +54,9 @@ export async function reextractAndRepairPaper(
     await close();
   }
 
-  opts.onStep?.('写回干净分页文本…');
+  opts.onStep?.('写回干净分页正文与页下注…');
   await api.put(`/papers/${paperId}/pages`, {
-    printed_page_offset: result.offset.value,
+    ...(!opts.preserveOffset && result.offset.value !== null ? { printed_page_offset: result.offset.value } : {}),
     pages: result.pages.map((p) => ({
       pdf_page: p.pdf_page,
       body_text: p.body_text,

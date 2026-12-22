@@ -64,12 +64,47 @@ export function cleanExtractedText(raw: string): string {
   if (!raw) return '';
   let s = normalizeFullwidthAlnum(raw);
 
-  // 1. 修复被换行切断或被插入空格的 URL 与 DOI
-  s = s.replace(/https?:[ \t]*\/[ \t]*\/[ \t]*/gi, (m) => (m.toLowerCase().startsWith('https') ? 'https://' : 'http://'));
-  // URL 跨行连字符/斜杠拼接（如 zil-\niao_674904 或 2025/\n05）
-  s = s.replace(/(https?:\/\/[^\s\n]+?)[ \t]*\n[ \t]*(?=[A-Za-z0-9/_.-]+[/:._])/g, '$1');
-  s = s.replace(/https?:\/\/[A-Za-z0-9%_~#[\]@!$'()*+;=-]+(?:[ \t]*[/:._\-?=&#][ \t]*[A-Za-z0-9%_~#[\]@!$'()*+;=-]+)+/g, (url) =>
-    url.replace(/[ \t]+/g, ''),
+  // 1. 修复被换行切断、全角符号或被插入空格的 URL 与 DOI
+  s = s.replace(/https?[ \t]*[:：][ \t]*[/／][ \t]*[/／][ \t]*/gi, (m) =>
+    m.toLowerCase().startsWith('https') ? 'https://' : 'http://',
+  );
+  // 将 URL 内部混入的全角斜杠/句点/连字符/百分号转半角（仅当后接 ASCII 字母数字或斜杠结尾时转换，避免误伤句末中文冒号/问号）
+  const normUrlChars = (u: string) =>
+    u.replace(/[／．－—–＿％？＝＆：](?=[ \t]*[A-Za-z0-9_%~/-])|／/g, (c) => {
+      const map: Record<string, string> = {
+        '／': '/',
+        '．': '.',
+        '－': '-',
+        '—': '-',
+        '–': '-',
+        '＿': '_',
+        '％': '%',
+        '？': '?',
+        '＝': '=',
+        '＆': '&',
+        '：': ':',
+      };
+      return map[c] ?? c;
+    });
+  s = s.replace(
+    /https?:\/\/[A-Za-z0-9\-._~:/?#[\]@!$&'()*+,;=%／．－—–＿％？＝＆： \t]+(?:\n[ \t]*[A-Za-z0-9\-._~:/?#[\]@!$&'()*+,;=%／．－—–＿％？＝＆：]+)*/g,
+    (span) => {
+      // 仅对跨分隔符空格做收敛，遇到空格后紧跟普通英文句子则自然停止
+      const normalized = normUrlChars(span);
+      let joined = normalized;
+      let prev = '';
+      while (joined !== prev) {
+        prev = joined;
+        joined = joined.replace(
+          /(https?:\/\/[^\s\n]+?)(?:([/:_\-?=&#])[ \t]*\n[ \t]*(?=[A-Za-z0-9])|[ \t]*\n[ \t]*(?=[A-Za-z0-9/_.-]+[ \t]*[/:._\-]))/g,
+          '$1$2',
+        );
+      }
+      return joined.replace(
+        /https?:\/\/[A-Za-z0-9%_~#[\]@!$'()*+,;=\-]+(?:[ \t]*(?:[/:_\-?=&#%][ \t]*[A-Za-z0-9%_~#[\]@!$'()*+,;=\-]+|\.[ \t]*(?:[a-z0-9][A-Za-z0-9%_~#[\]@!$'()*+,;=\-]*|(?:PDF|HTML?|SHTML|ASPX|JSP|DOCX?|XLSX?|ZIP)\b)))+(?:[ \t]*\/)?/g,
+        (u) => u.replace(/[ \t]+/g, ''),
+      );
+    },
   );
   s = s.replace(
     /(?<=^|[^A-Za-z0-9])10[ \t]*\.[ \t]*\d{4,9}[ \t]*\/[ \t]*[A-Za-z0-9;()]+(?:[ \t]*[/.:\-_][ \t]*[A-Za-z0-9;()]+)*/g,
@@ -222,27 +257,50 @@ function linesToParagraphs(lines: Line[]): string {
 // 版面分析
 // ---------------------------------------------------------------------------
 
+function charVisualWeight(str: string): number {
+  let w = 0;
+  for (const ch of str) w += CJK_RE.test(ch) ? 2 : 1;
+  return w;
+}
+
 function bodyFontSize(items: Item[]): number {
   const count = new Map<number, number>();
   for (const i of items) {
-    const k = Math.round(i.size * 2) / 2;
-    count.set(k, (count.get(k) ?? 0) + i.str.length);
+    const k = Math.round(i.size * 10) / 10;
+    count.set(k, (count.get(k) ?? 0) + charVisualWeight(i.str));
   }
   return [...count.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ?? 10;
 }
 
+/** 跨全篇上半页统计正文字号众数，避免单页大量西文长脚注反超正文字数导致字号误判。 */
+function inferDocBodySize(rawPages: { H: number; content: Item[] }[]): number {
+  const upperCount = new Map<number, number>();
+  for (const p of rawPages) {
+    for (const i of p.content) {
+      if (i.y >= p.H * 0.42 && i.y <= p.H * 0.86 && i.size >= 8.8 && i.size <= 14.5) {
+        const k = Math.round(i.size * 10) / 10;
+        upperCount.set(k, (upperCount.get(k) ?? 0) + charVisualWeight(i.str));
+      }
+    }
+  }
+  const best = [...upperCount.entries()].sort((a, b) => b[1] - a[1])[0]?.[0];
+  if (best) return best;
+  return bodyFontSize(rawPages.flatMap((p) => p.content));
+}
+
 /** 检测双栏：在页面中部寻找没有文字覆盖的竖向空白带。返回分栏 x 坐标或 null。 */
-function detectGutter(items: Item[], pageWidth: number): number | null {
+function detectGutter(items: Item[], pageWidth: number, minChars = 200): number | null {
   const BINS = 120;
   const cover = new Array<number>(BINS).fill(0);
   let total = 0;
   for (const i of items) {
     const a = Math.max(0, Math.floor((i.x / pageWidth) * BINS));
     const b = Math.min(BINS - 1, Math.floor(((i.x + i.w) / pageWidth) * BINS));
-    for (let k = a; k <= b; k++) cover[k] = (cover[k] ?? 0) + i.str.length;
-    total += i.str.length;
+    const w = charVisualWeight(i.str);
+    for (let k = a; k <= b; k++) cover[k] = (cover[k] ?? 0) + w;
+    total += w;
   }
-  if (total < 200) return null;
+  if (total < minChars) return null;
   const lo = Math.floor(BINS * 0.38);
   const hi = Math.ceil(BINS * 0.62);
   let best: [number, number] | null = null;
@@ -258,8 +316,57 @@ function detectGutter(items: Item[], pageWidth: number): number | null {
   if (!best || best[1] - best[0] < 1) return null;
   const leftMass = cover.slice(0, best[0]).reduce((s, v) => s + v, 0);
   const rightMass = cover.slice(best[1]).reduce((s, v) => s + v, 0);
-  if (leftMass < total * 0.25 || rightMass < total * 0.25) return null;
+  if (leftMass < total * 0.22 || rightMass < total * 0.22) return null;
   return (((best[0] + best[1]) / 2) * pageWidth) / BINS;
+}
+
+const FN_MARKER_RE =
+  /^([①-⑳]|\[\d{1,3}\]|［\d{1,3}］|〔\d{1,3}〕|\(\d{1,3}\)|（\d{1,3}）|\d{1,3}[\s.、)）]|[*∗＊※†‡]|[\[【［]?(?:作者简介|基金项目|收稿日期|致谢))/;
+const FRONT_MATTER_STOP_RE = /^[\[【［]?(?:内容提要|内容摘要|摘\s*要|关\s*键\s*词|中图分类号|文献标识码|文章编号|DOI)\b/i;
+const TABLE_CAPTION_RE = /^(?:表|图)\s*\d+/;
+const TABLE_SOURCE_RE = /^(?:资料来源|数据来源|注\s*[:：])/;
+
+/** 在单栏（或双栏中的某一栏）内自底向上分离小字号页下注。 */
+function splitFootnotesFromRegion(
+  regionItems: Item[],
+  docBodySize: number,
+  pageHeight: number,
+  pdfPage: number,
+): { bodyLines: Line[]; fnLines: Line[] } {
+  const lines = buildLines(regionItems);
+  if (!lines.length) return { bodyLines: [], fnLines: [] };
+  const threshold = docBodySize * 0.935;
+  let fnStart = lines.length;
+  for (let k = lines.length - 1; k >= 0; k--) {
+    const l = lines[k]!;
+    const txt = l.text.trim();
+    if (l.y > pageHeight * 0.80) break;
+    if (TABLE_CAPTION_RE.test(txt)) break;
+    if (pdfPage === 1 && FRONT_MATTER_STOP_RE.test(txt)) {
+      // 仅当上方不再有带注号的小字号页下注行时才停止（避免脚注内折行的 "DOI: 10.xxx" 误触首页题录停止线）
+      const hasFnAbove = lines
+        .slice(0, k)
+        .some((u) => u.y <= pageHeight * 0.78 && u.size < threshold && FN_MARKER_RE.test(u.text.trim()));
+      if (!hasFnAbove) break;
+    }
+    if (l.size < threshold) {
+      fnStart = k;
+    } else {
+      // 容忍脚注块内部偶发单行字号异常（只要上方紧邻 1~2 行仍是带注号的小字号行）
+      const upper = lines.slice(Math.max(0, k - 2), k);
+      const hasUpperFn = upper.some((u) => u.y <= pageHeight * 0.78 && u.size < threshold && FN_MARKER_RE.test(u.text.trim()));
+      if (hasUpperFn) fnStart = k;
+      else break;
+    }
+  }
+  let candidateFn = lines.slice(fnStart);
+  while (candidateFn.length && TABLE_SOURCE_RE.test(candidateFn[0]!.text.trim())) {
+    fnStart++;
+    candidateFn = lines.slice(fnStart);
+  }
+  const hasMarker = candidateFn.some((l) => FN_MARKER_RE.test(l.text.trim()));
+  if (!hasMarker) return { bodyLines: lines, fnLines: [] };
+  return { bodyLines: lines.slice(0, fnStart), fnLines: candidateFn };
 }
 
 const PAGE_NO_RE = /^[·•●○\-—–―\s]*(\d{1,4})[·•●○\-—–―\s]*$/;
@@ -322,10 +429,19 @@ export function assessQuality(text: string): PageQuality {
 }
 
 // ---------------------------------------------------------------------------
-// 单页提取
+// 单页提取（两阶段：先收集各页文字与全局正文字号，再做分栏与页下注分离）
 // ---------------------------------------------------------------------------
 
-async function extractPage(page: PDFPageProxy, pdfPage: number) {
+interface RawPageData {
+  pdfPage: number;
+  W: number;
+  H: number;
+  content: Item[];
+  pageNo: number | null;
+  header_text: string;
+}
+
+async function collectRawPage(page: PDFPageProxy, pdfPage: number): Promise<RawPageData> {
   const vp = page.getViewport({ scale: 1 });
   const W = vp.width;
   const H = vp.height;
@@ -377,7 +493,6 @@ async function extractPage(page: PDFPageProxy, pdfPage: number) {
   const headerLines = buildLines([...headerItemSet]);
   const footerLines = buildLines([...footerItemSet]);
   let pageNo: number | null = null;
-  // 优先从页脚找独立页码，再看页眉/页脚行首行尾与整行边缘
   const hfLines = [...footerLines, ...headerLines];
   const candidates = hfLines
     .map((l) => l.text)
@@ -390,46 +505,75 @@ async function extractPage(page: PDFPageProxy, pdfPage: number) {
     }
   }
   const header_text = cleanExtractedText([...headerLines, ...footerLines].map((l) => l.text).join('\n'));
-
   const content = clean.filter((i) => !headerItemSet.has(i) && !footerItemSet.has(i));
-  const bodySize = bodyFontSize(content);
+  return { pdfPage, W, H, content, pageNo, header_text };
+}
 
-  // 页下注：从底部向上，连续的小字号行（位于页面下半部）
-  const allLines = buildLines(content);
-  let fnStart = allLines.length;
-  for (let k = allLines.length - 1; k >= 0; k--) {
-    const l = allLines[k]!;
-    if (l.y > H * 0.55) break;
-    if (l.size < bodySize * 0.92) fnStart = k;
-    else break;
-  }
-  // 至少要有一行以注号/星号/作者简介等开头才认定为页下注，避免把小字号图表说明误判
-  const fnLines = allLines.slice(fnStart);
-  const hasMarker = fnLines.some((l) =>
-    /^([①-⑳]|\[\d+\]|\d{1,3}[\s.、]|〔\d+〕|[*∗＊※†‡]|【?(?:作者简介|基金项目|收稿日期|致谢))/.test(l.text.trim()),
-  );
-  const footnoteSet = new Set<Item>(hasMarker ? fnLines.flatMap((l) => l.items) : []);
-  const bodyItems = content.filter((i) => !footnoteSet.has(i));
+function finalizePage(raw: RawPageData, docBodySize: number) {
+  const { pdfPage, W, H, content, pageNo, header_text } = raw;
 
-  // 分栏
-  const gutter = detectGutter(bodyItems, W);
-  let body: string;
+  // 先检测双栏（含首页上半页通栏摘要 + 下半页双栏正文的情况），再在各栏内部自底向上分离脚注
+  let gutter = detectGutter(content, W, 200);
+  let bandTop = H;
   if (gutter === null) {
-    body = linesToParagraphs(buildLines(bodyItems));
+    for (const frac of [0.75, 0.62, 0.5, 0.4]) {
+      const band = content.filter((i) => i.y <= H * frac);
+      const g = detectGutter(band, W, 140);
+      if (g !== null) {
+        gutter = g;
+        bandTop = H * frac;
+        break;
+      }
+    }
+  }
+
+  let body: string;
+  let footnote: string;
+  if (gutter === null) {
+    const { bodyLines, fnLines } = splitFootnotesFromRegion(content, docBodySize, H, pdfPage);
+    body = linesToParagraphs(bodyLines);
+    footnote = linesToParagraphs(fnLines);
   } else {
-    const spanning = bodyItems.filter((i) => i.x < gutter && i.x + i.w > gutter + bodySize);
-    const spanSet = new Set(spanning);
-    const leftCol = bodyItems.filter((i) => !spanSet.has(i) && i.x + i.w / 2 < gutter);
-    const rightCol = bodyItems.filter((i) => !spanSet.has(i) && i.x + i.w / 2 >= gutter);
-    const colTop = Math.max(...[...leftCol, ...rightCol].map((i) => i.y), 0);
-    const above = spanning.filter((i) => i.y >= colTop);
-    const below = spanning.filter((i) => i.y < colTop);
-    body = [above, leftCol, rightCol, below]
-      .map((g) => linesToParagraphs(buildLines(g)))
+    const g = gutter;
+    let above: Item[];
+    let leftCol: Item[];
+    let rightCol: Item[];
+    let below: Item[];
+
+    if (bandTop < H) {
+      // 上半页通栏（标题/摘要/关键词/DOI），下半页双栏
+      const lowerZone = content.filter((i) => i.y <= bandTop && !(i.x < g - 4 && i.x + i.w > g + docBodySize));
+      const maxColY = Math.max(...lowerZone.map((i) => i.y), 0) + docBodySize * 0.4;
+      above = content.filter((i) => i.y > maxColY);
+      const rest = content.filter((i) => i.y <= maxColY);
+      below = rest.filter((i) => i.x < g - 4 && i.x + i.w > g + docBodySize);
+      const belowSet = new Set(below);
+      leftCol = rest.filter((i) => !belowSet.has(i) && i.x + i.w / 2 < g);
+      rightCol = rest.filter((i) => !belowSet.has(i) && i.x + i.w / 2 >= g);
+    } else {
+      const spanning = content.filter((i) => i.x < g - 4 && i.x + i.w > g + docBodySize);
+      const spanSet = new Set(spanning);
+      leftCol = content.filter((i) => !spanSet.has(i) && i.x + i.w / 2 < g);
+      rightCol = content.filter((i) => !spanSet.has(i) && i.x + i.w / 2 >= g);
+      const colTop = Math.max(...[...leftCol, ...rightCol].map((i) => i.y), 0);
+      above = spanning.filter((i) => i.y >= colTop);
+      below = spanning.filter((i) => i.y < colTop);
+    }
+
+    const leftSplit = splitFootnotesFromRegion(leftCol, docBodySize, H, pdfPage);
+    const rightSplit = splitFootnotesFromRegion(rightCol, docBodySize, H, pdfPage);
+    const belowSplit = splitFootnotesFromRegion(below, docBodySize, H, pdfPage);
+
+    body = [buildLines(above), leftSplit.bodyLines, rightSplit.bodyLines, belowSplit.bodyLines]
+      .map((lines) => linesToParagraphs(lines))
+      .filter(Boolean)
+      .join('\n');
+    footnote = [leftSplit.fnLines, rightSplit.fnLines, belowSplit.fnLines]
+      .map((lines) => linesToParagraphs(lines))
       .filter(Boolean)
       .join('\n');
   }
-  const footnote = hasMarker ? linesToParagraphs(fnLines) : '';
+
   const quality = assessQuality(body + footnote);
   const firstLines =
     pdfPage === 1 ? buildLines(content).map((l) => ({ text: cleanExtractedText(l.text), size: l.size, y: l.y / H })) : [];
@@ -466,15 +610,20 @@ export async function extractPdf(
   doc: PDFDocumentProxy,
   onProgress?: (done: number, total: number) => void,
 ): Promise<ExtractResult> {
-  const pages: ExtractedPage[] = [];
-  let firstPageLines: ExtractResult['first_page_lines'] = [];
+  const rawPages: RawPageData[] = [];
   for (let n = 1; n <= doc.numPages; n++) {
     const page = await doc.getPage(n);
-    const r = await extractPage(page, n);
-    pages.push(r.page);
-    if (n === 1) firstPageLines = r.firstLines;
+    rawPages.push(await collectRawPage(page, n));
     page.cleanup();
     onProgress?.(n, doc.numPages);
+  }
+  const docBodySize = inferDocBodySize(rawPages);
+  const pages: ExtractedPage[] = [];
+  let firstPageLines: ExtractResult['first_page_lines'] = [];
+  for (const raw of rawPages) {
+    const r = finalizePage(raw, docBodySize);
+    pages.push(r.page);
+    if (raw.pdfPage === 1) firstPageLines = r.firstLines;
   }
   return { page_count: doc.numPages, pages, offset: inferOffset(pages), first_page_lines: firstPageLines };
 }

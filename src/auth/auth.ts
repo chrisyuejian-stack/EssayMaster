@@ -96,19 +96,33 @@ export async function revokeToken(db: D1Database, id: string): Promise<void> {
   await db.prepare('UPDATE api_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL').bind(nowIso(), id).run();
 }
 
-/** 校验 Bearer 令牌，返回令牌名称（用作默认客户端名）。 */
+/** 校验 Bearer 令牌（同时支持静态令牌 em_... 与 OAuth 2.1 访问令牌 emo_...），返回默认客户端名。 */
 export async function verifyBearer(
   env: Env,
   header: string | null,
   ctx: ExecutionContext,
-): Promise<{ tokenId: string; name: string } | null> {
+): Promise<{ tokenId: string; name: string; kind: 'static' | 'oauth' } | null> {
   const m = header?.match(/^Bearer\s+(\S+)$/i);
   if (!m?.[1]) return null;
-  const hash = await sha256Hex(m[1]);
+  const raw = m[1];
+  const hash = await sha256Hex(raw);
+  const now = nowIso();
+
+  if (raw.startsWith('emo_')) {
+    const grant = await env.DB.prepare(
+      'SELECT id, client_name FROM oauth_grants WHERE access_token_hash = ? AND revoked_at IS NULL AND access_expires_at > ?',
+    )
+      .bind(hash, now)
+      .first<{ id: string; client_name: string }>();
+    if (!grant) return null;
+    ctx.waitUntil(env.DB.prepare('UPDATE oauth_grants SET last_used_at = ? WHERE id = ?').bind(now, grant.id).run());
+    return { tokenId: grant.id, name: grant.client_name, kind: 'oauth' };
+  }
+
   const row = await env.DB.prepare('SELECT id, name FROM api_tokens WHERE token_hash = ? AND revoked_at IS NULL')
     .bind(hash)
     .first<{ id: string; name: string }>();
   if (!row) return null;
-  ctx.waitUntil(env.DB.prepare('UPDATE api_tokens SET last_used_at = ? WHERE id = ?').bind(nowIso(), row.id).run());
-  return { tokenId: row.id, name: row.name };
+  ctx.waitUntil(env.DB.prepare('UPDATE api_tokens SET last_used_at = ? WHERE id = ?').bind(now, row.id).run());
+  return { tokenId: row.id, name: row.name, kind: 'static' };
 }

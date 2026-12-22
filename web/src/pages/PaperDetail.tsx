@@ -1,7 +1,22 @@
 import { useState } from 'preact/hooks';
-import type { AiStatus, Analysis, Journal, Note, PageRow, Paper, PaperTag, Term } from '../api';
+import type {
+  AiStatus,
+  Analysis,
+  CompetingExplanation,
+  EmpiricalCase,
+  IndependentVar,
+  Journal,
+  MechanismStep,
+  Note,
+  PageRow,
+  Paper,
+  PaperTag,
+  StyleCard,
+  Term,
+  TheoryModel,
+} from '../api';
 import { api, ApiError } from '../api';
-import { fmtSize, fmtTime, inputValue, Loading, navigate, ReviewBadge, StatusBadge, useAsync } from '../components/ui';
+import { copyText, fmtSize, fmtTime, inputValue, Loading, navigate, ReviewBadge, StatusBadge, useAsync } from '../components/ui';
 import { reextractAndRepairPaper } from '../lib/reprocess';
 import {
   FACET_LABELS,
@@ -9,12 +24,17 @@ import {
   NOTE_KINDS,
   PAPER_STATUSES,
   PAPER_STATUS_LABELS,
+  REVIEW_LABELS,
+  REVIEW_STATUSES,
   SECTION_LABELS,
+  SECTION_TYPES,
 } from '../../../src/shared/constants';
 
 interface Dossier {
   paper: Paper;
   analysis: Analysis | null;
+  theory_models: TheoryModel[];
+  style_cards: StyleCard[];
   tags: PaperTag[];
   notes: Note[];
   page_quality: { text_source: string; quality: string; n: number; pages: string }[];
@@ -22,6 +42,8 @@ interface Dossier {
 
 const TABS = [
   ['overview', '分拣与标签'],
+  ['theory', '理论模型'],
+  ['style', '文法卡片'],
   ['pages', '原文'],
   ['bib', '题录'],
   ['notes', '笔记'],
@@ -43,7 +65,11 @@ export function PaperDetail({ id, query }: { id: string; query: URLSearchParams 
           </div>
           <h1 style={{ marginBottom: '4px' }}>
             {d.data.paper.title}
-            {d.data.paper.subtitle && <span class="muted" style={{ fontWeight: 400 }}>——{d.data.paper.subtitle}</span>}
+            {d.data.paper.subtitle && (
+              <span class="muted" style={{ fontWeight: 400 }}>
+                ——{d.data.paper.subtitle}
+              </span>
+            )}
           </h1>
           <div class="row small" style={{ marginBottom: '14px' }}>
             <StatusBadge status={d.data.paper.status} />
@@ -60,17 +86,64 @@ export function PaperDetail({ id, query }: { id: string; query: URLSearchParams 
                 打开 PDF
               </a>
             )}
+            <span class="spacer" />
+            {d.data.paper.status !== 'reviewed' &&
+              (d.data.analysis || d.data.theory_models.length > 0 || d.data.style_cards.length > 0) && (
+                <button
+                  onClick={async () => {
+                    await api.patch(`/papers/${id}`, { status: 'reviewed' });
+                    d.reload();
+                  }}
+                  title="将该篇论文整体标记为已审核定稿"
+                >
+                  标记全篇已审核
+                </button>
+              )}
           </div>
           <div class="tabs">
-            {TABS.map(([k, label]) => (
-              <button key={k} class={tab === k ? 'active' : ''} onClick={() => setTab(k)}>
-                {label}
-                {k === 'notes' && d.data!.notes.length ? `（${d.data!.notes.length}）` : ''}
-              </button>
-            ))}
+            {TABS.map(([k, label]) => {
+              const count =
+                k === 'theory'
+                  ? d.data!.theory_models.length
+                  : k === 'style'
+                    ? d.data!.style_cards.length
+                    : k === 'notes'
+                      ? d.data!.notes.length
+                      : 0;
+              return (
+                <button key={k} class={tab === k ? 'active' : ''} onClick={() => setTab(k)}>
+                  {label}
+                  {count > 0 ? `（${count}）` : ''}
+                </button>
+              );
+            })}
           </div>
           {tab === 'overview' && <OverviewTab id={id} data={d.data} reload={d.reload} onGoto={(p) => setTab('pages', `&page=${p}`)} />}
-          {tab === 'pages' && <PagesTab key={query.get('page') ?? '1'} paper={d.data.paper} quality={d.data.page_quality} initial={Number(query.get('page') ?? 1)} />}
+          {tab === 'theory' && (
+            <TheoryTab
+              paper={d.data.paper}
+              models={d.data.theory_models}
+              reload={d.reload}
+              onGoto={(p) => setTab('pages', `&page=${p}`)}
+            />
+          )}
+          {tab === 'style' && (
+            <StyleCardsTab
+              paper={d.data.paper}
+              cards={d.data.style_cards}
+              reload={d.reload}
+              onGoto={(p) => setTab('pages', `&page=${p}`)}
+            />
+          )}
+          {tab === 'pages' && (
+            <PagesTab
+              key={query.get('page') ?? '1'}
+              paper={d.data.paper}
+              quality={d.data.page_quality}
+              initial={Number(query.get('page') ?? 1)}
+              reloadDossier={d.reload}
+            />
+          )}
           {tab === 'bib' && (
             <BibTab
               key={`${d.data.paper.title}|${d.data.paper.doi}|${d.data.paper.printed_page_offset}|${d.data.paper.journal_id}`}
@@ -85,6 +158,10 @@ export function PaperDetail({ id, query }: { id: string; query: URLSearchParams 
     </Loading>
   );
 }
+
+// ---------------------------------------------------------------------------
+// Tab 1：分拣与标签
+// ---------------------------------------------------------------------------
 
 function OverviewTab({ id, data, reload, onGoto }: { id: string; data: Dossier; reload: () => void; onGoto: (p: number) => void }) {
   const a = data.analysis;
@@ -132,7 +209,11 @@ function OverviewTab({ id, data, reload, onGoto }: { id: string; data: Dossier; 
             )}
           </div>
         </div>
-        {triageErr && <div class="error small" style={{ marginBottom: '8px' }}>{triageErr}</div>}
+        {triageErr && (
+          <div class="error small" style={{ marginBottom: '8px' }}>
+            {triageErr}
+          </div>
+        )}
         {triaging && (
           <div class="notice small" style={{ marginBottom: '8px' }}>
             正在调用 <strong>{aiStatus.data?.model ?? 'deepseek-v4-pro'}</strong>（thinking · max 最高推理档位）通读全文与页下注，约需 30–90 秒…
@@ -276,7 +357,9 @@ function TagsPanel({ id, tags, reload }: { id: string; tags: PaperTag[]; reload:
         <button
           style={{ marginTop: '8px' }}
           onClick={async () => {
-            for (const t of tags.filter((x) => x.review_status === 'draft')) await api.post(`/papers/${id}/tags/${t.term_id}/review`, { status: 'approved' });
+            for (const t of tags.filter((x) => x.review_status === 'draft')) {
+              await api.post(`/papers/${id}/tags/${t.term_id}/review`, { status: 'approved' });
+            }
             reload();
           }}
         >
@@ -287,10 +370,828 @@ function TagsPanel({ id, tags, reload }: { id: string; tags: PaperTag[]; reload:
   );
 }
 
-function PagesTab({ paper, quality, initial }: { paper: Paper; quality: Dossier['page_quality']; initial: number }) {
+// ---------------------------------------------------------------------------
+// Tab 2：理论与因果机制模型（P2）
+// ---------------------------------------------------------------------------
+
+function PageLinks({ pages, onGoto }: { pages?: number[]; onGoto: (p: number) => void }) {
+  if (!pages || !pages.length) return null;
+  return (
+    <span class="small" style={{ marginLeft: '6px' }}>
+      {pages.map((pg, idx) => (
+        <span key={`${pg}-${idx}`}>
+          {idx > 0 ? ' ' : ''}
+          <button class="link mono" onClick={() => onGoto(pg)} title={`跳转到原文 PDF 第 ${pg} 页`}>
+            [p.{pg}]
+          </button>
+        </span>
+      ))}
+    </span>
+  );
+}
+
+function parsePagesList(raw: string): number[] {
+  return raw
+    .split(/[^0-9]+/)
+    .map((s) => Number(s))
+    .filter((n) => Number.isInteger(n) && n >= 1);
+}
+
+function TheoryModelEditor({
+  paperId,
+  initial,
+  paradigms,
+  onSaved,
+  onCancel,
+}: {
+  paperId: string;
+  initial?: TheoryModel | null;
+  paradigms: Term[];
+  onSaved: () => void;
+  onCancel: () => void;
+}) {
+  const [label, setLabel] = useState(initial?.label ?? '');
+  const [paradigmId, setParadigmId] = useState(initial?.paradigm_term_id ?? '');
+  const [critique, setCritique] = useState(initial?.literature_critique ?? '');
+  const [indepText, setIndepText] = useState(
+    (initial?.independent_vars ?? []).map((v) => `${v.name}：${v.description}`).join('\n'),
+  );
+  const [mechText, setMechText] = useState(
+    (initial?.mechanism_chain ?? [])
+      .map((m) => `${m.step} | ${m.description}${m.evidence_pages?.length ? ` | ${m.evidence_pages.join(',')}` : ''}`)
+      .join('\n'),
+  );
+  const [depVar, setDepVar] = useState(initial?.dependent_var ?? '');
+  const [scope, setScope] = useState(initial?.scope_conditions ?? '');
+  const [compText, setCompText] = useState(
+    (initial?.competing_explanations ?? [])
+      .map(
+        (c) =>
+          `${c.explanation}${c.proponents ? `（${c.proponents}）` : ''} | ${c.how_ruled_out}${
+            c.evidence_pages?.length ? ` | ${c.evidence_pages.join(',')}` : ''
+          }`,
+      )
+      .join('\n'),
+  );
+  const [casesText, setCasesText] = useState(
+    (initial?.empirical_cases ?? []).map((c) => [c.case, c.period ?? '', c.role ?? ''].join(' | ').replace(/(\s*\|\s*)+$/, '')).join('\n'),
+  );
+  const [err, setErr] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+
+  const save = async () => {
+    setSaving(true);
+    setErr(null);
+    try {
+      const independent_vars: IndependentVar[] = indepText
+        .split('\n')
+        .map((l) => l.trim())
+        .filter(Boolean)
+        .map((l) => {
+          const idx = l.search(/[:：|]/);
+          if (idx < 0) return { name: l.slice(0, 60), description: l };
+          return { name: l.slice(0, idx).trim(), description: l.slice(idx + 1).trim() || l };
+        });
+
+      const mechanism_chain: MechanismStep[] = mechText
+        .split('\n')
+        .map((l) => l.trim())
+        .filter(Boolean)
+        .map((l, i) => {
+          const parts = l.split('|').map((x) => x.trim());
+          if (parts.length === 1) return { step: `M${i + 1}`, description: parts[0]!, evidence_pages: [] };
+          return {
+            step: parts[0] || `M${i + 1}`,
+            description: parts[1] || parts[0]!,
+            evidence_pages: parts[2] ? parsePagesList(parts[2]) : [],
+          };
+        });
+
+      const competing_explanations: CompetingExplanation[] = compText
+        .split('\n')
+        .map((l) => l.trim())
+        .filter(Boolean)
+        .map((l) => {
+          const parts = l.split('|').map((x) => x.trim());
+          const head = parts[0] ?? '';
+          const m = head.match(/^(.+?)[（(]([^()（）]+)[)）]$/);
+          return {
+            explanation: m ? m[1]!.trim() : head,
+            proponents: m ? m[2]!.trim() : null,
+            how_ruled_out: parts[1] || '原文加以排他限定',
+            evidence_pages: parts[2] ? parsePagesList(parts[2]) : [],
+          };
+        });
+
+      const empirical_cases: EmpiricalCase[] = casesText
+        .split('\n')
+        .map((l) => l.trim())
+        .filter(Boolean)
+        .map((l) => {
+          const parts = l.split('|').map((x) => x.trim());
+          return { case: parts[0]!, period: parts[1] || null, role: parts[2] || null };
+        });
+
+      const payload = {
+        label: label.trim(),
+        paradigm_term_id: paradigmId || null,
+        literature_critique: critique.trim() || null,
+        independent_vars,
+        mechanism_chain,
+        dependent_var: depVar.trim() || null,
+        scope_conditions: scope.trim() || null,
+        competing_explanations,
+        empirical_cases,
+      };
+      if (initial) {
+        await api.patch(`/theory-models/${initial.id}`, payload);
+      } else {
+        await api.post(`/papers/${paperId}/theory-models`, payload);
+      }
+      onSaved();
+    } catch (e) {
+      setErr(e instanceof ApiError ? (e.body.error ?? e.message) : String(e));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div class="panel">
+      <h2>{initial ? '编辑理论模型' : '新增理论模型'}</h2>
+      {err && (
+        <div class="error small" style={{ marginBottom: '10px' }}>
+          {err}
+        </div>
+      )}
+      <div class="form">
+        <label>模型简称 *</label>
+        <input
+          placeholder="如：结构压力—领导人认知框架—对冲幅度模型"
+          value={label}
+          onInput={(e) => setLabel(inputValue(e))}
+        />
+        <label>理论流派</label>
+        <select value={paradigmId} onChange={(e) => setParadigmId(inputValue(e))}>
+          <option value="">（无特定流派 / 综合分析框架）</option>
+          {paradigms.map((p) => (
+            <option key={p.id} value={p.id}>
+              {p.name}
+            </option>
+          ))}
+        </select>
+        <label>文献批判策略</label>
+        <textarea
+          rows={3}
+          placeholder="作者如何归类既有文献，并切入机制黑箱或适用边界盲区"
+          value={critique}
+          onInput={(e) => setCritique(inputValue(e))}
+        />
+        <label>自变量 X</label>
+        <textarea
+          rows={3}
+          placeholder={'每行一个变量，格式：变量名：内涵与操作化定义\n例如：体系权力转移压力：大国实力差距缩小带来的外部不确定性'}
+          value={indepText}
+          onInput={(e) => setIndepText(inputValue(e))}
+        />
+        <label>因果机制链 M</label>
+        <textarea
+          rows={4}
+          placeholder={'每行一步，格式：步骤名 | 微观传导过程 | PDF页码(逗号分隔)\n例如：M1：精英威胁认知过滤 | 决策核心将外部结构信号解码为可控风险 | 6,7'}
+          value={mechText}
+          onInput={(e) => setMechText(inputValue(e))}
+        />
+        <label>因变量 Y</label>
+        <textarea
+          rows={2}
+          placeholder="被解释的结果变量及其类型分化"
+          value={depVar}
+          onInput={(e) => setDepVar(inputValue(e))}
+        />
+        <label>适用边界条件</label>
+        <textarea
+          rows={2}
+          placeholder="理论成立的行为体、议题或时期前提条件（Scope Conditions）"
+          value={scope}
+          onInput={(e) => setScope(inputValue(e))}
+        />
+        <label>竞争性解释</label>
+        <textarea
+          rows={3}
+          placeholder={'每行一条，格式：替代解释（代表学者） | 如何被逻辑或证据排除 | PDF页码\n例如：经济相互依赖抑制论 | 贸易攀升期安全排他仍激增，时序不符 | 14,15'}
+          value={compText}
+          onInput={(e) => setCompText(inputValue(e))}
+        />
+        <label>经验案例</label>
+        <textarea
+          rows={2}
+          placeholder={'每行一个案例，格式：案例名 | 时间范围 | 方法论角色\n例如：越南与菲律宾对冲战略比较 | 2010—2023 年 | 最大相似系统比较'}
+          value={casesText}
+          onInput={(e) => setCasesText(inputValue(e))}
+        />
+        <div class="full row">
+          <button class="primary" disabled={saving || !label.trim()} onClick={save}>
+            {saving ? '保存中…' : '保存模型'}
+          </button>
+          <button type="button" onClick={onCancel}>
+            取消
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function TheoryTab({
+  paper,
+  models,
+  reload,
+  onGoto,
+}: {
+  paper: Paper;
+  models: TheoryModel[];
+  reload: () => void;
+  onGoto: (p: number) => void;
+}) {
+  const terms = useAsync(() => api.get<Term[]>('/taxonomy?facet=paradigm'), []);
+  const paradigms = (terms.data ?? []).filter((t) => t.status === 'active');
+  const [editing, setEditing] = useState<TheoryModel | 'new' | null>(null);
+
+  const review = async (id: string, status: string) => {
+    await api.post(`/theory-models/${id}/review`, { status });
+    reload();
+  };
+
+  return (
+    <>
+      <div class="row between" style={{ marginBottom: '12px' }}>
+        <div class="small muted">
+          解构论文的学术史批判切口、微观因果机制链（X → M1 → M2 → Y）、适用边界与竞争性解释排他逻辑。
+        </div>
+        {!editing && <button onClick={() => setEditing('new')}>+ 手动新增理论模型</button>}
+      </div>
+
+      {editing && (
+        <TheoryModelEditor
+          paperId={paper.id}
+          initial={editing === 'new' ? null : editing}
+          paradigms={paradigms}
+          onSaved={() => {
+            setEditing(null);
+            reload();
+          }}
+          onCancel={() => setEditing(null)}
+        />
+      )}
+
+      {!models.length && !editing && (
+        <div class="panel muted">
+          尚未抽取理论与因果机制模型。可在 AI 客户端（Codex / Claude / ChatGPT / Antigravity）中调用{' '}
+          <span class="mono">get_reading_guide("theory")</span> 协同精读后通过 <span class="mono">save_theory_model</span> 写入，或点击右上角手动新增。
+        </div>
+      )}
+
+      {models.map((m) => (
+        <div class="panel" key={m.id}>
+          <div class="row between" style={{ flexWrap: 'wrap', gap: '8px', marginBottom: '10px' }}>
+            <div class="row">
+              <h2 style={{ margin: 0 }}>{m.label}</h2>
+              {m.paradigm_name && <span class="badge active">{m.paradigm_name}</span>}
+            </div>
+            <div class="row small">
+              <ReviewBadge status={m.review_status} />
+              <span class={`badge ${m.created_by}`}>
+                {m.created_by === 'ai' ? `${m.client ?? 'AI'}${m.model ? ` · ${m.model}` : ''}` : '用户'}
+              </span>
+            </div>
+          </div>
+
+          <div class="kv">
+            <div>文献批判切口</div>
+            <div style={{ whiteSpace: 'pre-wrap' }}>{m.literature_critique || '—'}</div>
+
+            <div>核心自变量 X</div>
+            <div>
+              {m.independent_vars.length ? (
+                <ul class="list-plain">
+                  {m.independent_vars.map((v, i) => (
+                    <li key={i} style={{ padding: '3px 0' }}>
+                      <strong>{v.name}</strong>：{v.description}
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                '—'
+              )}
+            </div>
+
+            <div>微观传导链 M</div>
+            <div>
+              {m.mechanism_chain.length ? (
+                <div class="chain-list">
+                  {m.mechanism_chain.map((step, idx) => (
+                    <div class="chain-step" key={idx}>
+                      <div>
+                        <strong>{step.step}</strong>
+                        <PageLinks pages={step.evidence_pages} onGoto={onGoto} />
+                      </div>
+                      <div style={{ marginTop: '2px' }}>{step.description}</div>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                '—'
+              )}
+            </div>
+
+            <div>因变量 Y</div>
+            <div style={{ whiteSpace: 'pre-wrap' }}>{m.dependent_var || '—'}</div>
+
+            <div>适用边界条件</div>
+            <div style={{ whiteSpace: 'pre-wrap' }}>{m.scope_conditions || '—'}</div>
+
+            <div>竞争性解释排他</div>
+            <div>
+              {m.competing_explanations.length ? (
+                <table>
+                  <thead>
+                    <tr>
+                      <th>竞争性假说</th>
+                      <th>排他逻辑与经验证伪</th>
+                      <th>页码</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {m.competing_explanations.map((c, idx) => (
+                      <tr key={idx}>
+                        <td>
+                          <strong>{c.explanation}</strong>
+                          {c.proponents && <div class="small muted">{c.proponents}</div>}
+                        </td>
+                        <td>{c.how_ruled_out}</td>
+                        <td>
+                          <PageLinks pages={c.evidence_pages} onGoto={onGoto} />
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              ) : (
+                '—'
+              )}
+            </div>
+
+            <div>经验检验案例</div>
+            <div>
+              {m.empirical_cases.length ? (
+                <div class="row">
+                  {m.empirical_cases.map((c, idx) => (
+                    <span class="badge" key={idx}>
+                      {c.case}
+                      {c.period ? `（${c.period}）` : ''}
+                      {c.role ? ` · ${c.role}` : ''}
+                    </span>
+                  ))}
+                </div>
+              ) : (
+                '—'
+              )}
+            </div>
+          </div>
+
+          <div class="row" style={{ marginTop: '14px' }}>
+            <button class="primary" disabled={m.review_status === 'approved'} onClick={() => review(m.id, 'approved')}>
+              认可
+            </button>
+            <button class="danger" disabled={m.review_status === 'rejected'} onClick={() => review(m.id, 'rejected')}>
+              驳回
+            </button>
+            {m.review_status !== 'draft' && <button onClick={() => review(m.id, 'draft')}>退回草稿</button>}
+            <button onClick={() => setEditing(m)}>编辑</button>
+            <button
+              class="link"
+              onClick={async () => {
+                if (confirm(`确定删除理论模型「${m.label}」？`)) {
+                  await api.del(`/theory-models/${m.id}`);
+                  reload();
+                }
+              }}
+            >
+              删除
+            </button>
+            <span class="spacer" />
+            <span class="muted small">更新于 {fmtTime(m.updated_at)}</span>
+          </div>
+        </div>
+      ))}
+    </>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Tab 3：去事实化学术文法与修辞卡片（P2）
+// ---------------------------------------------------------------------------
+
+/** 将句法骨架中的 [语义占位符] 渲染为醒目的视觉标签。 */
+function SkeletonDisplay({ text }: { text: string }) {
+  const parts = text.split(/(\[[^\[\]\n]{1,40}\])/g);
+  return (
+    <div class="skeleton-box">
+      {parts.map((part, idx) =>
+        part.startsWith('[') && part.endsWith(']') ? (
+          <span key={idx} class="ph-chip">
+            {part}
+          </span>
+        ) : (
+          <span key={idx}>{part}</span>
+        ),
+      )}
+    </div>
+  );
+}
+
+function StyleCardEditor({
+  paper,
+  initial,
+  moves,
+  onSaved,
+  onCancel,
+}: {
+  paper: Paper;
+  initial?: StyleCard | null;
+  moves: Term[];
+  onSaved: (warnings?: string[]) => void;
+  onCancel: () => void;
+}) {
+  const [sectionType, setSectionType] = useState<string>(initial?.section_type ?? 'literature_review');
+  const [moveId, setMoveId] = useState(initial?.move_term_id ?? '');
+  const [skeleton, setSkeleton] = useState(initial?.abstract_skeleton ?? '');
+  const [excerpt, setExcerpt] = useState(initial?.original_excerpt ?? '');
+  const [pdfPage, setPdfPage] = useState(String(initial?.excerpt_pdf_page ?? 1));
+  const [connectors, setConnectors] = useState((initial?.connectors ?? []).join('；'));
+  const [notes, setNotes] = useState(initial?.usage_notes ?? '');
+  const [err, setErr] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+
+  const save = async () => {
+    setSaving(true);
+    setErr(null);
+    try {
+      const payload = {
+        section_type: sectionType,
+        move_term_id: moveId || null,
+        abstract_skeleton: skeleton.trim(),
+        original_excerpt: excerpt.trim(),
+        excerpt_pdf_page: Number(pdfPage) || 1,
+        connectors: connectors
+          .split(/[;；\n]+/)
+          .map((s) => s.trim())
+          .filter(Boolean),
+        usage_notes: notes.trim() || null,
+        language: initial?.language ?? paper.language,
+      };
+      if (initial) {
+        const r = await api.patch<{ result?: { warnings?: string[] } }>(`/style-cards/${initial.id}`, payload);
+        onSaved(r.result?.warnings);
+      } else {
+        const r = await api.post<{ results?: { warnings?: string[] }[] }>(`/papers/${paper.id}/style-cards`, payload);
+        onSaved(r.results?.[0]?.warnings);
+      }
+    } catch (e) {
+      setErr(e instanceof ApiError ? (e.body.error ?? e.message) : String(e));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div class="panel">
+      <h2>{initial ? '编辑文法卡片' : '新增去事实化文法卡片'}</h2>
+      <div class="small muted" style={{ marginBottom: '10px' }}>
+        服务端会自动核验「原文示范句」是否在该页（或相邻页）正文或页下注中连续逐字存在，并校验「句法骨架」是否包含 <span class="mono">[语义占位符]</span>。
+      </div>
+      {err && (
+        <div class="error small" style={{ marginBottom: '10px' }}>
+          {err}
+        </div>
+      )}
+      <div class="form">
+        <label>所属模块 *</label>
+        <select value={sectionType} onChange={(e) => setSectionType(inputValue(e))}>
+          {SECTION_TYPES.map((s) => (
+            <option key={s} value={s}>
+              {SECTION_LABELS[s]}
+            </option>
+          ))}
+        </select>
+        <label>修辞动作</label>
+        <select value={moveId} onChange={(e) => setMoveId(inputValue(e))}>
+          <option value="">（未指定修辞动作）</option>
+          {moves.map((m) => (
+            <option key={m.id} value={m.id}>
+              {m.name}
+            </option>
+          ))}
+        </select>
+        <label>PDF 页码 *</label>
+        <div>
+          <input
+            type="number"
+            min={1}
+            max={paper.page_count}
+            value={pdfPage}
+            onInput={(e) => setPdfPage(inputValue(e))}
+            style={{ width: '100px' }}
+          />
+          <span class="small muted"> （共 {paper.page_count} 页）</span>
+        </div>
+        <label>原文示范句 *</label>
+        <textarea
+          rows={3}
+          placeholder="直接粘贴该页连续原句（勿用省略号删节中间词句）"
+          value={excerpt}
+          onInput={(e) => setExcerpt(inputValue(e))}
+        />
+        <label>去事实化骨架 *</label>
+        <textarea
+          rows={3}
+          placeholder="剥离国名/人物/事件/年份，用 [语义占位符] 替代，如：既有解释虽触及[宏观结构压力]，却未能廓清[单元层认知机制]如何塑造[行为分化]。"
+          value={skeleton}
+          onInput={(e) => setSkeleton(inputValue(e))}
+        />
+        <label>学术连接词</label>
+        <input
+          placeholder="以分号分隔，如：既有解释虽触及……却未能廓清……；经由何种……转化为……"
+          value={connectors}
+          onInput={(e) => setConnectors(inputValue(e))}
+        />
+        <label>使用与去AI要点</label>
+        <textarea
+          rows={2}
+          placeholder="该句式适用的论证位置、期刊语域分寸及如何避免翻译腔/总分总套话"
+          value={notes}
+          onInput={(e) => setNotes(inputValue(e))}
+        />
+        <div class="full row">
+          <button class="primary" disabled={saving || !skeleton.trim() || !excerpt.trim()} onClick={save}>
+            {saving ? '校验并保存中…' : '校验并保存'}
+          </button>
+          <button type="button" onClick={onCancel}>
+            取消
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function StyleCardsTab({
+  paper,
+  cards,
+  reload,
+  onGoto,
+}: {
+  paper: Paper;
+  cards: StyleCard[];
+  reload: () => void;
+  onGoto: (p: number) => void;
+}) {
+  const terms = useAsync(() => api.get<Term[]>('/taxonomy?facet=rhetorical_move'), []);
+  const moves = (terms.data ?? []).filter((t) => t.status === 'active');
+  const [secFilter, setSecFilter] = useState('');
+  const [statusFilter, setStatusFilter] = useState('');
+  const [kw, setKw] = useState('');
+  const [editing, setEditing] = useState<StyleCard | 'new' | null>(null);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [warnNotice, setWarnNotice] = useState<string[] | null>(null);
+
+  const draftCount = cards.filter((c) => c.review_status === 'draft').length;
+  const filtered = cards.filter((c) => {
+    if (secFilter && c.section_type !== secFilter) return false;
+    if (statusFilter && c.review_status !== statusFilter) return false;
+    if (kw.trim()) {
+      const q = kw.trim().toLowerCase();
+      const hay = `${c.abstract_skeleton} ${c.connectors.join(' ')} ${c.usage_notes ?? ''} ${c.original_excerpt} ${c.move_name ?? ''}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  const review = async (id: string, status: string) => {
+    await api.post(`/style-cards/${id}/review`, { status });
+    reload();
+  };
+
+  return (
+    <>
+      <div class="panel row between" style={{ flexWrap: 'wrap', gap: '8px' }}>
+        <div class="row">
+          <select value={secFilter} onChange={(e) => setSecFilter(inputValue(e))}>
+            <option value="">全部模块（{cards.length}）</option>
+            {SECTION_TYPES.map((s) => {
+              const cnt = cards.filter((c) => c.section_type === s).length;
+              return cnt > 0 ? (
+                <option key={s} value={s}>
+                  {SECTION_LABELS[s]}（{cnt}）
+                </option>
+              ) : null;
+            })}
+          </select>
+          <select value={statusFilter} onChange={(e) => setStatusFilter(inputValue(e))}>
+            <option value="">全部状态</option>
+            {REVIEW_STATUSES.map((st) => (
+              <option key={st} value={st}>
+                {REVIEW_LABELS[st]}
+              </option>
+            ))}
+          </select>
+          <input
+            placeholder="检索骨架 / 连接词 / 原句"
+            value={kw}
+            onInput={(e) => setKw(inputValue(e))}
+            style={{ width: '210px' }}
+          />
+        </div>
+        <div class="row">
+          {draftCount > 0 && (
+            <button
+              class="primary"
+              onClick={async () => {
+                await api.post(`/papers/${paper.id}/style-cards/approve-all`, {});
+                reload();
+              }}
+            >
+              一键认可全部草稿（{draftCount}）
+            </button>
+          )}
+          {!editing && <button onClick={() => setEditing('new')}>+ 新增卡片</button>}
+        </div>
+      </div>
+
+      {warnNotice && warnNotice.length > 0 && (
+        <div class="notice small">
+          <strong>去事实化检查提示：</strong>
+          <ul style={{ margin: '4px 0 0', paddingLeft: '18px' }}>
+            {warnNotice.map((w, i) => (
+              <li key={i}>{w}</li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      {editing && (
+        <StyleCardEditor
+          paper={paper}
+          initial={editing === 'new' ? null : editing}
+          moves={moves}
+          onSaved={(warnings) => {
+            setEditing(null);
+            setWarnNotice(warnings && warnings.length ? warnings : null);
+            reload();
+          }}
+          onCancel={() => setEditing(null)}
+        />
+      )}
+
+      {!filtered.length && !editing && (
+        <div class="panel muted">
+          {cards.length === 0 ? (
+            <>
+              尚未抽取文法卡片。可在 AI 客户端中调用 <span class="mono">get_reading_guide("style")</span> 精读各章节与页下注，通过{' '}
+              <span class="mono">save_style_cards</span> 批量提交（服务端自动做逐字原文防幻觉核验），或点击右上角手动添加。
+            </>
+          ) : (
+            '当前筛选条件下没有匹配的卡片。'
+          )}
+        </div>
+      )}
+
+      {filtered.map((card) => (
+        <div class="panel" key={card.id}>
+          <div class="row between" style={{ flexWrap: 'wrap', gap: '8px' }}>
+            <div class="row small">
+              <span class="badge triaged">
+                {SECTION_LABELS[card.section_type as keyof typeof SECTION_LABELS] ?? card.section_type}
+              </span>
+              {card.move_name && <span class="badge">{card.move_name}</span>}
+              <button class="link mono" onClick={() => onGoto(card.excerpt_pdf_page)}>
+                PDF 第 {card.excerpt_pdf_page} 页{card.printed_page ? `（印刷第 ${card.printed_page} 页）` : ''}
+              </button>
+            </div>
+            <div class="row small">
+              <ReviewBadge status={card.review_status} />
+              <span class={`badge ${card.created_by}`}>
+                {card.created_by === 'ai' ? `${card.client ?? 'AI'}${card.model ? ` · ${card.model}` : ''}` : '用户'}
+              </span>
+            </div>
+          </div>
+
+          <SkeletonDisplay text={card.abstract_skeleton} />
+
+          {card.connectors.length > 0 && (
+            <div class="row" style={{ margin: '6px 0' }}>
+              <span class="small muted">高频搭配：</span>
+              {card.connectors.map((c, idx) => (
+                <span class="connector-chip" key={idx}>
+                  {c}
+                </span>
+              ))}
+            </div>
+          )}
+
+          <div class="snippet">
+            <span class="small muted">原文参照：</span>
+            {card.original_excerpt}
+          </div>
+
+          {card.usage_notes && (
+            <div class="small muted" style={{ marginTop: '6px' }}>
+              <strong>语域与去 AI 要点：</strong>
+              {card.usage_notes}
+            </div>
+          )}
+
+          <div class="row small" style={{ marginTop: '10px' }}>
+            {card.review_status !== 'approved' && (
+              <button class="primary" onClick={() => review(card.id, 'approved')}>
+                认可
+              </button>
+            )}
+            {card.review_status !== 'rejected' && (
+              <button class="danger" onClick={() => review(card.id, 'rejected')}>
+                驳回
+              </button>
+            )}
+            {card.review_status !== 'draft' && <button onClick={() => review(card.id, 'draft')}>退回草稿</button>}
+            <button
+              onClick={async () => {
+                await copyText(card.abstract_skeleton);
+                setCopiedId(card.id);
+                setTimeout(() => setCopiedId(null), 1500);
+              }}
+            >
+              {copiedId === card.id ? '已复制骨架' : '复制句法骨架'}
+            </button>
+            <button onClick={() => setEditing(card)}>编辑</button>
+            <button
+              class="link"
+              onClick={async () => {
+                if (confirm('删除这张文法卡片？')) {
+                  await api.del(`/style-cards/${card.id}`);
+                  reload();
+                }
+              }}
+            >
+              删除
+            </button>
+          </div>
+        </div>
+      ))}
+    </>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Tab 4：原文（含一键重提取正文与分离页下注）
+// ---------------------------------------------------------------------------
+
+function PagesTab({
+  paper,
+  quality,
+  initial,
+  reloadDossier,
+}: {
+  paper: Paper;
+  quality: Dossier['page_quality'];
+  initial: number;
+  reloadDossier: () => void;
+}) {
   const [page, setPage] = useState(Math.min(Math.max(1, initial || 1), Math.max(1, paper.page_count)));
+  const [reextracting, setReextracting] = useState(false);
+  const [reMsg, setReMsg] = useState<string | null>(null);
   const pages = useAsync(() => api.get<PageRow[]>(`/papers/${paper.id}/pages?from=${page}&to=${page}`), [paper.id, page]);
   const p = pages.data?.[0];
+
+  const runPageReextract = async () => {
+    setReextracting(true);
+    setReMsg('准备重提取…');
+    try {
+      await reextractAndRepairPaper(paper.id, {
+        autoOcr: false,
+        fixMetaWithAi: false,
+        preserveOffset: paper.printed_page_offset !== null,
+        onStep: (s) => setReMsg(s),
+      });
+      setReMsg('正文与页下注已重新提取');
+      pages.reload();
+      reloadDossier();
+    } catch (e) {
+      setReMsg(e instanceof ApiError ? `失败：${e.body.error}` : String(e));
+    } finally {
+      setReextracting(false);
+    }
+  };
+
   return (
     <div class="panel">
       <div class="row small" style={{ marginBottom: '8px' }}>
@@ -319,9 +1220,13 @@ function PagesTab({ paper, quality, initial }: { paper: Paper; quality: Dossier[
           </>
         )}
         <span class="spacer" />
-        <span class="muted">
-          {quality.map((q) => `${q.text_source}/${q.quality}: ${q.n}`).join(' · ')}
-        </span>
+        {reMsg && <span class="muted">{reMsg}</span>}
+        {paper.r2_key && (
+          <button disabled={reextracting} onClick={runPageReextract} title="从原 PDF 重新提取全文并分离页下注（不改动题录）">
+            {reextracting ? '重提取中…' : '重提取正文与页下注'}
+          </button>
+        )}
+        <span class="muted">{quality.map((q) => `${q.text_source}/${q.quality}: ${q.n}`).join(' · ')}</span>
       </div>
       <Loading error={pages.error} loading={pages.loading}>
         {p ? (
@@ -343,6 +1248,10 @@ function PagesTab({ paper, quality, initial }: { paper: Paper; quality: Dossier[
     </div>
   );
 }
+
+// ---------------------------------------------------------------------------
+// Tab 5：题录 / Tab 6：笔记 / Tab 7：管理
+// ---------------------------------------------------------------------------
 
 function BibTab({ paper, reload }: { paper: Paper; reload: () => void }) {
   const journals = useAsync(() => api.get<Journal[]>('/journals'), []);
@@ -583,10 +1492,10 @@ function AdminTab({ paper, reload }: { paper: Paper; reload: () => void }) {
         >
           修改状态
         </button>
-        <span class="small muted">用于让 AI 重做某一阶段（如退回“文本就绪”重新分拣）。</span>
+        <span class="small muted">用于让 AI 重做某一阶段（如退回“已分拣”重新抽取理论模型）。</span>
       </div>
       <h2 style={{ marginTop: '24px' }}>删除论文</h2>
-      <p class="small muted">将删除 PDF 文件、分页文本、分析、标签与笔记，不可恢复。</p>
+      <p class="small muted">将删除 PDF 文件、分页文本、分析、理论模型、文法卡片、标签与笔记，不可恢复。</p>
       <button
         class="danger"
         onClick={async () => {

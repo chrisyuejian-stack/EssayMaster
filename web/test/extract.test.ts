@@ -20,10 +20,13 @@ describe('方正书版/知网排版空格清理', () => {
     expect(cleanExtractedText('D815. 5')).toBe('D815.5');
   });
 
-  it('修复被空格打断的 URL 与 DOI', () => {
+  it('修复被空格或全角符号打断的 URL 与 DOI', () => {
     expect(
       cleanExtractedText('https: / / www. whitehouse. gov / briefings-statements / 2025 / 05 / report. shtml。'),
     ).toBe('https://www.whitehouse.gov/briefings-statements/2025/05/report.shtml。');
+    expect(
+      cleanExtractedText('https：／／ www． whitehouse． gov ／ wp － content ／ uploads ／ 2025． pdf，访问时间：2026年。'),
+    ).toBe('https://www.whitehouse.gov/wp-content/uploads/2025.pdf，访问时间：2026年。');
     expect(cleanExtractedText('DOI：10. 16502 / j. cnki. 11-3404 / d. 2026. 04. 010')).toBe(
       'DOI：10.16502/j.cnki.11-3404/d.2026.04.010',
     );
@@ -83,12 +86,15 @@ describe.skipIf(!fixture || !existsSync(fixture))('合成知网版式 PDF', () =
     expect(p2!.body_text).toContain('二、既有研究及其不足');
   });
 
-  it('双栏页先左栏后右栏', () => {
-    const t = r.pages[2]!.body_text;
+  it('双栏页先左栏后右栏，且分离单侧栏底页下注', () => {
+    const p3 = r.pages[2]!;
+    const t = p3.body_text;
     const a = t.indexOf('三、理论框架');
     const b = t.indexOf('四、案例检验');
     expect(a).toBeGreaterThanOrEqual(0);
     expect(b).toBeGreaterThan(a);
+    expect(p3.footnote_text).toContain('双栏页右栏底部注释');
+    expect(p3.body_text).not.toContain('双栏页右栏底部注释');
   });
 
   it('纯图像页标记为 empty（触发 OCR）', () => {
