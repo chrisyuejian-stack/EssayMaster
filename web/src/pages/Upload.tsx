@@ -1,17 +1,19 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
-import type { Journal } from '../api';
+import type { AiExtractedMeta, AiStatus, Journal } from '../api';
 import { api, ApiError } from '../api';
 import { fmtSize, inputValue, useAsync } from '../components/ui';
 import type { ExtractedPage, ExtractResult } from '../lib/extract';
 import { extractPdf, ocrPage, openPdf, sha256OfBuffer, terminateOcr } from '../lib/extract';
 import { detectMeta } from '../lib/metadata';
+import { buildSamplePagesForAi } from '../lib/reprocess';
 import { GROUP_LABELS, MAX_PDF_BYTES, TIER_LABELS } from '../../../src/shared/constants';
 
-type Stage = 'queued' | 'hashing' | 'extracting' | 'ocr' | 'review' | 'uploading' | 'done' | 'duplicate' | 'skipped' | 'error';
+type Stage = 'queued' | 'hashing' | 'extracting' | 'ocr' | 'ai_meta' | 'review' | 'uploading' | 'done' | 'duplicate' | 'skipped' | 'error';
 
 interface Form {
   title: string;
   subtitle: string;
+  title_en: string;
   authors: string;
   journal_id: string;
   pub_year: string;
@@ -38,6 +40,7 @@ interface Item {
   duplicate?: { id: string; title: string };
   result?: ExtractResult;
   journalHint?: string | null;
+  metaSource?: 'deepseek' | 'local';
   form?: Form;
   expanded?: boolean;
   paperId?: string;
@@ -49,6 +52,7 @@ const STAGE_LABEL: Record<Stage, string> = {
   hashing: '计算指纹',
   extracting: '提取文本',
   ocr: 'OCR 识别',
+  ai_meta: 'DeepSeek 识别题录',
   review: '待确认',
   uploading: '上传中',
   done: '已入库',
@@ -57,7 +61,7 @@ const STAGE_LABEL: Record<Stage, string> = {
   error: '出错',
 };
 
-const ACTIVE: Stage[] = ['hashing', 'extracting', 'ocr'];
+const ACTIVE: Stage[] = ['hashing', 'extracting', 'ocr', 'ai_meta'];
 
 function parseAuthors(s: string) {
   return s
@@ -82,14 +86,21 @@ function qualitySummary(pages: ExtractedPage[]) {
 
 export function Upload() {
   const journals = useAsync(() => api.get<Journal[]>('/journals'), []);
+  const aiStatus = useAsync(() => api.get<AiStatus>('/ai/status'), []);
   const [items, setItems] = useState<Item[]>([]);
   const [over, setOver] = useState(false);
   const [autoOcr, setAutoOcr] = useState(true);
+  const [useAiMeta, setUseAiMeta] = useState(true);
+  const [autoAiTriage, setAutoAiTriage] = useState(false);
   const itemsRef = useRef<Item[]>([]);
   const running = useRef(false);
   const fileInput = useRef<HTMLInputElement>(null);
   const autoOcrRef = useRef(autoOcr);
+  const useAiMetaRef = useRef(useAiMeta);
+  const autoAiTriageRef = useRef(autoAiTriage);
   autoOcrRef.current = autoOcr;
+  useAiMetaRef.current = useAiMeta;
+  autoAiTriageRef.current = autoAiTriage;
 
   const commit = (next: Item[]) => {
     itemsRef.current = next;
@@ -120,8 +131,66 @@ export function Upload() {
     void processQueue();
   };
 
+  function metaToForm(
+    meta: {
+      title: string;
+      subtitle: string | null;
+      title_en?: string | null;
+      authors: { name: string; affiliation?: string | null }[];
+      journal_id: string | null;
+      pub_year: number | null;
+      volume?: string | null;
+      issue: string | null;
+      page_start: string | null;
+      page_end: string | null;
+      doi: string | null;
+      clc_code: string | null;
+      fund: string | null;
+      keywords: string[];
+      abstract: string | null;
+      language: 'zh' | 'en';
+      printed_page_offset?: number | null;
+    },
+    fallbackTitle: string,
+    defaultOffset: number | null,
+  ): Form {
+    const off = meta.printed_page_offset !== undefined ? meta.printed_page_offset : defaultOffset;
+    return {
+      title: meta.title || fallbackTitle,
+      subtitle: meta.subtitle ?? '',
+      title_en: meta.title_en ?? '',
+      authors: meta.authors.map((a) => (a.affiliation ? `${a.name}（${a.affiliation}）` : a.name)).join('、'),
+      journal_id: meta.journal_id ?? '',
+      pub_year: meta.pub_year ? String(meta.pub_year) : '',
+      volume: meta.volume ?? '',
+      issue: meta.issue ?? '',
+      page_start: meta.page_start ?? '',
+      page_end: meta.page_end ?? '',
+      doi: meta.doi ?? '',
+      clc_code: meta.clc_code ?? '',
+      fund: meta.fund ?? '',
+      keywords: meta.keywords.join('；'),
+      abstract: meta.abstract ?? '',
+      language: meta.language,
+      offset: off !== null && off !== undefined ? String(off) : '',
+    };
+  }
+
+  async function runAiMetaOnItem(key: string, result: ExtractResult, fallbackName: string) {
+    const r = await api.post<{ meta: AiExtractedMeta }>('/ai/extract-meta', {
+      page_count: result.page_count,
+      detected_offset: result.offset,
+      sample_pages: buildSamplePagesForAi(result),
+    });
+    return {
+      form: metaToForm(r.meta, fallbackName, result.offset.value),
+      journalHint: r.meta.journal_hint,
+    };
+  }
+
   async function processOne(item: Item) {
     const key = item.key;
+    const fallbackName = item.file.name.replace(/\.pdf$/i, '');
     try {
       update(key, { stage: 'hashing', progress: 0 });
       const buf = await item.file.arrayBuffer();
@@ -143,43 +212,70 @@ export function Upload() {
           for (const [k, p] of flagged.entries()) {
             update(key, { stage: 'ocr', progress: k / flagged.length, message: `OCR 第 ${p.pdf_page} 页（${k + 1}/${flagged.length}）` });
             const o = await ocrPage(doc, p.pdf_page, lang);
-            // OCR 也识别不出文字时保留原文本
             if (o.quality !== 'empty') Object.assign(p, o);
           }
         }
       } finally {
         await close();
       }
-      const meta = detectMeta(result, journals.data ?? (await api.get<Journal[]>('/journals')));
+
+      let form: Form | undefined;
+      let journalHint: string | null = null;
+      let metaSource: 'deepseek' | 'local' = 'local';
+      let warnMsg: string | undefined;
+
+      const dsReady = aiStatus.data?.configured ?? (await api.get<AiStatus>('/ai/status').then((s) => s.configured).catch(() => false));
+      if (useAiMetaRef.current && dsReady) {
+        update(key, { stage: 'ai_meta', progress: 0.9, message: 'DeepSeek (v4-pro · max 深度推理) 正在核对题录…' });
+        try {
+          const aiRes = await runAiMetaOnItem(key, result, fallbackName);
+          form = aiRes.form;
+          journalHint = aiRes.journalHint;
+          metaSource = 'deepseek';
+        } catch (err) {
+          const detail = err instanceof ApiError ? (err.body.error ?? err.message) : String(err);
+          warnMsg = `DeepSeek 题录识别未成功，已回退本地规则（${detail}）`;
+        }
+      }
+
+      if (!form) {
+        const localMeta = detectMeta(result, journals.data ?? (await api.get<Journal[]>('/journals')));
+        form = metaToForm(localMeta, fallbackName, result.offset.value);
+        journalHint = localMeta.journal_hint;
+      }
+
       update(key, {
         stage: 'review',
         progress: 1,
-        message: undefined,
+        message: warnMsg,
         result,
-        journalHint: meta.journal_hint,
+        journalHint,
+        metaSource,
         expanded: itemsRef.current.filter((i) => i.stage === 'review').length === 0,
-        form: {
-          title: meta.title || item.file.name.replace(/\.pdf$/i, ''),
-          subtitle: meta.subtitle ?? '',
-          authors: meta.authors.map((a) => a.name).join('、'),
-          journal_id: meta.journal_id ?? '',
-          pub_year: meta.pub_year ? String(meta.pub_year) : '',
-          volume: '',
-          issue: meta.issue ?? '',
-          page_start: meta.page_start ?? '',
-          page_end: meta.page_end ?? '',
-          doi: meta.doi ?? '',
-          clc_code: meta.clc_code ?? '',
-          fund: meta.fund ?? '',
-          keywords: meta.keywords.join('；'),
-          abstract: meta.abstract ?? '',
-          language: meta.language,
-          offset: result.offset.value !== null ? String(result.offset.value) : '',
-        },
+        form,
       });
     } catch (e) {
       console.error(e);
       update(key, { stage: 'error', message: e instanceof Error ? e.message : String(e) });
+    }
+  }
+
+  async function rerunAiMeta(key: string) {
+    const it = itemsRef.current.find((i) => i.key === key);
+    if (!it?.result) return;
+    update(key, { stage: 'ai_meta', message: 'DeepSeek (v4-pro · max) 重新识别题录…' });
+    try {
+      const aiRes = await runAiMetaOnItem(key, it.result, it.file.name.replace(/\.pdf$/i, ''));
+      update(key, {
+        stage: 'review',
+        message: undefined,
+        form: aiRes.form,
+        journalHint: aiRes.journalHint,
+        metaSource: 'deepseek',
+      });
+    } catch (e) {
+      const msg = e instanceof ApiError ? `${e.body.error ?? e.message}` : String(e);
+      update(key, { stage: 'review', message: `DeepSeek 识别失败：${msg}` });
     }
   }
 
@@ -213,6 +309,7 @@ export function Upload() {
           page_count: it.result.page_count,
           title: f.title.trim(),
           subtitle: f.subtitle.trim() || null,
+          title_en: f.title_en.trim() || null,
           authors: parseAuthors(f.authors),
           journal_id: f.journal_id || null,
           pub_year: f.pub_year ? Number(f.pub_year) : null,
@@ -241,6 +338,7 @@ export function Upload() {
       }
       update(key, { message: '写入分页文本…' });
       await api.put(`/papers/${id}/pages`, {
+        printed_page_offset: Number.isFinite(offset) ? offset : null,
         pages: it.result.pages.map((p) => ({
           pdf_page: p.pdf_page,
           body_text: p.body_text,
@@ -249,6 +347,10 @@ export function Upload() {
           quality: p.quality,
         })),
       });
+      if (autoAiTriageRef.current && aiStatus.data?.configured) {
+        update(key, { message: 'DeepSeek (v4-pro · max) 全文深度分拣中（约 30–90 秒）…' });
+        await api.post(`/papers/${id}/ai-triage`, {});
+      }
       update(key, { stage: 'done', message: undefined, expanded: false, result: undefined });
     } catch (e) {
       const msg = e instanceof ApiError ? `${e.body.error ?? e.message}` : String(e);
@@ -270,7 +372,10 @@ export function Upload() {
     <>
       <h1>上传论文</h1>
       <div class="notice small">
-        PDF 在<strong>浏览器本地</strong>完成文本提取（含分栏重排、页下注分离、乱码检测与 OCR 兜底），确认题录后再上传 PDF 与分页文本到 Cloudflare。
+        PDF 在<strong>浏览器本地</strong>完成无空格文本提取（含分栏重排、上标注号归位、页下注分离与页码偏移识别），
+        {aiStatus.data?.configured
+          ? `再由服务端 DeepSeek 旗舰模型（${aiStatus.data.model} · max 深度推理）精准识别标题、作者单位、期刊、页码与 DOI。`
+          : '确认题录后再上传 PDF 与分页文本到 Cloudflare。'}{' '}
         请在全部处理完成前保持本页打开。
       </div>
       <div
@@ -301,11 +406,23 @@ export function Upload() {
           }}
         />
       </div>
-      <div class="row" style={{ margin: '12px 0' }}>
+      <div class="row" style={{ margin: '12px 0', flexWrap: 'wrap', gap: '12px' }}>
         <label class="row small">
           <input type="checkbox" checked={autoOcr} onChange={(e) => setAutoOcr((e.currentTarget as HTMLInputElement).checked)} />
-          对乱码 / 空白页自动 OCR（首次使用需下载约 20 MB 中文识别模型）
+          乱码 / 空白页自动 OCR
         </label>
+        {aiStatus.data?.configured && (
+          <>
+            <label class="row small">
+              <input type="checkbox" checked={useAiMeta} onChange={(e) => setUseAiMeta((e.currentTarget as HTMLInputElement).checked)} />
+              DeepSeek ({aiStatus.data.model} · max) 精准识别题录
+            </label>
+            <label class="row small">
+              <input type="checkbox" checked={autoAiTriage} onChange={(e) => setAutoAiTriage((e.currentTarget as HTMLInputElement).checked)} />
+              确认入库后自动由 DeepSeek 完成全文初筛分拣
+            </label>
+          </>
+        )}
         <span class="spacer" />
         <span class="muted small">
           {Object.entries(counts)
@@ -327,6 +444,7 @@ export function Upload() {
           <div class="row">
             <strong style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis' }}>{it.form?.title || it.file.name}</strong>
             <span class="muted small">{fmtSize(it.file.size)}</span>
+            {it.metaSource === 'deepseek' && <span class="badge ai">DeepSeek 题录</span>}
             <span class={`badge ${it.stage === 'done' ? 'ok' : it.stage === 'error' ? 'bad' : it.stage === 'review' ? 'warn' : ''}`}>{STAGE_LABEL[it.stage]}</span>
             {it.stage === 'review' && (
               <button class="link" onClick={() => update(it.key, { expanded: !it.expanded })}>
@@ -356,7 +474,14 @@ export function Upload() {
             </div>
           )}
           {it.stage === 'review' && it.expanded && it.form && it.result && (
-            <ReviewForm item={it} journalsByTier={journalsByTier} onChange={(p) => updateForm(it.key, p)} onConfirm={() => confirm(it.key)} />
+            <ReviewForm
+              item={it}
+              aiConfigured={Boolean(aiStatus.data?.configured)}
+              journalsByTier={journalsByTier}
+              onChange={(p) => updateForm(it.key, p)}
+              onRerunAi={() => rerunAiMeta(it.key)}
+              onConfirm={() => confirm(it.key)}
+            />
           )}
         </div>
       ))}
@@ -366,13 +491,17 @@ export function Upload() {
 
 function ReviewForm({
   item,
+  aiConfigured,
   journalsByTier,
   onChange,
+  onRerunAi,
   onConfirm,
 }: {
   item: Item;
+  aiConfigured: boolean;
   journalsByTier: Record<string, Journal[]>;
   onChange: (p: Partial<Form>) => void;
+  onRerunAi: () => void;
   onConfirm: () => void;
 }) {
   const f = item.form!;
@@ -392,6 +521,7 @@ function ReviewForm({
       <div class="form">
         {field('title', '标题 *')}
         {field('subtitle', '副标题')}
+        {field('title_en', '英文标题')}
         {field('authors', '作者', { placeholder: '张三（某大学）、李四' })}
         <label>期刊 *</label>
         <div>
@@ -445,6 +575,11 @@ function ReviewForm({
           <button class="primary" onClick={onConfirm} disabled={!f.title.trim()}>
             确认入库
           </button>
+          {aiConfigured && (
+            <button type="button" onClick={onRerunAi}>
+              DeepSeek 重新识别题录
+            </button>
+          )}
           {!f.journal_id && <span class="small muted">未选期刊也可入库，之后可在论文详情页或由 AI 分拣时补充。</span>}
         </div>
       </div>

@@ -199,3 +199,31 @@ export interface TokenRow {
   last_used_at: string | null;
   revoked_at: string | null;
 }
+
+export interface AiStatus {
+  configured: boolean;
+  model: string;
+  thinking: boolean;
+  reasoning_effort: 'max';
+}
+
+export interface AiExtractedMeta {
+  title: string;
+  subtitle: string | null;
+  title_en: string | null;
+  authors: Author[];
+  journal_id: string | null;
+  journal_hint: string | null;
+  pub_year: number | null;
+  volume: string | null;
+  issue: string | null;
+  page_start: string | null;
+  page_end: string | null;
+  printed_page_offset: number | null;
+  doi: string | null;
+  clc_code: string | null;
+  fund: string | null;
+  keywords: string[];
+  abstract: string | null;
+  language: 'zh' | 'en';
+}

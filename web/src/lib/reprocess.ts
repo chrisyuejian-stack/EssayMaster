@@ -1,0 +1,83 @@
+import { api } from '../api';
+import { detectMeta } from './metadata';
+import { extractPdf, ocrPage, openPdf, type ExtractResult } from './extract';
+
+/** 选取首 2 页与末 2 页发送给 DeepSeek 抽取题录（兼顾首页题录与末页英文摘要/收稿信息/页码跳变识别）。 */
+export function buildSamplePagesForAi(result: ExtractResult) {
+  const n = result.page_count;
+  const wanted = new Set<number>([1, 2, Math.max(1, n - 1), n].filter((p) => p >= 1 && p <= n));
+  return result.pages
+    .filter((p) => wanted.has(p.pdf_page))
+    .map((p) => ({
+      pdf_page: p.pdf_page,
+      detected_page_number: p.detected_page_number,
+      header_text: p.header_text,
+      body_text: p.body_text,
+      footnote_text: p.footnote_text,
+    }));
+}
+
+/**
+ * 从 R2 拉取已入库论文的原始 PDF，在浏览器本地用修复后的规则重提取分页文本（可自动 OCR 空白/乱码页），
+ * 写回 D1，并可选调用 DeepSeek (deepseek-v4-pro · max) 修正题录。
+ */
+export async function reextractAndRepairPaper(
+  paperId: string,
+  opts: {
+    autoOcr?: boolean;
+    fixMetaWithAi?: boolean;
+    onStep?: (step: string) => void;
+  } = {},
+): Promise<{ pages: number; offset: number | null; changedFields: string[] }> {
+  opts.onStep?.('下载原始 PDF…');
+  const res = await fetch(`/api/papers/${paperId}/pdf`, { credentials: 'same-origin' });
+  if (!res.ok) throw new Error(`下载 PDF 失败 (HTTP ${res.status})`);
+  const buf = await res.arrayBuffer();
+
+  opts.onStep?.('提取分页文本…');
+  const { doc, close } = await openPdf(buf);
+  let result: ExtractResult;
+  try {
+    result = await extractPdf(doc, (d, t) => opts.onStep?.(`提取分页文本（${d}/${t}）…`));
+    const flagged = result.pages.filter((p) => p.quality === 'garbled' || p.quality === 'empty');
+    if (opts.autoOcr && flagged.length) {
+      const p1ok = result.pages[0]?.quality === 'ok';
+      const lang = p1ok && detectMeta(result, []).language === 'en' ? 'en' : 'zh';
+      for (const [k, p] of flagged.entries()) {
+        opts.onStep?.(`OCR 第 ${p.pdf_page} 页（${k + 1}/${flagged.length}）…`);
+        const o = await ocrPage(doc, p.pdf_page, lang);
+        if (o.quality !== 'empty') Object.assign(p, o);
+      }
+    }
+  } finally {
+    await close();
+  }
+
+  opts.onStep?.('写回干净分页文本…');
+  await api.put(`/papers/${paperId}/pages`, {
+    printed_page_offset: result.offset.value,
+    pages: result.pages.map((p) => ({
+      pdf_page: p.pdf_page,
+      body_text: p.body_text,
+      footnote_text: p.footnote_text,
+      text_source: p.text_source,
+      quality: p.quality,
+    })),
+  });
+
+  let changedFields: string[] = [];
+  if (opts.fixMetaWithAi) {
+    opts.onStep?.('DeepSeek (v4-pro · max) 核对并修复题录…');
+    const r = await api.post<{ changed: string[] }>(`/papers/${paperId}/ai-fix-meta`, {
+      detected_offset: result.offset,
+      sample_pages: buildSamplePagesForAi(result),
+    });
+    changedFields = r.changed;
+  }
+
+  return {
+    pages: result.page_count,
+    offset: result.offset.value,
+    changedFields,
+  };
+}

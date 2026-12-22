@@ -1,5 +1,5 @@
 import { useState } from 'preact/hooks';
-import type { TokenRow } from '../api';
+import type { AiStatus, TokenRow } from '../api';
 import { api } from '../api';
 import { copyText, fmtTime, inputValue, Loading, useAsync } from '../components/ui';
 
@@ -24,6 +24,7 @@ function CodeBlock({ code }: { code: string }) {
 
 export function Settings() {
   const tokens = useAsync(() => api.get<TokenRow[]>('/tokens'), []);
+  const aiStatus = useAsync(() => api.get<AiStatus>('/ai/status'), []);
   const [name, setName] = useState('');
   const [fresh, setFresh] = useState<{ name: string; token: string } | null>(null);
   const mcpUrl = `${location.origin}/mcp`;
@@ -39,6 +40,23 @@ export function Settings() {
   return (
     <>
       <h1>设置与连接</h1>
+      <div class="panel">
+        <h2>DeepSeek 录入与初筛引擎</h2>
+        {aiStatus.data ? (
+          <div class="row small">
+            {aiStatus.data.configured ? <span class="badge ok">已启用</span> : <span class="badge warn">未配置密钥</span>}
+            <span>
+              模型：<strong class="mono">{aiStatus.data.model}</strong>
+            </span>
+            <span>· 深度思考：开启（最高推理档位 <strong class="mono">{aiStatus.data.reasoning_effort}</strong>）</span>
+          </div>
+        ) : (
+          <div class="muted small">检查中…</div>
+        )}
+        <p class="small muted" style={{ marginBottom: 0 }}>
+          用于上传时精准抽取题录（主副标题合并、多作者与单位拆分、期刊归属、DOI 清理）以及一键/批量生成论文全文初筛分拣草稿（标记为 deepseek / draft）。
+        </p>
+      </div>
       <div class="panel">
         <h2>MCP 访问令牌</h2>
         <p class="small muted">

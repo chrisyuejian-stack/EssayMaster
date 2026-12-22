@@ -4,3 +4,5 @@ ADMIN_USERNAME=dev
 ADMIN_PASSWORD_HASH=
 # openssl rand -hex 32
 SESSION_SECRET=
+# 可选：DeepSeek API Key（启用 deepseek-v4-pro 最高推理档位题录抽取与分拣）
+DEEPSEEK_API_KEY=

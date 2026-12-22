@@ -50,7 +50,10 @@ export const pageSchema = z.object({
   quality: z.enum(PAGE_QUALITIES).default('ok'),
 });
 export type PageInput = z.infer<typeof pageSchema>;
-export const pagesUploadSchema = z.object({ pages: z.array(pageSchema).min(1).max(2000) });
+export const pagesUploadSchema = z.object({
+  pages: z.array(pageSchema).min(1).max(2000),
+  printed_page_offset: z.number().int().min(-5000).max(5000).nullable().optional(),
+});
 
 export const sectionOutlineItemSchema = z.object({
   heading: z.string().trim().min(1).max(200).describe('章节标题原文，如“一、问题的提出”'),

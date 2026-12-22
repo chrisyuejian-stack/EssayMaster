@@ -6,9 +6,29 @@ import { readFileSync, existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { describe, it, expect, beforeAll } from 'vitest';
 import * as pdfjs from 'pdfjs-dist';
-import { extractPdf, type ExtractResult } from '../src/lib/extract';
+import { cleanExtractedText, extractPdf, type ExtractResult } from '../src/lib/extract';
 import { detectMeta } from '../src/lib/metadata';
 import type { Journal } from '../src/api';
+
+describe('方正书版/知网排版空格清理', () => {
+  it('清除汉字与中文标点间的拉宽字距空格，保留多作者单空格', () => {
+    expect(cleanExtractedText('话 语 既 能 体 现 国 际 秩 序 的 现 状，也 可 以 改 造 国 际 秩 序。')).toBe(
+      '话语既能体现国际秩序的现状，也可以改造国际秩序。',
+    );
+    expect(cleanExtractedText('张三  李四')).toBe('张三 李四');
+    expect(cleanExtractedText('（ ＣＥＬＡＣ ）')).toBe('（CELAC）');
+    expect(cleanExtractedText('D815. 5')).toBe('D815.5');
+  });
+
+  it('修复被空格打断的 URL 与 DOI', () => {
+    expect(
+      cleanExtractedText('https: / / www. whitehouse. gov / briefings-statements / 2025 / 05 / report. shtml。'),
+    ).toBe('https://www.whitehouse.gov/briefings-statements/2025/05/report.shtml。');
+    expect(cleanExtractedText('DOI：10. 16502 / j. cnki. 11-3404 / d. 2026. 04. 010')).toBe(
+      'DOI：10.16502/j.cnki.11-3404/d.2026.04.010',
+    );
+  });
+});
 
 const pdfjsRoot = fileURLToPath(new URL('../../node_modules/pdfjs-dist/', import.meta.url));
 pdfjs.GlobalWorkerOptions.workerSrc = new URL('../../node_modules/pdfjs-dist/legacy/build/pdf.worker.mjs', import.meta.url).href;

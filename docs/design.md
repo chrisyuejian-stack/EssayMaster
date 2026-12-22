@@ -82,6 +82,7 @@ EssayMaster/
 ├── src/
 │   ├── index.ts                  # Worker 入口：/healthz、/mcp、/api/*、静态资源
 │   ├── env.ts  schemas.ts  types.d.ts
+│   ├── ai/deepseek.ts            # DeepSeek (deepseek-v4-pro · max 推理) 题录识别与全文分拣
 │   ├── auth/auth.ts              # 密码校验、会话 Cookie、登录限流（D1）、静态令牌
 │   ├── api/routes.ts             # Web 后台 REST（Hono）
 │   ├── mcp/server.ts guides.ts   # MCP 工具注册与阅读规范
@@ -90,9 +91,10 @@ EssayMaster/
 │   └── shared/constants.ts       # 前后端共享常量与枚举
 ├── web/                          # 前端 SPA（Vite + Preact）
 │   └── src/
-│       ├── pages/                # 登录/看板/上传/论文/检索/期刊/词表/日志/设置
-│       ├── lib/extract.ts        # pdf.js 提取、去水印、分栏、脚注、页码偏移、乱码检测、OCR
-│       ├── lib/metadata.ts       # 知网首页题录识别
+│       ├── pages/                # 登录/看板/上传/论文（含批量重提取与分拣）/检索/期刊/词表/日志/设置
+│       ├── lib/extract.ts        # pdf.js 提取、方正空格/URL/DOI 修复、上标归位、书眉与页码偏移、OCR
+│       ├── lib/reprocess.ts      # 已入库论文原地重提取与 DeepSeek 修复
+│       ├── lib/metadata.ts       # 本地兜底题录识别
 │       └── components/ui.tsx
 ├── scripts/                      # gen-seed / hash-password / smoke-test / copy-pdfjs-assets
 ├── wrangler.jsonc  package.json  tsconfig.json  .gitignore
@@ -114,6 +116,7 @@ EssayMaster/
 | `ADMIN_USERNAME` | 登录用户名 |
 | `ADMIN_PASSWORD_HASH` | PBKDF2-SHA256（10 万次迭代——Workers WebCrypto 上限，16 字节盐），由 `npm run hash-password` 生成 |
 | `SESSION_SECRET` | 会话 Cookie 签名密钥 |
+| `DEEPSEEK_API_KEY` | （可选）DeepSeek API 密钥；配置后默认锁定 `deepseek-v4-pro`（`thinking: enabled` + `reasoning_effort: "max"`）完成题录抽取与初筛分拣草稿 |
 
 R2 键规则：`papers/{paper_id}/original.pdf`。单个 PDF 上限 90 MB（Workers 请求体上限 100 MB）。
 

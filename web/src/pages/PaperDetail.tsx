@@ -1,7 +1,8 @@
 import { useState } from 'preact/hooks';
-import type { Analysis, Journal, Note, PageRow, Paper, PaperTag, Term } from '../api';
+import type { AiStatus, Analysis, Journal, Note, PageRow, Paper, PaperTag, Term } from '../api';
 import { api, ApiError } from '../api';
 import { fmtSize, fmtTime, inputValue, Loading, navigate, ReviewBadge, StatusBadge, useAsync } from '../components/ui';
+import { reextractAndRepairPaper } from '../lib/reprocess';
 import {
   FACET_LABELS,
   NOTE_KIND_LABELS,
@@ -70,7 +71,13 @@ export function PaperDetail({ id, query }: { id: string; query: URLSearchParams 
           </div>
           {tab === 'overview' && <OverviewTab id={id} data={d.data} reload={d.reload} onGoto={(p) => setTab('pages', `&page=${p}`)} />}
           {tab === 'pages' && <PagesTab key={query.get('page') ?? '1'} paper={d.data.paper} quality={d.data.page_quality} initial={Number(query.get('page') ?? 1)} />}
-          {tab === 'bib' && <BibTab paper={d.data.paper} reload={d.reload} />}
+          {tab === 'bib' && (
+            <BibTab
+              key={`${d.data.paper.title}|${d.data.paper.doi}|${d.data.paper.printed_page_offset}|${d.data.paper.journal_id}`}
+              paper={d.data.paper}
+              reload={d.reload}
+            />
+          )}
           {tab === 'notes' && <NotesTab id={id} notes={d.data.notes} reload={d.reload} />}
           {tab === 'admin' && <AdminTab paper={d.data.paper} reload={d.reload} />}
         </>
@@ -81,26 +88,60 @@ export function PaperDetail({ id, query }: { id: string; query: URLSearchParams 
 
 function OverviewTab({ id, data, reload, onGoto }: { id: string; data: Dossier; reload: () => void; onGoto: (p: number) => void }) {
   const a = data.analysis;
+  const aiStatus = useAsync(() => api.get<AiStatus>('/ai/status'), []);
+  const [triaging, setTriaging] = useState(false);
+  const [triageErr, setTriageErr] = useState<string | null>(null);
+
   const review = async (status: string) => {
     await api.post(`/papers/${id}/review`, { status });
     reload();
   };
+
+  const runDeepSeekTriage = async () => {
+    if (a?.review_status === 'approved' && !confirm('当前分拣结果已人工认可，确定让 DeepSeek 重新生成草稿覆盖吗？')) return;
+    setTriaging(true);
+    setTriageErr(null);
+    try {
+      await api.post(`/papers/${id}/ai-triage`, { overwrite_approved: a?.review_status === 'approved' });
+      reload();
+    } catch (e) {
+      setTriageErr(e instanceof ApiError ? (e.body.error ?? e.message) : String(e));
+    } finally {
+      setTriaging(false);
+    }
+  };
+
   return (
     <div class="grid cols-2">
       <div class="panel">
-        <div class="row between">
+        <div class="row between" style={{ flexWrap: 'wrap', gap: '8px' }}>
           <h2>分拣分析</h2>
-          {a && (
-            <div class="row small">
-              <ReviewBadge status={a.review_status} />
-              <span class={`badge ${a.created_by}`}>
-                {a.created_by === 'ai' ? `${a.client ?? 'AI'}${a.model ? ` · ${a.model}` : ''}` : '用户'}
-              </span>
-            </div>
-          )}
+          <div class="row small">
+            {a && (
+              <>
+                <ReviewBadge status={a.review_status} />
+                <span class={`badge ${a.created_by}`}>
+                  {a.created_by === 'ai' ? `${a.client ?? 'AI'}${a.model ? ` · ${a.model}` : ''}` : '用户'}
+                </span>
+              </>
+            )}
+            {aiStatus.data?.configured && (
+              <button class={!a ? 'primary' : ''} disabled={triaging} onClick={runDeepSeekTriage}>
+                {triaging ? 'DeepSeek 深度推理分拣中…' : a ? 'DeepSeek 重新分拣' : 'DeepSeek 深度分拣'}
+              </button>
+            )}
+          </div>
         </div>
+        {triageErr && <div class="error small" style={{ marginBottom: '8px' }}>{triageErr}</div>}
+        {triaging && (
+          <div class="notice small" style={{ marginBottom: '8px' }}>
+            正在调用 <strong>{aiStatus.data?.model ?? 'deepseek-v4-pro'}</strong>（thinking · max 最高推理档位）通读全文与页下注，约需 30–90 秒…
+          </div>
+        )}
         {!a ? (
-          <div class="muted">尚未分拣。请在 AI 客户端中让 AI 调用 get_reading_guide("triage") 后处理这篇论文。</div>
+          <div class="muted">
+            尚未分拣。{aiStatus.data?.configured ? '可点击右上角「DeepSeek 深度分拣」一键生成草稿，或' : ''}在 AI 客户端中调用 get_reading_guide("triage") 协同处理。
+          </div>
         ) : (
           <>
             <div class="kv">
@@ -305,6 +346,8 @@ function PagesTab({ paper, quality, initial }: { paper: Paper; quality: Dossier[
 
 function BibTab({ paper, reload }: { paper: Paper; reload: () => void }) {
   const journals = useAsync(() => api.get<Journal[]>('/journals'), []);
+  const aiStatus = useAsync(() => api.get<AiStatus>('/ai/status'), []);
+  const [busy, setBusy] = useState(false);
   const [f, setF] = useState({
     title: paper.title,
     subtitle: paper.subtitle ?? '',
@@ -406,10 +449,52 @@ function BibTab({ paper, reload }: { paper: Paper; reload: () => void }) {
         </select>
         <label>摘要</label>
         <textarea rows={5} value={f.abstract} onInput={set('abstract')} />
-        <div class="full row">
-          <button class="primary" onClick={save}>
+        <div class="full row" style={{ flexWrap: 'wrap', gap: '8px' }}>
+          <button class="primary" disabled={busy} onClick={save}>
             保存
           </button>
+          <button
+            type="button"
+            disabled={busy || !paper.r2_key}
+            onClick={async () => {
+              setBusy(true);
+              try {
+                await reextractAndRepairPaper(paper.id, {
+                  fixMetaWithAi: Boolean(aiStatus.data?.configured),
+                  onStep: (s) => setMsg(s),
+                });
+                setMsg('重提取与题录修复完成');
+                reload();
+              } catch (e) {
+                setMsg(e instanceof ApiError ? `失败：${e.body.error}` : String(e));
+              } finally {
+                setBusy(false);
+              }
+            }}
+          >
+            {aiStatus.data?.configured ? '重提取正文 + DeepSeek 修正题录' : '从 PDF 重新提取正文'}
+          </button>
+          {aiStatus.data?.configured && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={async () => {
+                setBusy(true);
+                setMsg('DeepSeek (v4-pro · max) 核对题录中…');
+                try {
+                  await api.post(`/papers/${paper.id}/ai-fix-meta`, {});
+                  setMsg('DeepSeek 题录修正完成');
+                  reload();
+                } catch (e) {
+                  setMsg(e instanceof ApiError ? `失败：${e.body.error}` : String(e));
+                } finally {
+                  setBusy(false);
+                }
+              }}
+            >
+              仅用 DeepSeek 修正题录
+            </button>
+          )}
           {msg && <span class="small muted">{msg}</span>}
         </div>
       </div>

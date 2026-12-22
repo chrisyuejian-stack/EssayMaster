@@ -40,6 +40,14 @@ import {
   pagesUploadSchema,
   termPayloadSchema,
 } from '../schemas';
+import {
+  DeepSeekError,
+  extractMetaRequestSchema,
+  extractMetaWithDeepSeek,
+  fixPaperMetaWithDeepSeek,
+  getDeepSeekStatus,
+  triagePaperWithDeepSeek,
+} from '../ai/deepseek';
 import { MAX_PDF_BYTES, PAPER_STATUSES, REVIEW_STATUSES } from '../shared/constants';
 
 type AppEnv = { Bindings: Env };
@@ -190,7 +198,11 @@ api.put('/papers/:id/pages', async (c) => {
   if (!paper) return bad(c, 'not_found', 404);
   const body = await parseBody(c, pagesUploadSchema);
   if (body instanceof Response) return body;
-  await replacePages(c.env.DB, id, body.pages, paper.printed_page_offset, USER);
+  const effectiveOffset = body.printed_page_offset !== undefined ? body.printed_page_offset : paper.printed_page_offset;
+  if (body.printed_page_offset !== undefined && body.printed_page_offset !== paper.printed_page_offset) {
+    await updatePaper(c.env.DB, id, { printed_page_offset: body.printed_page_offset }, USER);
+  }
+  await replacePages(c.env.DB, id, body.pages, effectiveOffset, USER);
   await advanceStatus(c.env.DB, id, 'text_ready', USER);
   return c.json({ ok: true, pages: body.pages.length });
 });
@@ -371,7 +383,61 @@ api.delete('/tokens/:id', async (c) => {
   return c.json({ ok: true });
 });
 
+// ---------------------------------------------------------------------------
+// DeepSeek 旗舰模型辅助（题录识别、存量修复、全文深度分拣）
+// ---------------------------------------------------------------------------
+
+api.get('/ai/status', (c) => c.json(getDeepSeekStatus(c.env)));
+
+api.post('/ai/extract-meta', async (c) => {
+  const body = await parseBody(c, extractMetaRequestSchema);
+  if (body instanceof Response) return body;
+  return c.json(await extractMetaWithDeepSeek(c.env, body));
+});
+
+const aiFixMetaBodySchema = z
+  .object({
+    detected_offset: extractMetaRequestSchema.shape.detected_offset,
+    sample_pages: extractMetaRequestSchema.shape.sample_pages.optional(),
+  })
+  .optional();
+
+api.post('/papers/:id/ai-fix-meta', async (c) => {
+  let raw: unknown = undefined;
+  const ct = c.req.header('content-type') ?? '';
+  if (ct.includes('application/json')) {
+    raw = await c.req.json().catch(() => undefined);
+  }
+  const parsed = aiFixMetaBodySchema.safeParse(raw);
+  if (!parsed.success) return bad(c, 'validation_failed', 400, { issues: parsed.error.issues });
+  return c.json(await fixPaperMetaWithDeepSeek(c.env, c.req.param('id'), parsed.data));
+});
+
+const aiTriageBodySchema = z
+  .object({
+    overwrite_approved: z.boolean().optional(),
+    also_fix_meta: z.boolean().optional(),
+  })
+  .optional();
+
+api.post('/papers/:id/ai-triage', async (c) => {
+  let raw: unknown = undefined;
+  const ct = c.req.header('content-type') ?? '';
+  if (ct.includes('application/json')) {
+    raw = await c.req.json().catch(() => undefined);
+  }
+  const parsed = aiTriageBodySchema.safeParse(raw);
+  if (!parsed.success) return bad(c, 'validation_failed', 400, { issues: parsed.error.issues });
+  return c.json(await triagePaperWithDeepSeek(c.env, c.req.param('id'), parsed.data));
+});
+
 api.onError((err, c) => {
+  if (err instanceof DeepSeekError) {
+    return c.json(
+      { error: err.message, code: err.code },
+      err.status as 400 | 404 | 409 | 500 | 502 | 503,
+    );
+  }
   console.error('api error', err);
   return c.json({ error: 'internal_error', detail: String(err) }, 500);
 });
