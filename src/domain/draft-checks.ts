@@ -1,18 +1,41 @@
 import { normalizeForExcerptMatch } from './excerpt';
 
 /**
- * 从正文中提取所有 [[E1]] / [[E1, E3]] / [[E2；E5]] 形式的证据台账引用编号（按首次出现顺序去重，统一大写）。
+ * 证据台账引注语法：
+ *   marker  := '[[' item (sep item)* ']]'
+ *   item    := 'E' digits
+ *   sep     := ',' | '，' | ';' | '；'   （分隔符两侧允许空白）
+ * 页码、参见、ibid 等修饰语一律视为非法，避免导出时无法判定脚注形态。
  */
-export function extractEvidenceCodesFromMarkdown(md: string): string[] {
+const EVIDENCE_MARKER_RE = /\[\[([^\]]*)\]\]/g;
+const EVIDENCE_MARKER_INNER_RE = /^\s*E\d+(?:\s*[,，;；]\s*E\d+)*\s*$/i;
+const EVIDENCE_CODE_RE = /E(\d+)/gi;
+
+export interface ParsedEvidenceMarkers {
+  codes: string[];
+  invalid: string[];
+}
+
+export function parseEvidenceCitationMarkers(md: string): ParsedEvidenceMarkers {
   const seen = new Set<string>();
   const ordered: string[] = [];
-  const bracketRe = /\[\[([^\]]+)\]\]/g;
+  const invalid: string[] = [];
+  const invalidSeen = new Set<string>();
   let m: RegExpExecArray | null;
-  while ((m = bracketRe.exec(md)) !== null) {
-    const inner = m[1]!;
-    const codeRe = /\bE(\d+)\b/gi;
+  EVIDENCE_MARKER_RE.lastIndex = 0;
+  while ((m = EVIDENCE_MARKER_RE.exec(md)) !== null) {
+    const raw = m[0]!;
+    const inner = m[1] ?? '';
+    if (!EVIDENCE_MARKER_INNER_RE.test(inner)) {
+      if (!invalidSeen.has(raw)) {
+        invalidSeen.add(raw);
+        invalid.push(raw);
+      }
+      continue;
+    }
+    EVIDENCE_CODE_RE.lastIndex = 0;
     let cm: RegExpExecArray | null;
-    while ((cm = codeRe.exec(inner)) !== null) {
+    while ((cm = EVIDENCE_CODE_RE.exec(inner)) !== null) {
       const code = `E${Number(cm[1])}`;
       if (!seen.has(code)) {
         seen.add(code);
@@ -20,7 +43,15 @@ export function extractEvidenceCodesFromMarkdown(md: string): string[] {
       }
     }
   }
-  return ordered;
+  return { codes: ordered, invalid };
+}
+
+/**
+ * 从正文中提取合法 [[E1]] / [[E1, E3]] / [[E2；E5]] 形式的证据台账引用编号（按首次出现顺序去重）。
+ * 非法标记中的编号不会被提取，保存分节稿时由 parseEvidenceCitationMarkers 另行拒收。
+ */
+export function extractEvidenceCodesFromMarkdown(md: string): string[] {
+  return parseEvidenceCitationMarkers(md).codes;
 }
 
 /**
@@ -29,7 +60,7 @@ export function extractEvidenceCodesFromMarkdown(md: string): string[] {
 export function countAcademicWords(md: string): number {
   const cleaned = md
     .replace(/^#{1,6}\s+.*$/gm, '')
-    .replace(/\[\[[^\]]+\]\]/g, '')
+    .replace(/\[\[[^\]]*\]\]/g, '')
     .replace(/`[^`]*`/g, '');
   const cjk = (cleaned.match(/\p{Script=Han}/gu) ?? []).length;
   const nonCjk = cleaned.replace(/\p{Script=Han}/gu, ' ');
@@ -165,7 +196,7 @@ export function detectDraftStyleWarnings(md: string): string[] {
   }
 
   // 检测脱离台账的手写角注或裸（作者，年份）引用
-  const stripped = md.replace(/\[\[[^\]]+\]\]/g, '');
+  const stripped = md.replace(/\[\[[^\]]*\]\]/g, '');
   if (/\[\^\d+\]|[①-⑳]/.test(stripped)) {
     warnings.push('正文含有手写脚注号（如 [^1] 或 ①）；产线分节稿中一切引注须统一使用 [[E..]] 证据台账占位符。');
   }

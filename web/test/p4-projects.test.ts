@@ -230,7 +230,7 @@ describe('P4-A 论文产线：项目、门禁、版图与查新', () => {
       AI,
     );
     expect(b2.artifact.version).toBe(2);
-    await reviewProjectArtifact(db, b2.artifact.id, { decision: 'approve', note: '聚焦东南亚' }, USER);
+    await reviewProjectArtifact(db, b2.artifact.id, { decision: 'approve', note: '聚焦东南亚', overwrite_approved: true }, USER);
     const st2 = (await getProjectState(db, project.id))!;
     const briefVersions = st2.artifacts.find((a) => a.kind === 'brief')!.versions;
     expect(briefVersions.find((v) => v.version === 1)?.status).toBe('superseded');

@@ -217,3 +217,13 @@ export const MAX_PAGES_PER_READ = 10;
 export const MAX_PDF_BYTES = 90 * 1024 * 1024;
 /** 项目外部附件大小上限（25 MB）。 */
 export const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
+/** 附件文本/CSV 摘要只解码的前缀上限，避免整文件拆行撑爆 Worker 内存。 */
+export const MAX_ATTACHMENT_SUMMARY_BYTES = 256 * 1024;
+/** 允许在管理后台以 inline 打开的附件 MIME（其余一律强制下载）。 */
+export const INLINE_SAFE_ATTACHMENT_MIMES = [
+  'application/pdf',
+  'text/plain',
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+] as const;
