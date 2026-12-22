@@ -17,7 +17,7 @@ import {
   saveProjectArtifact,
   updateWritingProject,
 } from '../../src/db/projects';
-import { crc32 } from '../../src/domain/docx';
+import { crc32, parseInlineTokens, makeInternalFootnoteToken } from '../../src/domain/docx';
 import type { Env } from '../../src/env';
 import { MemoryD1 } from './d1-memory';
 
@@ -576,5 +576,192 @@ describe('P4-C S8 Markdown 与原生页下注 Word (.docx) 导出', () => {
     const out = normalizeSectionMarkdownHeading('# 一、问题的提出\n\n段落一。\n\n# 内部子标题\n\n段落二。', '一、问题的提出');
     expect(out.startsWith('## 一、问题的提出\n\n段落一。')).toBe(true);
     expect(out).toContain('### 内部子标题');
+  });
+});
+
+describe('P4-C 回归：直接引语闸门、加粗脚注与库外短注', () => {
+  it('句号或直角引号夹在直接引语与 [[E..]] 之间时仍阻断未核验库内引语', async () => {
+    const db = new MemoryD1().asD1();
+    const env = mockEnv(db);
+    const { project } = await seedReadyProject(db);
+
+    const s1 = await saveProjectArtifact(
+      db,
+      {
+        project_id: project.id,
+        kind: 'section_draft',
+        section_key: 's1_intro',
+        content_md:
+          '既有文献指出，“在大国战略竞争加剧的背景下，中等强国并非被动顺从单一强权，而是依托区域制度网络构建缓冲空间。”[[E1]] 制度缓冲仍待展开。',
+        content_json: { heading: '一、问题的提出' },
+      },
+      AI,
+    );
+    const s2 = await saveProjectArtifact(
+      db,
+      {
+        project_id: project.id,
+        kind: 'section_draft',
+        section_key: 's2_theory',
+        content_md:
+          '学者曾直接写道：“这是一段未经库内原文逐字核验却加上双引号的转述内容”。[[E2]] 另有「这是一段未经库内原文逐字核验却加上直角引号的转述内容」[[E2]]。联盟分化[[E3]]。',
+        content_json: { heading: '二、理论机制：联盟分化与制度缓冲' },
+      },
+      AI,
+    );
+    const s3 = await saveProjectArtifact(
+      db,
+      {
+        project_id: project.id,
+        kind: 'section_draft',
+        section_key: 's3_conclusion',
+        content_md: '综合上述比较分析，联盟分化与制度缓冲共同界定了中等强国在大国竞争中的自主空间[[E2]]。',
+        content_json: { heading: '三、结论' },
+      },
+      AI,
+    );
+    await reviewProjectArtifact(db, s1.artifact.id, { decision: 'approve', note: 's1' }, AI);
+    await reviewProjectArtifact(db, s2.artifact.id, { decision: 'approve', note: 's2' }, AI);
+    await reviewProjectArtifact(db, s3.artifact.id, { decision: 'approve', note: 's3' }, AI);
+
+    const lint = await lintManuscript(db, project.id);
+    expect(lint.passed).toBe(false);
+    expect(lint.issues.filter((i) => i.code === 'unverified_direct_quote').length).toBeGreaterThanOrEqual(2);
+    await expect(assembleManuscript(env, project.id, { skip_gate_reason: '试图跳过硬阻断' }, AI)).rejects.toMatchObject({
+      code: 'lint_blocked',
+    });
+  });
+
+  it('加粗或斜体包裹的 [[E..]] 在 Word 中仍输出对应 footnoteReference', async () => {
+    const token = makeInternalFootnoteToken(2);
+    const bold = parseInlineTokens(`强调**联盟分化${token}**结束`);
+    expect(bold.some((t) => t.kind === 'footnote_ref' && t.id === 2)).toBe(true);
+    expect(bold.some((t) => t.kind === 'bold' && t.text.includes('联盟分化'))).toBe(true);
+    const italic = parseInlineTokens(`强调*联盟分化${token}*结束`);
+    expect(italic.some((t) => t.kind === 'footnote_ref' && t.id === 2)).toBe(true);
+
+    const db = new MemoryD1().asD1();
+    const env = mockEnv(db);
+    const { project } = await seedReadyProject(db);
+    const s1 = await saveProjectArtifact(
+      db,
+      {
+        project_id: project.id,
+        kind: 'section_draft',
+        section_key: 's1_intro',
+        content_md:
+          '既有文献指出，“在大国战略竞争加剧的背景下，中等强国并非被动顺从单一强权，而是依托区域制度网络构建缓冲空间。”[[E1]] 制度缓冲仍待展开。',
+        content_json: { heading: '一、问题的提出' },
+      },
+      AI,
+    );
+    const s2 = await saveProjectArtifact(
+      db,
+      {
+        project_id: project.id,
+        kind: 'section_draft',
+        section_key: 's2_theory',
+        content_md: '理论判断需要被强调：**联盟分化改变对冲成本[[E2]]**。',
+        content_json: { heading: '二、理论机制：联盟分化与制度缓冲' },
+      },
+      AI,
+    );
+    const s3 = await saveProjectArtifact(
+      db,
+      {
+        project_id: project.id,
+        kind: 'section_draft',
+        section_key: 's3_conclusion',
+        content_md: '综合上述比较分析，联盟分化与制度缓冲共同界定了中等强国在大国竞争中的自主空间[[E2]]。',
+        content_json: { heading: '三、结论' },
+      },
+      AI,
+    );
+    await reviewProjectArtifact(db, s1.artifact.id, { decision: 'approve', note: 's1' }, AI);
+    await reviewProjectArtifact(db, s2.artifact.id, { decision: 'approve', note: 's2' }, AI);
+    await reviewProjectArtifact(db, s3.artifact.id, { decision: 'approve', note: 's3' }, AI);
+
+    const exp = await assembleManuscript(env, project.id, { skip_gate_reason: '测试加粗脚注' }, AI);
+    const xml = execFileSync(
+      'python3',
+      ['-c', 'import io,sys,zipfile; z=zipfile.ZipFile(io.BytesIO(sys.stdin.buffer.read())); sys.stdout.write(z.read("word/document.xml").decode())'],
+      { input: Buffer.from(exp.docx_bytes), encoding: 'utf-8' },
+    );
+    const refs = [...xml.matchAll(/footnoteReference w:id="(\d+)"/g)].map((m) => m[1]);
+    expect(refs).toEqual(['1', '2', '3']);
+    expect(xml).not.toContain('FN:');
+    expect(xml).toContain('联盟分化改变对冲成本');
+  });
+
+  it('缺少 bib_json 的同一库外文献再次引用时合并身份并改用短注', async () => {
+    const db = new MemoryD1().asD1();
+    const env = mockEnv(db);
+    const { project } = await seedReadyProject(db);
+    await addEvidence(
+      db,
+      project.id,
+      {
+        kind: 'external_literature',
+        section_key: 's2_theory',
+        claim_or_summary: '无结构化题录的库外专著首次引用',
+        source_citation: 'Evelyn Goh, Meeting the China Challenge, East-West Center, 2005, pp. 18-22.',
+      },
+      AI,
+    );
+    await addEvidence(
+      db,
+      project.id,
+      {
+        kind: 'external_literature',
+        section_key: 's3_conclusion',
+        claim_or_summary: '同一专著后页',
+        source_citation: 'Evelyn Goh, Meeting the China Challenge, East-West Center, 2005, p. 40.',
+      },
+      AI,
+    );
+
+    const s1 = await saveProjectArtifact(
+      db,
+      {
+        project_id: project.id,
+        kind: 'section_draft',
+        section_key: 's1_intro',
+        content_md:
+          '既有文献指出，“在大国战略竞争加剧的背景下，中等强国并非被动顺从单一强权，而是依托区域制度网络构建缓冲空间。”[[E1]] 制度缓冲仍待展开。',
+        content_json: { heading: '一、问题的提出' },
+      },
+      AI,
+    );
+    const s2 = await saveProjectArtifact(
+      db,
+      {
+        project_id: project.id,
+        kind: 'section_draft',
+        section_key: 's2_theory',
+        content_md: '当执政联盟内部产业偏好分化加剧时，政府需要维持精细的制度缓冲[[E2, E4]]。',
+        content_json: { heading: '二、理论机制：联盟分化与制度缓冲' },
+      },
+      AI,
+    );
+    const s3 = await saveProjectArtifact(
+      db,
+      {
+        project_id: project.id,
+        kind: 'section_draft',
+        section_key: 's3_conclusion',
+        content_md: '后文再次回到同一库外专著的后续页码[[E5]]，并收束到制度缓冲[[E2]]。',
+        content_json: { heading: '三、结论' },
+      },
+      AI,
+    );
+    await reviewProjectArtifact(db, s1.artifact.id, { decision: 'approve', note: 's1' }, AI);
+    await reviewProjectArtifact(db, s2.artifact.id, { decision: 'approve', note: 's2' }, AI);
+    await reviewProjectArtifact(db, s3.artifact.id, { decision: 'approve', note: 's3' }, AI);
+
+    const exp = await assembleManuscript(env, project.id, { citation_style: 'cssci_footnote', skip_gate_reason: '测试库外短注' }, AI);
+    const notes = exp.artifact.content_md.split('## 注释')[1] ?? '';
+    expect(notes).toContain('[^2]: 李明：《体系压力与联盟缓冲机制》，第31页；Evelyn Goh, Meeting the China Challenge, East-West Center, 2005, pp. 18-22。');
+    expect(notes).toContain('[^3]: Evelyn Goh, Meeting the China Challenge, East-West Center, 2005, p. 40。');
+    expect(notes.match(/Evelyn Goh, Meeting the China Challenge, East-West Center, 2005, pp\. 18-22/g)?.length).toBe(1);
   });
 });

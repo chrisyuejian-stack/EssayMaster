@@ -197,6 +197,21 @@ const INLINE_PATTERN = new RegExp(
   'g',
 );
 
+const FOOTNOTE_TOKEN_RE = new RegExp(`${INTERNAL_FN_TOKEN_PREFIX}(\\d+)${INTERNAL_FN_TOKEN_SUFFIX}`, 'g');
+
+/** 将加粗/斜体/代码片段中的内部脚注锚点拆出，避免 Word 丢失页下注引用。 */
+function pushStyledWithFootnotes(tokens: DocxInlineToken[], kind: 'bold' | 'italic' | 'code', raw: string): void {
+  FOOTNOTE_TOKEN_RE.lastIndex = 0;
+  let last = 0;
+  let m: RegExpExecArray | null;
+  while ((m = FOOTNOTE_TOKEN_RE.exec(raw)) !== null) {
+    if (m.index > last) tokens.push({ kind, text: raw.slice(last, m.index) });
+    tokens.push({ kind: 'footnote_ref', id: Number(m[1]) });
+    last = m.index + m[0]!.length;
+  }
+  if (last < raw.length) tokens.push({ kind, text: raw.slice(last) });
+}
+
 export function parseInlineTokens(line: string): DocxInlineToken[] {
   const tokens: DocxInlineToken[] = [];
   let last = 0;
@@ -209,11 +224,11 @@ export function parseInlineTokens(line: string): DocxInlineToken[] {
     if (m[2] !== undefined) {
       tokens.push({ kind: 'footnote_ref', id: Number(m[2]) });
     } else if (m[3] !== undefined) {
-      tokens.push({ kind: 'bold', text: m[3] });
+      pushStyledWithFootnotes(tokens, 'bold', m[3]);
     } else if (m[4] !== undefined) {
-      tokens.push({ kind: 'italic', text: m[4] });
+      pushStyledWithFootnotes(tokens, 'italic', m[4]);
     } else if (m[5] !== undefined) {
-      tokens.push({ kind: 'code', text: m[5] });
+      pushStyledWithFootnotes(tokens, 'code', m[5]);
     }
     last = m.index + m[0]!.length;
   }
