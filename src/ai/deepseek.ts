@@ -2,7 +2,7 @@ import { z } from 'zod';
 import type { Actor, Env } from '../env';
 import { FACETS, SECTION_TYPES } from '../shared/constants';
 import type { AnalysisInput, BibliographicPatch } from '../schemas';
-import { findJournalByName, listJournals } from '../db/journals';
+import { listJournals, resolveJournal } from '../db/journals';
 import { advanceStatus, getPaper, updatePaper, type PageRow } from '../db/papers';
 import { getAnalysis, upsertAnalysis } from '../db/reading';
 import { addPaperTags, createTerm, findTerm, listTerms } from '../db/taxonomy';
@@ -223,6 +223,8 @@ const aiMetaResponseSchema = z.object({
     .default([]),
   journal_id: z.string().trim().max(64).nullable().optional(),
   journal_hint: z.string().trim().max(200).nullable().optional(),
+  journal_name_en: z.string().trim().max(200).nullable().optional(),
+  journal_tier: z.enum(['CSSCI', 'CSSCI_EXT', 'SSCI', 'OTHER']).nullable().optional(),
   pub_year: z.number().int().min(1900).max(2100).nullable().optional(),
   volume: z.union([z.string(), z.number()]).nullable().optional(),
   issue: z.union([z.string(), z.number()]).nullable().optional(),
@@ -263,7 +265,9 @@ export async function extractMetaWithDeepSeek(env: Env, req: ExtractMetaRequest)
 3. **发表期刊（journal_id / journal_hint）——严禁张冠李戴**：
    - 只能根据**本文自身的页眉书眉**、首页致谢（如“感谢《世界经济与政治》匿名审稿专家”）、版权行或 DOI 期刊代码判断本文发表于哪本期刊。
    - **绝对禁止**把正文或脚注参考文献里引用的其他中英文期刊（例如注释里引用了 Security Studies 或 International Organization）误判为本文发表期刊！
-   - 在下方【预置期刊目录】中匹配对应的 id 填入 journal_id，并将期刊名填入 journal_hint；若本文发表期刊不在目录中，journal_id 填 null，并在 journal_hint 填入识别出的真实刊名（不带书名号）。
+   - 优先在下方【已登记期刊目录】中匹配对应的 id 填入 journal_id，并将规范刊名填入 journal_hint（不带书名号）。
+   - 若本文发表期刊不在目录中：journal_id 填 null，**仍必须**在 journal_hint 填入识别出的真实刊名。系统会自动登记新期刊，切勿因为目录中没有就省略刊名或填写“未知 / unknown / N/A”。
+   - 可同时给出 journal_name_en（英文刊名，无则 null）与 journal_tier（仅当能从版权/目录信息合理判断时填 CSSCI / CSSCI_EXT / SSCI / OTHER；不确定则填 OTHER 或省略）。
 4. **年、卷、期、页码与偏移（pub_year / volume / issue / page_start / page_end / printed_page_offset）**：
    - 优先从页眉（如“2025年第12期”“No. 12, 2025”）识别 pub_year 与 issue；若无页眉期号，可参考 DOI 编码中的年份与期号（网络首发无期号则 issue 为 null）。
    - printed_page_offset 定义为：\`正文印刷页码 - PDF页码\`（例如 PDF 第 1 页印刷页码为 78，则 printed_page_offset = 77，page_start = "78"）。
@@ -283,6 +287,8 @@ export async function extractMetaWithDeepSeek(env: Env, req: ExtractMetaRequest)
   "authors": [{ "name": "王婉潞", "affiliation": "南京大学国际关系学院助理研究员" }],
   "journal_id": "jn_zh_001",
   "journal_hint": "世界经济与政治",
+  "journal_name_en": "World Economics and Politics",
+  "journal_tier": "CSSCI",
   "pub_year": 2025,
   "volume": null,
   "issue": "12",
@@ -297,7 +303,7 @@ export async function extractMetaWithDeepSeek(env: Env, req: ExtractMetaRequest)
   "language": "zh"
 }
 
-### 【预置期刊目录】（格式：id | 刊名 | 语言 | 级别）
+### 【已登记期刊目录】（格式：id | 刊名 | 语言 | 级别；未列出的真实发表期刊仍须填写 journal_hint）
 ${journalTable}`;
 
   const pagesBlock = req.sample_pages
@@ -317,20 +323,21 @@ ${journalTable}`;
 
   const { data, usage } = await callDeepSeekJson(env, systemPrompt, userPrompt, aiMetaResponseSchema, { maxTokens: 16384 });
 
-  // 校验并对齐 journal_id
-  const validIds = new Set(journals.map((j) => j.id));
-  let journalId = data.journal_id && validIds.has(data.journal_id) ? data.journal_id : null;
-  let journalHint = data.journal_hint?.replace(/[《》]/g, '').trim() || null;
-  if (!journalId && journalHint) {
-    const found = await findJournalByName(env.DB, journalHint);
-    if (found) {
-      journalId = found.id;
-      journalHint = found.name_zh;
-    }
-  } else if (journalId) {
-    const j = journals.find((x) => x.id === journalId);
-    if (j) journalHint = j.name_zh;
-  }
+  const actor: Actor = { actor: 'ai', client: 'deepseek', model: `${usage.model}:max` };
+  const journalHintRaw = data.journal_hint?.replace(/[《》]/g, '').trim() || null;
+  const resolved = await resolveJournal(
+    env.DB,
+    {
+      journal_id: data.journal_id,
+      name: journalHintRaw,
+      name_en: data.journal_name_en,
+      language: data.language,
+      tier: data.journal_tier,
+    },
+    actor,
+  );
+  const journalId = resolved.journal?.id ?? null;
+  const journalHint = resolved.journal?.name_zh ?? journalHintRaw;
 
   return {
     meta: {
@@ -343,6 +350,8 @@ ${journalTable}`;
       })),
       journal_id: journalId,
       journal_hint: journalHint,
+      journal_name: resolved.journal?.name_zh ?? journalHint,
+      journal_created: resolved.created,
       pub_year: data.pub_year ?? null,
       volume: normOptStr(data.volume),
       issue: normOptStr(data.issue),
@@ -356,6 +365,9 @@ ${journalTable}`;
       abstract: normOptStr(data.abstract),
       language: data.language,
     },
+    journal_id: journalId,
+    journal_name: resolved.journal?.name_zh ?? journalHint,
+    journal_created: resolved.created,
     usage,
   };
 }
@@ -419,7 +431,14 @@ export async function fixPaperMetaWithDeepSeek(
 
   const actor: Actor = { actor: 'ai', client: 'deepseek', model: `${usage.model}:max` };
   const changed = await updatePaper(env.DB, paperId, patch, actor);
-  return { changed, meta, usage };
+  return {
+    changed,
+    meta,
+    journal_id: meta.journal_id,
+    journal_name: meta.journal_name,
+    journal_created: meta.journal_created,
+    usage,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -469,6 +488,10 @@ const aiTriageResponseSchema = z.object({
     )
     .max(3)
     .default([]),
+  journal_name: z.string().trim().max(200).nullable().optional(),
+  journal_name_en: z.string().trim().max(200).nullable().optional(),
+  journal_language: z.enum(['zh', 'en']).nullable().optional(),
+  journal_tier: z.enum(['CSSCI', 'CSSCI_EXT', 'SSCI', 'OTHER']).nullable().optional(),
 });
 
 export async function triagePaperWithDeepSeek(
@@ -492,10 +515,17 @@ export async function triagePaperWithDeepSeek(
   if (!pages.length) throw new DeepSeekError('该论文尚无分页文本', 400, 'no_pages');
 
   let metaFixed: string[] = [];
+  let journalCreatedFromMeta = false;
   if (opts.also_fix_meta) {
     const r = await fixPaperMetaWithDeepSeek(env, paperId);
     metaFixed = r.changed;
+    journalCreatedFromMeta = Boolean(r.journal_created);
   }
+
+  const journals = await listJournals(env.DB);
+  const journalTable = journals
+    .map((j) => `${j.id} | ${j.name_zh}${j.name_en ? ` (${j.name_en})` : ''} | ${j.language} | ${j.tier}`)
+    .join('\n');
 
   const terms = await listTerms(env.DB, { statuses: ['active', 'proposed'] });
   const activeByFacet = new Map<string, string[]>();
@@ -535,6 +565,10 @@ export async function triagePaperWithDeepSeek(
      - region（区域国别）、topic（议题）：若现有启用词表中有贴切词条则选。
 8. **proposed_terms（提议新增受控词条，最多 3 个）**：
    - 仅当现有词表确实缺失本文最核心的理论流派（paradigm）、区域国别（region）或核心研究议题（topic），且该词条具有跨文献复用价值（不要把仅此一篇自造的狭隘词组提议为通用词条）时，在 proposed_terms 中提议（附 1 句简明学术定义与别名）。已存在于启用或待审词表中的词条绝不重复提议。
+9. **发表期刊（journal_name / journal_name_en / journal_language / journal_tier）**：
+   - 根据页眉、版权行、DOI 或首页致谢判断**本文自身**的发表期刊，填写真实刊名（不带书名号）。严禁把参考文献中的其他期刊当作本文发表期刊。
+   - 若该刊已在下方【已登记期刊目录】中，沿用目录中的规范刊名；若不在目录中，仍填写真实刊名，系统将自动登记。无法判断时填 null，禁止填写“未知 / unknown / N/A”。
+   - journal_language 取 zh 或 en；journal_tier 仅在有把握时填 CSSCI / CSSCI_EXT / SSCI / OTHER。
 
 ### 输出 JSON 示例（严格遵循以下键名）
 {
@@ -559,8 +593,15 @@ export async function triagePaperWithDeepSeek(
   ],
   "proposed_terms": [
     { "facet": "topic", "name": "大国技术竞争", "description": "围绕关键新兴技术标准、供应链与创新主导权的国家间战略博弈", "aliases": ["科技竞争", "技术博弈"] }
-  ]
+  ],
+  "journal_name": "世界经济与政治",
+  "journal_name_en": "World Economics and Politics",
+  "journal_language": "zh",
+  "journal_tier": "CSSCI"
 }
+
+### 【已登记期刊目录】（未列出的真实发表期刊仍须填写 journal_name）
+${journalTable}
 
 ### 【启用受控词表】
 ${vocabBlock}`;
@@ -608,6 +649,29 @@ ${vocabBlock}`;
   };
 
   const actor: Actor = { actor: 'ai', client: 'deepseek', model: `${usage.model}:max` };
+
+  let journalCreated = journalCreatedFromMeta;
+  let journalId = refreshed.journal_id;
+  let journalName = refreshed.journal_name;
+  if (!journalId) {
+    const resolved = await resolveJournal(
+      env.DB,
+      {
+        name: data.journal_name,
+        name_en: data.journal_name_en,
+        language: data.journal_language ?? refreshed.language,
+        tier: data.journal_tier,
+      },
+      actor,
+    );
+    if (resolved.journal) {
+      journalId = resolved.journal.id;
+      journalName = resolved.journal.name_zh;
+      journalCreated = journalCreated || resolved.created;
+      await updatePaper(env.DB, paperId, { journal_id: journalId }, actor);
+    }
+  }
+
   await upsertAnalysis(env.DB, paperId, analysisInput, actor);
   await advanceStatus(env.DB, paperId, 'triaged', actor);
 
@@ -649,6 +713,9 @@ ${vocabBlock}`;
     meta_fixed: metaFixed,
     applied_tags: appliedTags,
     proposed_terms: createdProposals,
+    journal_id: journalId,
+    journal_name: journalName,
+    journal_created: journalCreated,
     usage,
   };
 }

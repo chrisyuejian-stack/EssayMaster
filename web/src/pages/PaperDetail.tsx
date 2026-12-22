@@ -168,6 +168,7 @@ function OverviewTab({ id, data, reload, onGoto }: { id: string; data: Dossier; 
   const aiStatus = useAsync(() => api.get<AiStatus>('/ai/status'), []);
   const [triaging, setTriaging] = useState(false);
   const [triageErr, setTriageErr] = useState<string | null>(null);
+  const [journalNote, setJournalNote] = useState<string | null>(null);
 
   const review = async (status: string) => {
     await api.post(`/papers/${id}/review`, { status });
@@ -178,8 +179,14 @@ function OverviewTab({ id, data, reload, onGoto }: { id: string; data: Dossier; 
     if (a?.review_status === 'approved' && !confirm('当前分拣结果已人工认可，确定让 DeepSeek 重新生成草稿覆盖吗？')) return;
     setTriaging(true);
     setTriageErr(null);
+    setJournalNote(null);
     try {
-      await api.post(`/papers/${id}/ai-triage`, { overwrite_approved: a?.review_status === 'approved' });
+      const r = await api.post<{ journal_created?: boolean; journal_name?: string | null }>(`/papers/${id}/ai-triage`, {
+        overwrite_approved: a?.review_status === 'approved',
+      });
+      if (r.journal_created && r.journal_name) {
+        setJournalNote(`已自动将新期刊「${r.journal_name}」录入期刊库。`);
+      }
       reload();
     } catch (e) {
       setTriageErr(e instanceof ApiError ? (e.body.error ?? e.message) : String(e));
@@ -212,6 +219,11 @@ function OverviewTab({ id, data, reload, onGoto }: { id: string; data: Dossier; 
         {triageErr && (
           <div class="error small" style={{ marginBottom: '8px' }}>
             {triageErr}
+          </div>
+        )}
+        {journalNote && (
+          <div class="notice small" style={{ marginBottom: '8px' }}>
+            {journalNote}
           </div>
         )}
         {triaging && (
@@ -1364,6 +1376,9 @@ function BibTab({ paper, reload }: { paper: Paper; reload: () => void }) {
         <label>期刊</label>
         <select value={f.journal_id} onChange={set('journal_id')}>
           <option value="">（未归属）</option>
+          {f.journal_id && !(journals.data ?? []).some((j) => j.id === f.journal_id) && (
+            <option value={f.journal_id}>{paper.journal_name || f.journal_id}</option>
+          )}
           {(journals.data ?? []).map((j) => (
             <option key={j.id} value={j.id}>
               {j.name_zh}
@@ -1408,6 +1423,7 @@ function BibTab({ paper, reload }: { paper: Paper; reload: () => void }) {
                   overwriteManual,
                   onStep: (s) => setMsg(s),
                 });
+                journals.reload();
                 setMsg(summarizeReextract(r, '重提取与题录修复完成'));
                 reload();
               } catch (e) {
@@ -1436,8 +1452,9 @@ function BibTab({ paper, reload }: { paper: Paper; reload: () => void }) {
                 setBusy(true);
                 setMsg('DeepSeek (v4-pro · max) 核对题录中…');
                 try {
-                  await api.post(`/papers/${paper.id}/ai-fix-meta`, {});
-                  setMsg('DeepSeek 题录修正完成');
+                  const r = await api.post<{ journal_created?: boolean; journal_name?: string | null }>(`/papers/${paper.id}/ai-fix-meta`, {});
+                  journals.reload();
+                  setMsg(r.journal_created && r.journal_name ? `DeepSeek 题录修正完成，已自动录入新期刊「${r.journal_name}」` : 'DeepSeek 题录修正完成');
                   reload();
                 } catch (e) {
                   setMsg(e instanceof ApiError ? `失败：${e.body.error}` : String(e));

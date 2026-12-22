@@ -21,6 +21,7 @@ import {
   getJournal,
   getJournalProfileBundle,
   listJournals,
+  resolveJournal,
   reviewJournalProfile,
   updateJournal,
   updateJournalProfileById,
@@ -198,14 +199,40 @@ api.get('/papers', async (c) => {
 
 api.get('/papers/check/:sha', async (c) => c.json({ existing: await findPaperBySha(c.env.DB, c.req.param('sha')) }));
 
+const paperJournalHintSchema = z.object({
+  journal_name: z.string().trim().max(200).nullable().optional(),
+  journal_name_en: z.string().trim().max(200).nullable().optional(),
+  journal_tier: z.enum(['CSSCI', 'CSSCI_EXT', 'SSCI', 'OTHER']).nullable().optional(),
+});
+
 api.post('/papers', async (c) => {
-  const body = await parseBody(c, createPaperSchema);
+  const body = await parseBody(c, createPaperSchema.extend(paperJournalHintSchema.shape));
   if (body instanceof Response) return body;
   const dup = await findPaperBySha(c.env.DB, body.sha256);
   if (dup) return bad(c, 'duplicate', 409, { existing: dup });
   if (body.file_size > MAX_PDF_BYTES) return bad(c, 'file_too_large', 413);
-  const id = await createPaper(c.env.DB, body, USER);
-  return c.json({ id });
+  const { journal_name, journal_name_en, journal_tier, ...paperInput } = body;
+  let journalCreated = false;
+  if (!paperInput.journal_id && (journal_name || journal_name_en)) {
+    const resolved = await resolveJournal(
+      c.env.DB,
+      {
+        name: journal_name,
+        name_en: journal_name_en,
+        language: paperInput.language ?? null,
+        tier: journal_tier,
+      },
+      USER,
+    );
+    paperInput.journal_id = resolved.journal?.id ?? null;
+    journalCreated = resolved.created;
+  }
+  const id = await createPaper(c.env.DB, paperInput, USER);
+  return c.json({
+    id,
+    journal_id: paperInput.journal_id ?? null,
+    journal_created: journalCreated,
+  });
 });
 
 api.put('/papers/:id/file', async (c) => {
@@ -267,12 +294,38 @@ api.get('/papers/:id', async (c) => {
 api.patch('/papers/:id', async (c) => {
   const id = c.req.param('id');
   if (!(await getPaper(c.env.DB, id))) return bad(c, 'not_found', 404);
-  const body = await parseBody(c, bibliographicPatchSchema.extend({ status: z.enum(PAPER_STATUSES).optional() }));
+  const body = await parseBody(
+    c,
+    bibliographicPatchSchema.extend({ status: z.enum(PAPER_STATUSES).optional() }).extend(paperJournalHintSchema.shape),
+  );
   if (body instanceof Response) return body;
-  const { status, ...patch } = body;
+  const { status, journal_name, journal_name_en, journal_tier, ...patch } = body;
+  let journalCreated = false;
+  if (!patch.journal_id && (journal_name || journal_name_en)) {
+    const resolved = await resolveJournal(
+      c.env.DB,
+      {
+        name: journal_name,
+        name_en: journal_name_en,
+        language: patch.language ?? null,
+        tier: journal_tier,
+      },
+      USER,
+    );
+    if (resolved.journal) {
+      patch.journal_id = resolved.journal.id;
+      journalCreated = resolved.created;
+    }
+  }
   await updatePaper(c.env.DB, id, patch, USER);
   if (status) await advanceStatus(c.env.DB, id, status, USER, { force: true });
-  return c.json({ ok: true });
+  const paper = await getPaper(c.env.DB, id);
+  return c.json({
+    ok: true,
+    journal_id: paper?.journal_id ?? patch.journal_id ?? null,
+    journal_name: paper?.journal_name ?? null,
+    journal_created: journalCreated,
+  });
 });
 
 api.delete('/papers/:id', async (c) => {
