@@ -82,7 +82,8 @@ import {
   getDeepSeekStatus,
   triagePaperWithDeepSeek,
 } from '../ai/deepseek';
-import { MAX_PDF_BYTES, PAPER_STATUSES, REVIEW_STATUSES, SECTION_TYPES } from '../shared/constants';
+import { getArtifact, getProjectState, listWritingProjects, reviewProjectArtifact, updateWritingProject } from '../db/projects';
+import { MAX_PDF_BYTES, PAPER_STATUSES, PROJECT_STATUSES, REVIEW_STATUSES, SECTION_TYPES } from '../shared/constants';
 
 type AppEnv = { Bindings: Env };
 const USER: Actor = { actor: 'user', client: 'web' };
@@ -638,6 +639,52 @@ api.patch('/taxonomy/:id', async (c) => {
   if (!(await getTerm(c.env.DB, c.req.param('id')))) return bad(c, 'not_found', 404);
   await updateTerm(c.env.DB, c.req.param('id'), body, USER);
   return c.json({ ok: true });
+});
+
+// ---------------------------------------------------------------------------
+// P4 写作项目（论文产线）
+// ---------------------------------------------------------------------------
+
+api.get('/projects', async (c) => {
+  const status = c.req.query('status');
+  const parsed = z.enum(PROJECT_STATUSES).optional().safeParse(status || undefined);
+  if (!parsed.success) return bad(c, 'invalid_status');
+  return c.json(await listWritingProjects(c.env.DB, { status: parsed.data }));
+});
+
+api.get('/projects/:id', async (c) => {
+  const st = await getProjectState(c.env.DB, c.req.param('id'));
+  return st ? c.json(st) : bad(c, 'not_found', 404);
+});
+
+api.patch('/projects/:id', async (c) => {
+  const body = await parseBody(
+    c,
+    z.object({ title: z.string().trim().min(1).max(120).optional(), status: z.enum(PROJECT_STATUSES).optional() }),
+  );
+  if (body instanceof Response) return body;
+  return c.json({ ok: true, project: await updateWritingProject(c.env.DB, c.req.param('id'), body, USER) });
+});
+
+api.get('/projects/:id/artifacts/:artifactId', async (c) => {
+  const art = await getArtifact(c.env.DB, c.req.param('artifactId'));
+  return art && art.project_id === c.req.param('id') ? c.json(art) : bad(c, 'not_found', 404);
+});
+
+api.post('/projects/:id/artifacts/:artifactId/review', async (c) => {
+  const body = await parseBody(
+    c,
+    z.object({
+      decision: z.enum(['approve', 'reject']),
+      note: z.string().trim().max(4000).optional(),
+      overwrite_approved: z.boolean().optional(),
+    }),
+  );
+  if (body instanceof Response) return body;
+  const art = await getArtifact(c.env.DB, c.req.param('artifactId'));
+  if (!art || art.project_id !== c.req.param('id')) return bad(c, 'not_found', 404);
+  const res = await reviewProjectArtifact(c.env.DB, art.id, body, USER);
+  return c.json({ ok: true, artifact: res.artifact, project_stage: res.project_stage });
 });
 
 // ---------------------------------------------------------------------------

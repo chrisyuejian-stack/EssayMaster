@@ -219,3 +219,168 @@ export const journalProfilePayloadSchema = z.object({
 });
 export type JournalProfilePayload = z.infer<typeof journalProfilePayloadSchema>;
 
+
+// ---------------------------------------------------------------------------
+// P4：论文产线阶段产物（content_json 结构校验；允许附加字段）
+// ---------------------------------------------------------------------------
+
+const idList = z.array(z.string().trim().min(1).max(64)).max(60).default([]);
+const strList = (maxItems: number, maxLen = 1000) => z.array(z.string().trim().min(1).max(maxLen)).max(maxItems);
+
+export const projectPreferencesSchema = z
+  .object({
+    paradigm_preference: z.string().trim().max(500).optional().describe('理论流派偏好或拟对话流派'),
+    method_preference: z.string().trim().max(500).optional().describe('研究方法偏好（过程追踪、比较案例、定量等）'),
+    region_focus: z.string().trim().max(500).optional().describe('区域国别聚焦'),
+    word_target: z.number().int().min(3000).max(60000).optional().describe('目标篇幅（字）'),
+    deadline: z.string().trim().max(40).optional().describe('计划截稿日期'),
+    avoid: z.string().trim().max(2000).optional().describe('明确不想做的方向或写法'),
+    user_materials: z.string().trim().max(4000).optional().describe('Jasmine 已掌握或可提供的外部数据/材料'),
+  })
+  .loose();
+export type ProjectPreferences = z.infer<typeof projectPreferencesSchema>;
+
+export const briefContentSchema = z
+  .object({
+    direction: z.string().trim().min(2).max(2000).describe('一句话选题大方向（尽量保留 Jasmine 原话）'),
+    target_journals: z.array(z.string().trim().min(1).max(200)).min(1).max(3).describe('目标期刊名称，首项为主投'),
+    preferences: projectPreferencesSchema.optional(),
+    user_quote: z.string().trim().max(4000).optional().describe('Jasmine 立项时的原话'),
+  })
+  .loose();
+
+export const causalChainSchema = z
+  .object({
+    x: z.string().trim().min(1).max(1000).describe('解释变量 / 外生条件'),
+    mechanisms: strList(8).min(1).describe('中介传导步骤 M1 → M2 …'),
+    y: z.string().trim().min(1).max(1000).describe('被解释结果'),
+  })
+  .loose();
+
+const noveltyBriefSchema = z
+  .object({
+    closest_paper_ids: idList.describe('查新返回的最相近库内论文 ID'),
+    closest_radar_titles: strList(6, 500).optional(),
+    difference: z.string().trim().min(1).max(2000).describe('与最近文献的实质区别'),
+    verdict: z.string().trim().max(40).optional(),
+  })
+  .loose();
+
+export const topicCandidateSchema = z
+  .object({
+    code: z.string().trim().min(1).max(10).describe('候选编号，如 T1'),
+    title: z.string().trim().min(2).max(300),
+    puzzle: z.string().trim().min(10).max(3000).describe('经验困惑 / 理论反常'),
+    causal_chain: causalChainSchema,
+    gap_signal_refs: strList(8, 200).default([]).describe('依托的缺口信号（如 G1 机制冲突 #2）'),
+    advances_paper_ids: idList.describe('该选题直接对话或推进的库内论文 ID'),
+    journal_fit: z.string().trim().min(1).max(2000).describe('与目标期刊档案/语料分布的契合说明'),
+    data_needs: z.string().trim().min(1).max(2000).describe('所需数据与材料，标明库内可得 / 需外部提供'),
+    feasibility: z.string().trim().min(1).max(1000),
+    risks: z.string().trim().min(1).max(2000),
+    novelty: noveltyBriefSchema.optional(),
+  })
+  .loose();
+
+export const topicCandidatesContentSchema = z
+  .object({
+    candidates: z.array(topicCandidateSchema).min(3).max(10),
+    recommendation: z.string().trim().max(2000).optional(),
+  })
+  .loose();
+
+export const topicCardContentSchema = z
+  .object({
+    chosen_candidate_code: z.string().trim().max(10).optional(),
+    title: z.string().trim().min(2).max(300),
+    research_question: z.string().trim().min(5).max(2000),
+    puzzle: z.string().trim().min(10).max(3000),
+    causal_chain: causalChainSchema,
+    contribution: z.string().trim().min(5).max(3000),
+    advances_paper_ids: idList,
+    target_journal: z.string().trim().min(1).max(200),
+    novelty: noveltyBriefSchema,
+    data_plan: z.string().trim().min(1).max(3000),
+    risks: z.string().trim().max(2000).optional(),
+    user_quote: z.string().trim().max(4000).optional().describe('Jasmine 选题时的原话'),
+  })
+  .loose();
+
+export const argumentContentSchema = z
+  .object({
+    research_question: z.string().trim().min(5).max(2000),
+    core_argument: z.string().trim().min(10).max(4000),
+    mechanism: z
+      .array(
+        z
+          .object({
+            step: z.string().trim().min(1).max(300),
+            description: z.string().trim().min(1).max(3000),
+            observable_implications: strList(8).min(1).describe('若机制成立应观察到的经验痕迹'),
+          })
+          .loose(),
+      )
+      .min(1)
+      .max(8),
+    competing_explanations: z
+      .array(
+        z
+          .object({
+            explanation: z.string().trim().min(1).max(1000),
+            proponents_paper_ids: idList.optional(),
+            how_ruled_out: z.string().trim().min(10).max(3000).describe('排他检验逻辑：何种证据出现即可否定该解释'),
+            evidence_needed: z.string().trim().max(2000).optional(),
+          })
+          .loose(),
+      )
+      .min(2)
+      .max(4),
+    scope_conditions: strList(10).min(1),
+    case_selection: z
+      .object({
+        cases: strList(10, 300).min(1),
+        logic: z.string().trim().min(10).max(3000).describe('案例选择逻辑（最大相似/最大差异、关键案例、偏离案例等）'),
+      })
+      .loose(),
+    contributions: strList(6).min(1),
+  })
+  .loose();
+
+export const outlineSectionSchema = z
+  .object({
+    section_key: z
+      .string()
+      .trim()
+      .regex(/^[a-z0-9_-]{1,40}$/)
+      .describe('节点键（小写字母/数字/下划线），后续 section_draft 以此挂接，如 s1_intro'),
+    heading: z.string().trim().min(1).max(200).describe('拟用标题，如“一、问题的提出”'),
+    section_type: z.enum(SECTION_TYPES),
+    purpose: z.string().trim().min(1).max(2000).describe('本节在论证中承担的功能'),
+    moves: strList(12, 200).min(1).describe('修辞动作序列（尽量使用受控词表 rhetorical_move 词条名）'),
+    word_budget: z.number().int().min(100).max(30000),
+    evidence_slots: strList(20).default([]).describe('需要的经验证据/数据槽位'),
+    citation_slots: strList(20).default([]).describe('需要的文献引证槽位（可写库内 paper_id 或待查文献）'),
+  })
+  .loose();
+
+export const outlineContentSchema = z
+  .object({
+    target_journal: z.string().trim().min(1).max(200),
+    title: z.string().trim().max(300).optional(),
+    total_word_budget: z.number().int().min(1000).max(80000),
+    sections: z.array(outlineSectionSchema).min(3).max(20),
+    style_notes: z.string().trim().max(4000).optional().describe('对齐期刊档案的结构/语域要点'),
+  })
+  .loose();
+
+/** landscape 通常由 build_topic_landscape 生成，仅要求为对象。 */
+export const landscapeContentSchema = z.object({}).loose();
+
+export const ARTIFACT_CONTENT_SCHEMAS = {
+  brief: briefContentSchema,
+  landscape: landscapeContentSchema,
+  topic_candidates: topicCandidatesContentSchema,
+  topic_card: topicCardContentSchema,
+  argument: argumentContentSchema,
+  outline: outlineContentSchema,
+} as const;

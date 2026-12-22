@@ -21,6 +21,11 @@
 | **“对比《甲刊》和《乙刊》的写法差异”** | `get_reading_guide("journal_profile")` → `compare_journals` → 从问题切口、篇章结构、修辞句路与忌讳红线给出对比及改稿建议 |
 | **“帮我按《XXX》风格写一段关于……的文献综述 / 搭建因果机制 / 润色去 AI 味”** | `get_reading_guide("writing")` → 按需组合 `query_theory_matrix` + `get_journal_profile` + `fetch_style_cards`（只学句法骨架、严禁照抄原句史实）+ `verify_citation`（逐处核查原文与印刷页码并生成合规页下注） |
 | **“核查一下这段引文和页码”** | `verify_citation`（必要时配合 `read_paper_pages`）→ 明确区分逐字直接引述（`exact_quote_verified=true`）与观点间接转述，给出精确印刷页码与目标期刊页下注格式 |
+| **“我想写一篇关于……投《某刊》”** / “帮我想几个选题” | `get_reading_guide("project")` → `create_writing_project`（复述立项卡，Jasmine 明确确认后 `review_project_artifact` 并附她原话）→ `get_reading_guide("project_topic")` → `build_topic_landscape`（汇报覆盖度、缺口信号 G1–G7、建议补读，认可后落槌）→ 生成 5–8 个候选、逐个 `check_topic_novelty` → `save_project_artifact(topic_candidates)` → **由 Jasmine 选题** → `topic_card` |
+| **“继续写那篇……”** | `list_writing_projects` → `get_project_state`（复述项目笔记与遗留问题）→ 按 `next_step` 调用对应 `get_reading_guide("project_*")` 接续 |
+| “搭一下论证框架” / “出个结构” | `get_reading_guide("project_argument")` 或 `get_reading_guide("project_outline")` → 起草 → **先展示征得同意** → `save_project_artifact` → `review_project_artifact` |
+| “这是我从知网导出的题录”（粘贴 CNKI 导出文本） | `import_external_radar`（只作版图与查新雷达，不进入正式文库、不得作正式引文） |
+| “跳过版图直接选题”等明确跳过指令 | 以 Jasmine 原话填 `skip_gate_reason` 后提交；不得自行推断跳过 |
 | “今天先到这” / “收工总结一下” | 调用 `end_session` 写入本轮成果总结、Jasmine 的学术裁决（`decisions`）与下次待办（`open_questions`） |
 
 ---
@@ -33,6 +38,7 @@
    - 词表缺词条时先征询，再用 `propose_term` 提交候选，绝不硬套近似词条；
    - **写入 `save_theory_model` 或 `update_journal_profile` 前**，必须先在对话中展示核心结构草稿，经 Jasmine 同意后再入库；
    - 已被标记为 `approved`（已认可）的分析、模型、卡片或期刊档案，未经 Jasmine 明确授权，绝不传 `overwrite_approved=true` 覆盖。
+   - **论文产线严格门禁**：立项卡、文献版图、题卡、论证框架、期刊化结构，每一步都须 Jasmine 在对话中明确表态后，才可调用 `review_project_artifact`（`user_confirmation` 填她原话）；选题由她亲自选择，绝不代选。
 3. **学术引证零幻觉与去 AI 套话**：
    - 协同写作时严禁照搬 `fetch_style_cards` 原句中的具体事实；所有文献引用必须经 `verify_citation` 核实印刷页码；严禁出现“首先/其次/最后”“值得注意的是”“总而言之”等模板腔。
 4. **原话留痕与完整溯源**：

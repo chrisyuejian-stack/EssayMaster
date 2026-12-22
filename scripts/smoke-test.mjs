@@ -240,11 +240,15 @@ const tok = (await api('POST', '/api/tokens', { name: 'smoke' })).json;
 check(tok.token?.startsWith('em_'), '创建静态令牌');
 const list = await mcp(tok.token, 'tools/list', {});
 const names = (list.json.result?.tools ?? []).map((t) => t.name);
-check(names.length === 26, `tools/list（${names.length}）: ${names.join(', ')}`, list.json);
+check(
+  names.length === 35 && ['create_writing_project', 'get_project_state', 'build_topic_landscape', 'check_topic_novelty', 'import_external_radar', 'save_project_artifact', 'review_project_artifact'].every((n) => names.includes(n)),
+  `tools/list（${names.length}）: ${names.join(', ')}`,
+  list.json,
+);
 const promptList = await mcp(tok.token, 'prompts/list', {});
 const promptNames = (promptList.json.result?.prompts ?? []).map((p) => p.name);
 check(
-  promptNames.length === 3 && promptNames.includes('literature-dialogue') && promptNames.includes('de-ai-polisher'),
+  promptNames.length === 5 && ['literature-dialogue', 'de-ai-polisher', 'topic-ideation', 'structure-planner'].every((n) => promptNames.includes(n)),
   `prompts/list（${promptNames.length}）: ${promptNames.join(', ')}`,
   promptList.json,
 );
@@ -498,6 +502,54 @@ const blockedTm = await call(tok.token, 'save_theory_model', {
   label: '篡改已认可模型',
 });
 check(blockedTm.json.result?.isError, '已认可的理论模型不被静默覆盖');
+
+console.log('— P4-A 论文产线（立项 → 版图 → 查新）');
+const cwp = toolJson(
+  await call(tok.token, 'create_writing_project', {
+    direction: '中等强国战略对冲的国内政治根源',
+    target_journals: ['世界经济与政治'],
+    user_quote: '冒烟测试：我想写中等强国战略对冲',
+    model: 'smoke-model',
+    session_id: ss.session_id,
+  }),
+);
+const wpId = cwp.project?.id;
+check(wpId?.startsWith('wp') && cwp.brief?.status === 'draft', 'create_writing_project（立项卡 v1 草稿）', cwp);
+const lockedLand = await call(tok.token, 'build_topic_landscape', { project_id: wpId, keywords: ['战略对冲'], model: 'smoke-model' });
+check(lockedLand.json.result?.isError, '严格门禁：立项卡未认可时版图被锁', lockedLand.json);
+const apvBrief = toolJson(
+  await call(tok.token, 'review_project_artifact', {
+    artifact_id: cwp.brief?.id,
+    decision: 'approve',
+    user_confirmation: '可以，就按这个方向',
+    model: 'smoke-model',
+    session_id: ss.session_id,
+  }),
+);
+check(apvBrief.artifact?.status === 'approved' || apvBrief.status === 'approved', 'review_project_artifact 认可立项卡', apvBrief);
+const land = toolJson(
+  await call(tok.token, 'build_topic_landscape', { project_id: wpId, keywords: ['战略对冲', '中等强国', '国内动员'], model: 'smoke-model', session_id: ss.session_id }),
+);
+check(land.artifact_id && land.landscape?.gap_signals?.length === 7, 'build_topic_landscape（七类缺口信号 + 版图草稿）', land);
+const radarText = `RT Journal Article\nT1 中等强国对冲战略的国内政治逻辑${sha.slice(0, 6)}\nA1 张三\nJF 外交评论\nYR 2023\nK1 中等强国;对冲\n\nRT Journal Article\nT1 东南亚国家的大国平衡外交${sha.slice(0, 6)}\nA1 李四\nJF 国际政治科学\nYR 2022\n`;
+const rad = toolJson(await call(tok.token, 'import_external_radar', { text: radarText, project_id: wpId, model: 'smoke-model' }));
+check(rad.inserted === 2 && rad.format_detected === 'refworks', 'import_external_radar（RefWorks 识别 + 入雷达）', rad);
+const nov = toolJson(
+  await call(tok.token, 'check_topic_novelty', {
+    title: '中等强国对冲战略的国内政治逻辑',
+    puzzle: '为什么体系压力相近的中等强国对冲强度不同？',
+    keywords: ['中等强国', '对冲'],
+    project_id: wpId,
+  }),
+);
+check(nov.verdict && nov.closest_radar?.[0]?.similarity > 0, `check_topic_novelty（${nov.verdict_label}）`, nov);
+const pst = toolJson(await call(tok.token, 'get_project_state', { project_id: wpId }));
+check(pst.next_step && pst.radar_item_count === 2, 'get_project_state（next_step + 雷达计数）', pst);
+const pGuide = await call(tok.token, 'get_reading_guide', { stage: 'project' });
+check(pGuide.json.result?.content?.[0]?.text?.includes('门禁'), 'get_reading_guide("project")');
+const restProj = await api('GET', `/api/projects/${wpId}`);
+check(restProj.status === 200 && restProj.json?.project?.id === wpId, 'REST GET /api/projects/:id', restProj.json);
+check((await api('PATCH', `/api/projects/${wpId}`, { status: 'archived' })).status === 200, 'REST PATCH 归档冒烟项目');
 
 const es = toolJson(await call(tok.token, 'end_session', { session_id: ss.session_id, summary: '测试完成', open_questions: '下一步读第二批论文' }));
 check(es.ended, 'end_session');

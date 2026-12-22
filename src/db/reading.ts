@@ -120,21 +120,29 @@ export interface NoteRow {
 
 export async function addNote(
   db: D1Database,
-  p: { target_type: NoteTarget; target_id?: string | null; author: 'user' | 'ai'; kind: NoteKind; content: string; session_id?: string | null },
+  p: {
+    target_type: NoteTarget;
+    target_id?: string | null;
+    author: 'user' | 'ai';
+    kind: NoteKind;
+    content: string;
+    session_id?: string | null;
+    project_id?: string | null;
+  },
   actor: Actor,
 ): Promise<string> {
   const id = newId('nt');
   await db.batch([
     db
       .prepare(
-        `INSERT INTO notes (id, target_type, target_id, author, kind, content, session_id, client, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO notes (id, target_type, target_id, author, kind, content, session_id, client, created_at, project_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
-      .bind(id, p.target_type, p.target_id ?? null, p.author, p.kind, p.content, p.session_id ?? null, actor.client, nowIso()),
+      .bind(id, p.target_type, p.target_id ?? null, p.author, p.kind, p.content, p.session_id ?? null, actor.client, nowIso(), p.project_id ?? null),
     activityStmt(db, actor, {
       action: 'note',
-      entity_type: p.target_type,
-      entity_id: p.target_id ?? null,
+      entity_type: p.project_id && p.target_type === 'general' ? 'writing_project' : p.target_type,
+      entity_id: p.project_id && p.target_type === 'general' ? p.project_id : (p.target_id ?? null),
       summary: `[${p.author}/${p.kind}] ${p.content}`,
     }),
   ]);
@@ -184,14 +192,20 @@ export interface SessionRow {
 type RawSession = Omit<SessionRow, 'paper_ids'> & { paper_ids: string };
 const toSession = (r: RawSession): SessionRow => ({ ...r, paper_ids: parseJson(r.paper_ids, []) });
 
-export async function startSession(db: D1Database, goal: string | null, paperIds: string[], actor: Actor): Promise<string> {
+export async function startSession(
+  db: D1Database,
+  goal: string | null,
+  paperIds: string[],
+  actor: Actor,
+  projectId: string | null = null,
+): Promise<string> {
   const id = newId('ss');
   await db.batch([
     db
       .prepare(
-        'INSERT INTO reading_sessions (id, client, model, goal, started_at, paper_ids) VALUES (?, ?, ?, ?, ?, ?)',
+        'INSERT INTO reading_sessions (id, client, model, goal, started_at, paper_ids, project_id) VALUES (?, ?, ?, ?, ?, ?, ?)',
       )
-      .bind(id, actor.client, actor.model ?? null, goal, nowIso(), JSON.stringify(paperIds)),
+      .bind(id, actor.client, actor.model ?? null, goal, nowIso(), JSON.stringify(paperIds), projectId),
     activityStmt(db, actor, { action: 'start', entity_type: 'session', entity_id: id, summary: goal ?? '' }),
   ]);
   return id;

@@ -83,6 +83,85 @@ export type PageQuality = (typeof PAGE_QUALITIES)[number];
 export const TEXT_SOURCES = ['pdfjs', 'ocr', 'manual'] as const;
 export type TextSource = (typeof TEXT_SOURCES)[number];
 
+// ---------------------------------------------------------------------------
+// P4 论文产线
+// ---------------------------------------------------------------------------
+
+export const PROJECT_STAGES = ['brief', 'landscape', 'topic', 'argument', 'outline', 'evidence', 'drafting', 'review', 'export'] as const;
+export type ProjectStage = (typeof PROJECT_STAGES)[number];
+export const PROJECT_STAGE_LABELS: Record<ProjectStage, string> = {
+  brief: 'S0 立项',
+  landscape: 'S1 文献版图',
+  topic: 'S2 选题',
+  argument: 'S3 论证框架',
+  outline: 'S4 期刊化结构',
+  evidence: 'S5 证据台账',
+  drafting: 'S6 分节成文',
+  review: 'S7 统稿与模拟审',
+  export: 'S8 导出',
+};
+
+export const PROJECT_STATUSES = ['active', 'paused', 'done', 'archived'] as const;
+export type ProjectStatus = (typeof PROJECT_STATUSES)[number];
+
+export const ARTIFACT_KINDS = [
+  'brief',
+  'landscape',
+  'topic_candidates',
+  'topic_card',
+  'argument',
+  'outline',
+  'section_draft',
+  'review_report',
+  'manuscript',
+] as const;
+export type ArtifactKind = (typeof ARTIFACT_KINDS)[number];
+/** P4-A 已开放写入的产物类型。 */
+export const P4A_ARTIFACT_KINDS = ['brief', 'landscape', 'topic_candidates', 'topic_card', 'argument', 'outline'] as const;
+export type P4AArtifactKind = (typeof P4A_ARTIFACT_KINDS)[number];
+export const ARTIFACT_KIND_LABELS: Record<ArtifactKind, string> = {
+  brief: '立项卡',
+  landscape: '文献版图',
+  topic_candidates: '候选选题',
+  topic_card: '选定题卡',
+  argument: '论证框架',
+  outline: '期刊化结构',
+  section_draft: '分节草稿',
+  review_report: '统稿审查报告',
+  manuscript: '成稿',
+};
+/** 产物所属阶段。 */
+export const ARTIFACT_STAGE: Record<ArtifactKind, ProjectStage> = {
+  brief: 'brief',
+  landscape: 'landscape',
+  topic_candidates: 'topic',
+  topic_card: 'topic',
+  argument: 'argument',
+  outline: 'outline',
+  section_draft: 'drafting',
+  review_report: 'review',
+  manuscript: 'export',
+};
+
+export const ARTIFACT_STATUSES = ['draft', 'approved', 'rejected', 'superseded'] as const;
+export type ArtifactStatus = (typeof ARTIFACT_STATUSES)[number];
+export const ARTIFACT_STATUS_LABELS: Record<ArtifactStatus, string> = {
+  draft: '草稿',
+  approved: '已认可',
+  rejected: '已驳回',
+  superseded: '已被新版取代',
+};
+
+/** 严格门禁：写入某类产物前，前置产物须达到的状态（exists = 存在未驳回版本即可）。 */
+export const ARTIFACT_GATES: Partial<Record<ArtifactKind, { kind: ArtifactKind; need: 'approved' | 'exists' }>> = {
+  landscape: { kind: 'brief', need: 'approved' },
+  topic_candidates: { kind: 'landscape', need: 'approved' },
+  topic_card: { kind: 'topic_candidates', need: 'exists' },
+  argument: { kind: 'topic_card', need: 'approved' },
+  outline: { kind: 'argument', need: 'approved' },
+  section_draft: { kind: 'outline', need: 'approved' },
+};
+
 /** 单次 read_paper_pages 的最大页数，避免撑爆客户端上下文。 */
 export const MAX_PAGES_PER_READ = 10;
 /** 上传 PDF 大小上限（Workers 请求体上限 100 MB，留余量）。 */

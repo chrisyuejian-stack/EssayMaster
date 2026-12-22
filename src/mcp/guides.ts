@@ -4,8 +4,23 @@ import theoryGuide from '../../guides/20-theory.md';
 import styleGuide from '../../guides/30-style-cards.md';
 import journalProfileGuide from '../../guides/40-journal-profile.md';
 import writingGuide from '../../guides/50-writing-support.md';
+import projectGuide from '../../guides/60-project-pipeline.md';
+import projectTopicGuide from '../../guides/61-project-landscape-topic.md';
+import projectArgumentGuide from '../../guides/62-project-argument.md';
+import projectOutlineGuide from '../../guides/63-project-outline.md';
 
-export const GUIDE_STAGES = ['overview', 'triage', 'theory', 'style', 'journal_profile', 'writing'] as const;
+export const GUIDE_STAGES = [
+  'overview',
+  'triage',
+  'theory',
+  'style',
+  'journal_profile',
+  'writing',
+  'project',
+  'project_topic',
+  'project_argument',
+  'project_outline',
+] as const;
 export type GuideStage = (typeof GUIDE_STAGES)[number];
 
 export const GUIDES: Record<GuideStage, string> = {
@@ -15,4 +30,8 @@ export const GUIDES: Record<GuideStage, string> = {
   style: styleGuide,
   journal_profile: journalProfileGuide,
   writing: writingGuide,
+  project: projectGuide,
+  project_topic: projectTopicGuide,
+  project_argument: projectArgumentGuide,
+  project_outline: projectOutlineGuide,
 };

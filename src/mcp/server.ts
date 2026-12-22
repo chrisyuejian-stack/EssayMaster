@@ -55,10 +55,26 @@ import {
   analysisSchema,
   bibliographicPatchSchema,
   journalProfilePayloadSchema,
+  projectPreferencesSchema,
   styleCardPayloadSchema,
   theoryModelPayloadSchema,
 } from '../schemas';
 import {
+  createWritingProject,
+  getArtifact,
+  getArtifactByVersion,
+  getEffectiveArtifact,
+  getProjectState,
+  getWritingProject,
+  listWritingProjects,
+  reviewProjectArtifact,
+  saveProjectArtifact,
+} from '../db/projects';
+import { buildTopicLandscape, checkTopicNovelty, importExternalRadar, renderLandscapeMd } from '../db/landscape';
+import { RADAR_FORMATS } from '../domain/radar';
+import {
+  ARTIFACT_KIND_LABELS,
+  ARTIFACT_KINDS,
   FACETS,
   FACET_LABELS,
   JOURNAL_GROUPS,
@@ -66,15 +82,17 @@ import {
   MAX_PAGES_PER_READ,
   NOTE_KINDS,
   NOTE_TARGETS,
+  P4A_ARTIFACT_KINDS,
   PAPER_STATUSES,
   PAPER_STATUS_LABELS,
+  PROJECT_STATUSES,
   REVIEW_STATUSES,
   SECTION_TYPES,
 } from '../shared/constants';
 import type { PaperStatus } from '../shared/constants';
 import { GUIDE_STAGES, GUIDES } from './guides';
 
-export const SERVER_VERSION = '0.3.0';
+export const SERVER_VERSION = '0.4.0';
 
 const INSTRUCTIONS = `EssayMaster：管理员兼研究者 Jasmine 的国际关系（中文 CSSCI / 英文 SSCI）论文资料库、深度解构与协同写作引擎。
 【自然语言指令路由】用户（Jasmine）只会用简短日常自然语言下达指令（如“开始精读新上传的论文”“归纳《世界经济与政治》风格档案”“对比《世界经济与政治》和《外交评论》”“帮我按《外交评论》风格写一段文献综述”“核查这段引文页码”），无需用户输入工具名或流程细节。你必须自动识别意图，并在进入任一环节前主动调用 get_reading_guide(stage) 拉取内部规范执行：
@@ -84,7 +102,9 @@ const INSTRUCTIONS = `EssayMaster：管理员兼研究者 Jasmine 的国际关�
 - 阶段 3 去事实化文法卡片 → 必先调 get_reading_guide("style")，跨模块精选 12–20 张卡片（original_excerpt 须与原文连续逐字一致，abstract_skeleton 须剥离专名/年份并使用 [语义占位符]），调用 save_style_cards 并修正任何失败或 warnings 项；
 - 阶段 4 期刊风格归纳与跨刊对比 → 必先调 get_reading_guide("journal_profile")，配合 get_journal_profile / compare_journals，先向用户展示草稿征得同意后再调 update_journal_profile；
 - 阶段 5 协同写作与去 AI 润色 → 必先调 get_reading_guide("writing")，组合 query_theory_matrix + get_journal_profile + fetch_style_cards（只学句法骨架、严禁照搬原句史实）+ verify_citation（逐处核查原文与印刷页码并生成合规页下注）；
-- 随时用 add_note(author="user") 原话记录 Jasmine 的学术判断与偏好；所有写入均填真实 client、model 与 session_id；绝不擅自覆盖 approved 内容；收工时调用 end_session。`;
+- 论文产线（“我想写一篇关于……投《某刊》”“帮我想几个选题”）→ 必先调 get_reading_guide("project")，create_writing_project 生成立项卡 → 确认后 get_reading_guide("project_topic") + build_topic_landscape → 候选选题逐个 check_topic_novelty → save_project_artifact(topic_candidates)，由 Jasmine 选题；之后 get_reading_guide("project_argument") 搭论证框架、get_reading_guide("project_outline") 出期刊化结构。严格门禁：每阶段产物须经 Jasmine 明确认可（review_project_artifact，附她原话）才能进入下一阶段；
+- “继续写那篇……” → list_writing_projects 定位 → get_project_state，按 next_step 接续；Jasmine 粘贴 CNKI 导出题录 → import_external_radar（只作雷达，不入正式文库）；
+- 随时用 add_note(author="user") 原话记录 Jasmine 的学术判断与偏好（项目相关的传 project_id）；所有写入均填真实 client、model 与 session_id；绝不擅自覆盖 approved 内容；收工时调用 end_session。`;
 
 interface Ctx {
   env: Env;
@@ -484,7 +504,7 @@ export function buildServer(ctx: Ctx): McpServer {
     {
       title: '阅读与抽取规范',
       description:
-        '返回指定阶段的阅读与协同规范（Markdown）。overview=工作总则（首次使用必读），triage=分拣，theory=理论机制，style=文法卡片，journal_profile=期刊风格档案与跨刊对比，writing=学术协同写作与去 AI 润色。',
+        '返回指定阶段的阅读与协同规范（Markdown）。overview=工作总则（首次使用必读），triage=分拣，theory=理论机制，style=文法卡片，journal_profile=期刊风格档案与跨刊对比，writing=学术协同写作与去 AI 润色，project=论文产线总则与门禁，project_topic=S1 文献版图与 S2 选题，project_argument=S3 论证框架，project_outline=S4 期刊化结构。',
       inputSchema: { stage: z.enum(GUIDE_STAGES) },
       annotations: { readOnlyHint: true },
     },
@@ -857,19 +877,21 @@ export function buildServer(ctx: Ctx): McpServer {
     {
       title: '记录笔记/意见',
       description:
-        '记录用户在对话中给出的意见、更正、疑问（author="user"，请尽量保留原话），或你自己的重要观察（author="ai"）。可挂在论文、理论模型、文法卡片、期刊、词条、会话上，或作为通用笔记。',
+        '记录用户在对话中给出的意见、更正、疑问（author="user"，请尽量保留原话），或你自己的重要观察（author="ai"）。可挂在论文、理论模型、文法卡片、期刊、词条、会话上，或作为通用笔记；与写作项目相关时传 project_id（可配合 target_type="general"）。',
       inputSchema: {
         target_type: z.enum(NOTE_TARGETS),
         target_id: z.string().max(64).optional().describe('目标 ID；general 类型可省略'),
         author: z.enum(['user', 'ai']),
         kind: z.enum(NOTE_KINDS).default('opinion').describe('opinion=意见，correction=更正，question=疑问，insight=洞见'),
         content: z.string().trim().min(1).max(20000),
+        project_id: z.string().trim().max(64).optional().describe('关联的写作项目 ID'),
         ...writeMeta,
       },
       annotations: { readOnlyHint: false, destructiveHint: false },
     },
     async (a) => {
       if (a.target_type !== 'general' && !a.target_id) return fail('除 general 外，target_id 必填。');
+      if (a.project_id && !(await getWritingProject(db, a.project_id))) return fail(`写作项目 ${a.project_id} 不存在。`);
       let touchPaperId: string | undefined;
       let targetId = a.target_id;
       if (a.target_type === 'paper') {
@@ -890,7 +912,15 @@ export function buildServer(ctx: Ctx): McpServer {
       }
       const id = await addNote(
         db,
-        { target_type: a.target_type, target_id: targetId, author: a.author, kind: a.kind, content: a.content, session_id: a.session_id },
+        {
+          target_type: a.target_type,
+          target_id: targetId,
+          author: a.author,
+          kind: a.kind,
+          content: a.content,
+          session_id: a.session_id,
+          project_id: a.project_id ?? null,
+        },
         actorOf(ctx, a),
       );
       if (touchPaperId) await touchSession(db, a.session_id, touchPaperId);
@@ -1097,6 +1127,265 @@ export function buildServer(ctx: Ctx): McpServer {
     },
   );
 
+  // ----- P4：论文产线（S0 立项 → S1 版图 → S2 选题 → S3 论证 → S4 结构）----
+
+  const resolveProject = async (id: string) => {
+    const p = await getWritingProject(db, id.trim());
+    if (!p) throw new DomainValidationError('not_found', `写作项目 ${id} 不存在。可调用 list_writing_projects 查看。`);
+    return p;
+  };
+  const domainGuard = async (fn: () => Promise<CallToolResult>): Promise<CallToolResult> => {
+    try {
+      return await fn();
+    } catch (e) {
+      if (e instanceof DomainValidationError) return fail(e.message, { code: e.code });
+      throw e;
+    }
+  };
+
+  server.registerTool(
+    'create_writing_project',
+    {
+      title: '新建写作项目（S0 立项）',
+      description:
+        '当 Jasmine 说“我想写一篇关于……投《某刊》”时调用：登记选题大方向与 1–3 本目标期刊（首项为主投），自动生成立项卡 v1（草稿）。调用前先调 get_reading_guide("project")。创建后须向 Jasmine 复述立项卡，经她明确确认再调用 review_project_artifact(approve)。',
+      inputSchema: {
+        direction: z.string().trim().min(2).max(2000).describe('一句话选题大方向（尽量保留 Jasmine 原话）'),
+        target_journals: z.array(z.string().trim().min(1).max(200)).min(1).max(3).describe('目标期刊中文名/英文名/ID，首项为主投'),
+        title: z.string().trim().max(120).optional().describe('项目简称（缺省截取方向）'),
+        preferences: projectPreferencesSchema.optional(),
+        user_quote: z.string().trim().max(4000).optional().describe('Jasmine 立项时的原话'),
+        ...writeMeta,
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false },
+    },
+    async (a) =>
+      domainGuard(async () => {
+        const ids: string[] = [];
+        for (const name of a.target_journals) {
+          const j = await resolveJournal(db, name);
+          if (!j) return fail(`未找到期刊“${name}”。可调用 list_journals 查看已登记期刊。`);
+          ids.push(j.id);
+        }
+        const res = await createWritingProject(
+          db,
+          { title: a.title, direction: a.direction, target_journal_ids: ids, preferences: a.preferences, user_quote: a.user_quote, session_id: a.session_id },
+          actorOf(ctx, a),
+        );
+        return ok(
+          { project: res.project, brief: { id: res.brief.id, version: res.brief.version, status: res.brief.status, content_md: res.brief.content_md } },
+          '已建项目并生成立项卡 v1（草稿）。请向 Jasmine 复述立项卡要点，她明确确认后调用 review_project_artifact(decision="approve", user_confirmation=她的原话)。',
+        );
+      }),
+  );
+
+  server.registerTool(
+    'list_writing_projects',
+    {
+      title: '写作项目列表',
+      description: '列出写作项目（含当前阶段、目标期刊、待审产物数）。Jasmine 说“继续写那篇……”时先用它定位项目，再调 get_project_state。',
+      inputSchema: { status: z.enum(PROJECT_STATUSES).optional() },
+      annotations: { readOnlyHint: true },
+    },
+    async (a) => ok(await listWritingProjects(db, { status: a.status })),
+  );
+
+  server.registerTool(
+    'get_project_state',
+    {
+      title: '写作项目全景状态',
+      description:
+        '返回项目当前阶段、目标期刊档案状态、各阶段产物版本链与审核状态、门禁（含上游更新导致的陈旧标记 stale）、项目笔记、最近会话与 next_step。接续项目时必先调用，并按 next_step 推进。',
+      inputSchema: { project_id: z.string().trim().min(1).max(64) },
+      annotations: { readOnlyHint: true },
+    },
+    async (a) =>
+      domainGuard(async () => {
+        const st = await getProjectState(db, a.project_id.trim());
+        if (!st) return fail(`写作项目 ${a.project_id} 不存在。`);
+        return ok(st);
+      }),
+  );
+
+  server.registerTool(
+    'get_project_artifact',
+    {
+      title: '读取阶段产物全文',
+      description: '读取写作项目某阶段产物的全文（Markdown + 结构化 JSON）。缺省返回当前生效版本（优先已认可），可指定 version 或 artifact_id。',
+      inputSchema: {
+        project_id: z.string().trim().min(1).max(64),
+        kind: z.enum(ARTIFACT_KINDS).optional(),
+        section_key: z.string().trim().max(40).optional(),
+        version: z.number().int().min(1).optional(),
+        artifact_id: z.string().trim().max(64).optional(),
+      },
+      annotations: { readOnlyHint: true },
+    },
+    async (a) =>
+      domainGuard(async () => {
+        await resolveProject(a.project_id);
+        let art = null;
+        if (a.artifact_id) art = await getArtifact(db, a.artifact_id.trim());
+        else if (a.kind && a.version) art = await getArtifactByVersion(db, a.project_id.trim(), a.kind, a.version, a.section_key ?? null);
+        else if (a.kind) art = await getEffectiveArtifact(db, a.project_id.trim(), a.kind, a.section_key ?? null);
+        else return fail('请提供 kind（可加 version）或 artifact_id。');
+        if (!art || art.project_id !== a.project_id.trim()) return fail('未找到该产物。');
+        return ok(art);
+      }),
+  );
+
+  server.registerTool(
+    'build_topic_landscape',
+    {
+      title: 'S1 文献版图与缺口信号',
+      description:
+        '先调 get_reading_guide("project_topic")。按 3–8 个检索关键词在库内召回相关论文/理论模型/分析，返回覆盖度、相关但未精读论文、七类确定性缺口信号（G1 机制冲突、G2 边界外推、G3 弱排他竞争解释、G4 案例/区域缺口、G5 方法移植、G6 范式交叉、G7 Jasmine 遗留问题与笔记）、目标期刊画像与外部雷达匹配。save_as_artifact=true 时保存为 landscape 草稿（需立项卡已认可）。',
+      inputSchema: {
+        project_id: z.string().trim().min(1).max(64),
+        keywords: z.array(z.string().trim().min(1).max(40)).min(1).max(10).describe('检索关键词（中文 2–8 字为宜，概念/变量/机制/区域各取几个）'),
+        save_as_artifact: z.boolean().default(true),
+        skip_gate_reason: z.string().trim().max(2000).optional().describe('仅当 Jasmine 明确授权跳过门禁时，填写她的原话'),
+        ...writeMeta,
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false },
+    },
+    async (a) =>
+      domainGuard(async () => {
+        const p = await resolveProject(a.project_id);
+        const land = await buildTopicLandscape(db, { keywords: a.keywords, direction: p.direction, journal_ids: p.target_journal_ids, project_id: p.id });
+        if (!a.save_as_artifact) return ok(land, '已生成文献版图（未保存）。');
+        const saved = await saveProjectArtifact(
+          db,
+          {
+            project_id: p.id,
+            kind: 'landscape',
+            content_md: renderLandscapeMd(land, p.title),
+            content_json: land as unknown as Record<string, unknown>,
+            skip_gate_reason: a.skip_gate_reason,
+            session_id: a.session_id,
+          },
+          actorOf(ctx, a),
+        );
+        return ok(
+          { artifact_id: saved.artifact.id, version: saved.artifact.version, status: saved.artifact.status, gate_skipped: saved.gate_skipped, landscape: land },
+          `已保存文献版图 v${saved.artifact.version}（草稿）。请用凝练中文向 Jasmine 汇报覆盖度、最有价值的 2–4 条缺口信号与建议补读论文，她认可后再 review_project_artifact(approve)。`,
+        );
+      }),
+  );
+
+  server.registerTool(
+    'check_topic_novelty',
+    {
+      title: '选题查新',
+      description:
+        '对单个候选选题做库内（全文、理论模型、分拣分析）+ 外部雷达查新，返回最相近的 3 篇库内论文与 3 条外部题录、相似度、重叠关键词与差异化提示。每个候选选题入清单前都必须调用。',
+      inputSchema: {
+        title: z.string().trim().min(2).max(300),
+        puzzle: z.string().trim().min(5).max(3000),
+        keywords: z.array(z.string().trim().min(1).max(40)).min(1).max(10),
+        mechanism: z.string().trim().max(2000).optional().describe('拟议的 X → M → Y 机制'),
+        project_id: z.string().trim().max(64).optional(),
+      },
+      annotations: { readOnlyHint: true },
+    },
+    async (a) => domainGuard(async () => ok(await checkTopicNovelty(db, a))),
+  );
+
+  server.registerTool(
+    'import_external_radar',
+    {
+      title: '导入外部文献雷达（CNKI 导出题录）',
+      description:
+        '解析 Jasmine 粘贴的 CNKI 等平台导出文本（RefWorks / EndNote / NoteExpress / RIS 自动识别，或每条空一行的纯文本），按标题去重后存入外部雷达。雷达只参与文献版图与查新，不进入正式文库，也不得作为正式引文来源。',
+      inputSchema: {
+        text: z.string().min(10).max(300000),
+        format: z.enum(RADAR_FORMATS).default('auto'),
+        project_id: z.string().trim().max(64).optional().describe('挂到某个写作项目（缺省为全局雷达）'),
+        ...writeMeta,
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false },
+    },
+    async (a) =>
+      domainGuard(async () => {
+        if (a.project_id) await resolveProject(a.project_id);
+        const res = await importExternalRadar(db, { text: a.text, format: a.format, project_id: a.project_id ?? null }, actorOf(ctx, a));
+        return ok(res, `已导入 ${res.inserted} 条外部题录（识别格式：${res.format_detected}；重复跳过 ${res.duplicates} 条）。`);
+      }),
+  );
+
+  server.registerTool(
+    'save_project_artifact',
+    {
+      title: '保存阶段产物（新版本草稿）',
+      description:
+        '保存写作项目阶段产物：topic_candidates（5–8 个候选，每个含 puzzle、X→M→Y、依托缺口、advances_paper_ids、期刊契合、数据需求、可行性、风险、查新结论）、topic_card（Jasmine 选定的题卡）、argument（论证框架）、outline（期刊化结构）、或修订 brief / landscape。严格门禁：上一阶段未经 Jasmine 认可时拒绝写入，除非以她的原话填写 skip_gate_reason。content_json 按类型做结构校验，引用的库内论文 ID 必须真实存在。新版本一律为草稿，不覆盖已认可版本；传 artifact_id 可原地修订尚未认可的草稿。对应规范见 get_reading_guide("project_topic" / "project_argument" / "project_outline")。',
+      inputSchema: {
+        project_id: z.string().trim().min(1).max(64),
+        kind: z.enum(P4A_ARTIFACT_KINDS),
+        content_md: z.string().trim().min(1).max(60000).describe('给 Jasmine 阅读的 Markdown 全文'),
+        content_json: z.record(z.string(), z.unknown()).describe('结构化内容（按 kind 校验）'),
+        artifact_id: z.string().trim().max(64).optional().describe('原地修订该草稿（仅限 draft）'),
+        skip_gate_reason: z.string().trim().max(2000).optional().describe('仅当 Jasmine 明确授权跳过门禁时，填写她的原话'),
+        ...writeMeta,
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false },
+    },
+    async (a) =>
+      domainGuard(async () => {
+        const p = await resolveProject(a.project_id);
+        const res = await saveProjectArtifact(
+          db,
+          {
+            project_id: p.id,
+            kind: a.kind,
+            content_md: a.content_md,
+            content_json: a.content_json,
+            artifact_id: a.artifact_id,
+            skip_gate_reason: a.skip_gate_reason,
+            session_id: a.session_id,
+          },
+          actorOf(ctx, a),
+        );
+        const w = res.artifact.warnings;
+        return ok(
+          { artifact_id: res.artifact.id, kind: res.artifact.kind, version: res.artifact.version, status: res.artifact.status, gate_skipped: res.gate_skipped, warnings: w },
+          `${res.created ? '已保存' : '已修订'}「${ARTIFACT_KIND_LABELS[a.kind]}」v${res.artifact.version}（${res.artifact.status === 'approved' ? '已认可' : '草稿'}）。${w.length ? '存在警告，请先修正或向 Jasmine 说明。' : ''}请向 Jasmine 展示要点，经她明确确认后再调用 review_project_artifact。`,
+        );
+      }),
+  );
+
+  server.registerTool(
+    'review_project_artifact',
+    {
+      title: '审核阶段产物（代 Jasmine 落槌）',
+      description:
+        '仅在 Jasmine 于对话中明确表态后调用：approve（认可；同类旧版本自动标记为 superseded，项目推进到下一阶段；认可 topic_card 时同时认可对应候选清单）或 reject（驳回）。user_confirmation 必须是她的原话。已认可产物的撤销或回滚须她明确授权并传 overwrite_approved=true。',
+      inputSchema: {
+        artifact_id: z.string().trim().min(1).max(64),
+        decision: z.enum(['approve', 'reject']),
+        user_confirmation: z.string().trim().min(1).max(4000).describe('Jasmine 的原话（如“可以，就按这个来”）'),
+        overwrite_approved: z.boolean().default(false),
+        ...writeMeta,
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false },
+    },
+    async (a) =>
+      domainGuard(async () => {
+        const actor = actorOf(ctx, a);
+        const res = await reviewProjectArtifact(
+          db,
+          a.artifact_id.trim(),
+          { decision: a.decision, note: a.user_confirmation, overwrite_approved: a.overwrite_approved },
+          actor,
+        );
+        const st = await getProjectState(db, res.artifact.project_id);
+        return ok(
+          { artifact_id: res.artifact.id, kind: res.artifact.kind, version: res.artifact.version, status: res.artifact.status, project_stage: res.project_stage, next_step: st?.next_step },
+          a.decision === 'approve' ? `已认可「${ARTIFACT_KIND_LABELS[res.artifact.kind]}」v${res.artifact.version}。` : `已驳回「${ARTIFACT_KIND_LABELS[res.artifact.kind]}」v${res.artifact.version}。`,
+        );
+      }),
+  );
+
   // ----- 会话 --------------------------------------------------------------
 
   server.registerTool(
@@ -1107,17 +1396,26 @@ export function buildServer(ctx: Ctx): McpServer {
       inputSchema: {
         goal: z.string().trim().max(2000).optional().describe('本次会话目标'),
         paper_ids: z.array(z.string().max(64)).max(50).optional(),
+        project_id: z.string().trim().max(64).optional().describe('本次会话推进的写作项目 ID（可选）'),
         client: writeMeta.client,
         model: writeMeta.model,
       },
       annotations: { readOnlyHint: false, destructiveHint: false },
     },
     async (a) => {
+      if (a.project_id && !(await getWritingProject(db, a.project_id))) return fail(`写作项目 ${a.project_id} 不存在。`);
       const last = await lastEndedSession(db);
-      const id = await startSession(db, a.goal ?? null, a.paper_ids ?? [], actorOf(ctx, a));
+      const id = await startSession(db, a.goal ?? null, a.paper_ids ?? [], actorOf(ctx, a), a.project_id ?? null);
       const queue = await db
         .prepare(`SELECT status, count(*) AS n FROM papers WHERE status != 'reviewed' GROUP BY status`)
         .all<{ status: string; n: number }>();
+      const projects = (await listWritingProjects(db, { status: 'active' })).slice(0, 5).map((p) => ({
+        id: p.id,
+        title: p.title,
+        stage: p.stage_label,
+        target_journals: p.target_journals,
+        pending_review_count: p.pending_review_count,
+      }));
       return ok({
         session_id: id,
         last_session: last && {
@@ -1130,6 +1428,7 @@ export function buildServer(ctx: Ctx): McpServer {
           open_questions: last.open_questions,
         },
         queue: Object.fromEntries(queue.results.map((r) => [r.status, r.n])),
+        active_writing_projects: projects,
       });
     },
   );
@@ -1261,6 +1560,76 @@ ${draft_text}
 
 ---
 ${GUIDES.writing}`,
+          },
+        },
+      ],
+    }),
+  );
+
+  // ----- P4：论文产线 MCP Prompts -----------------------------------------
+
+  server.registerPrompt(
+    'topic-ideation',
+    {
+      title: '论文产线：立项 → 文献版图 → 创造性选题',
+      description: '只需给出选题大方向与目标期刊：建项目、算文献版图与缺口信号、生成 5–8 个经查新的候选选题，交由 Jasmine 选择。',
+      argsSchema: {
+        direction: z.string().describe('选题大方向（一句话即可）'),
+        target_journals: z.string().describe('目标期刊，1–3 本，用顿号或逗号分隔，首项为主投'),
+        project_id: z.string().optional().describe('已有项目 ID（接续时填写）'),
+      },
+    },
+    async ({ direction, target_journals, project_id }) => ({
+      description: `围绕「${direction}」立项并生成候选选题`,
+      messages: [
+        {
+          role: 'user',
+          content: {
+            type: 'text',
+            text: `我想写一篇关于「${direction}」的论文，目标期刊：${target_journals}。${project_id ? `项目 ID：${project_id}。` : ''}
+
+请按论文产线推进（严格门禁，每一步等我确认）：
+1. ${project_id ? `调用 \`get_project_state(project_id="${project_id}")\` 接续` : '调用 `create_writing_project` 建项目，向我复述立项卡，我确认后再 `review_project_artifact`'}；
+2. 抽取 3–8 个检索关键词调用 \`build_topic_landscape\`，用凝练中文向我汇报覆盖度、最有价值的缺口信号与建议补读论文，我认可后再落槌；
+3. 依据缺口信号生成 5–8 个候选选题，每个先 \`check_topic_novelty\` 查新，再 \`save_project_artifact(kind="topic_candidates")\`，并给出你的推荐与理由，等我选择。
+
+---
+${GUIDES.project}
+
+---
+${GUIDES.project_topic}`,
+          },
+        },
+      ],
+    }),
+  );
+
+  server.registerPrompt(
+    'structure-planner',
+    {
+      title: '论文产线：论证框架 → 期刊化结构',
+      description: '在题卡已认可的项目上，搭建论证框架（机制可观察推论、竞争性解释排他、边界条件、案例选择），再对齐目标期刊档案与修辞动作分布生成期刊化结构。',
+      argsSchema: {
+        project_id: z.string().describe('写作项目 ID'),
+      },
+    },
+    async ({ project_id }) => ({
+      description: '搭建论证框架并生成期刊化结构',
+      messages: [
+        {
+          role: 'user',
+          content: {
+            type: 'text',
+            text: `请接续写作项目 ${project_id}：
+1. 调用 \`get_project_state\` 与 \`get_project_artifact(kind="topic_card")\` 确认题卡；
+2. 按论证框架规范搭建 argument（必要时调用 \`query_theory_matrix\` 与 \`verify_citation\`），**先向我展示，等我确认**后保存并落槌；
+3. 调用 \`get_journal_profile\` 与 \`fetch_style_cards\` 对齐主投期刊，生成期刊化结构 outline，**先向我展示，等我确认**后保存并落槌。
+
+---
+${GUIDES.project_argument}
+
+---
+${GUIDES.project_outline}`,
           },
         },
       ],
