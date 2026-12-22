@@ -241,7 +241,22 @@ check(tok.token?.startsWith('em_'), '创建静态令牌');
 const list = await mcp(tok.token, 'tools/list', {});
 const names = (list.json.result?.tools ?? []).map((t) => t.name);
 check(
-  names.length === 35 && ['create_writing_project', 'get_project_state', 'build_topic_landscape', 'check_topic_novelty', 'import_external_radar', 'save_project_artifact', 'review_project_artifact'].every((n) => names.includes(n)),
+  names.length === 41 &&
+    [
+      'create_writing_project',
+      'get_project_state',
+      'build_topic_landscape',
+      'check_topic_novelty',
+      'import_external_radar',
+      'save_project_artifact',
+      'review_project_artifact',
+      'add_evidence',
+      'list_evidence',
+      'update_evidence',
+      'delete_evidence',
+      'get_project_attachment',
+      'get_section_brief',
+    ].every((n) => names.includes(n)),
   `tools/list（${names.length}）: ${names.join(', ')}`,
   list.json,
 );
@@ -549,6 +564,150 @@ const pGuide = await call(tok.token, 'get_reading_guide', { stage: 'project' });
 check(pGuide.json.result?.content?.[0]?.text?.includes('门禁'), 'get_reading_guide("project")');
 const restProj = await api('GET', `/api/projects/${wpId}`);
 check(restProj.status === 200 && restProj.json?.project?.id === wpId, 'REST GET /api/projects/:id', restProj.json);
+
+console.log('— P4-B 论文产线（证据台账 → 外部附件 → 分节简报 → 分节成文）');
+const dGuide = await call(tok.token, 'get_reading_guide', { stage: 'project_drafting' });
+check(dGuide.json.result?.content?.[0]?.text?.includes('证据台账'), 'get_reading_guide("project_drafting")');
+
+const savedOutline = toolJson(
+  await call(tok.token, 'save_project_artifact', {
+    project_id: wpId,
+    kind: 'outline',
+    skip_gate_reason: '冒烟测试直达 S4 结构阶段',
+    content_md: '# 期刊化结构\n\n一、问题的提出\n二、理论机制\n三、结论',
+    content_json: {
+      target_journal: '世界经济与政治',
+      total_word_budget: 1500,
+      sections: [
+        {
+          section_key: 's1_intro',
+          heading: '一、问题的提出',
+          section_type: 'introduction',
+          purpose: '引出经验困惑并界定理论缺口',
+          moves: ['肯定前人并指明机制黑箱'],
+          word_budget: 500,
+          evidence_slots: ['对冲政策统计表'],
+          citation_slots: ['认知传导代表文献'],
+        },
+        {
+          section_key: 's2_mech',
+          heading: '二、理论机制',
+          section_type: 'theory_framework',
+          purpose: '展开因果传导',
+          moves: ['微观因果链条递进'],
+          word_budget: 500,
+          evidence_slots: [],
+          citation_slots: [],
+        },
+        {
+          section_key: 's3_conc',
+          heading: '三、结论',
+          section_type: 'conclusion',
+          purpose: '提炼理论贡献',
+          moves: ['理论贡献阐述'],
+          word_budget: 500,
+          evidence_slots: [],
+          citation_slots: [],
+        },
+      ],
+    },
+    model: 'smoke-model',
+    session_id: ss.session_id,
+  }),
+);
+check(savedOutline.artifact_id, 'save_project_artifact(outline)', savedOutline);
+await call(tok.token, 'review_project_artifact', {
+  artifact_id: savedOutline.artifact_id,
+  decision: 'approve',
+  user_confirmation: '结构可以，开始准备证据',
+  model: 'smoke-model',
+  session_id: ss.session_id,
+});
+
+const badEv = await call(tok.token, 'add_evidence', {
+  project_id: wpId,
+  kind: 'library_quote',
+  section_key: 's1_intro',
+  paper_id: pid,
+  claim_or_summary: '伪造原句',
+  excerpt: '原文里根本不存在的一句假话用于测试逐字核验拦截',
+  model: 'smoke-model',
+});
+check(badEv.json.result?.isError, 'add_evidence 拦截编造的库内直接引语');
+
+const ev1 = toolJson(
+  await call(tok.token, 'add_evidence', {
+    project_id: wpId,
+    kind: 'library_quote',
+    section_key: 's1_intro',
+    paper_id: pid,
+    pdf_page: 1,
+    claim_or_summary: '认知边界制约制度约束效用',
+    excerpt: '需要指出的是，本文并非否认制度约束的独立效用，而是强调其作用受制于安全认知边界。',
+    model: 'smoke-model',
+    session_id: ss.session_id,
+  }),
+);
+check(ev1.item?.code === 'E1' && ev1.item?.exact_quote_verified === true && ev1.item?.printed_page === '45', 'add_evidence 库内页下注逐字核验 + E1 入账', ev1);
+
+const ev2 = toolJson(
+  await call(tok.token, 'add_evidence', {
+    project_id: wpId,
+    kind: 'data',
+    section_key: 's1_intro',
+    slot_hint: '对冲政策统计表',
+    claim_or_summary: '东盟国家防务与经贸双轨指数对比',
+    source_citation: '作者整理东盟双轨对冲数据集（2020—2025）',
+    attachment_filename: 'asean_hedging.csv',
+    attachment_text: 'country,year,hedging_index\nVietnam,2024,0.78\nMalaysia,2024,0.82\n',
+    model: 'smoke-model',
+    session_id: ss.session_id,
+  }),
+);
+check(ev2.item?.code === 'E2' && ev2.item?.attachment_id?.startsWith('att'), 'add_evidence 外部 CSV 自动存附件并关联 E2', ev2);
+
+const attInfo = toolJson(await call(tok.token, 'get_project_attachment', { project_id: wpId, attachment_id: ev2.item.attachment_id }));
+check(attInfo.meta?.row_count === 2 && attInfo.text?.includes('Malaysia,2024,0.82'), 'get_project_attachment 读取 CSV 列行摘要与文本', attInfo);
+
+const sb = toolJson(await call(tok.token, 'get_section_brief', { project_id: wpId, section_key: 's1_intro' }));
+check(sb.section_plan?.section_key === 's1_intro' && sb.evidence?.usable_count >= 2, 'get_section_brief 一次性组装大纲+句法骨架+证据', sb);
+
+const badDraft = await call(tok.token, 'save_project_artifact', {
+  project_id: wpId,
+  kind: 'section_draft',
+  section_key: 's1_intro',
+  content_md: '本文引用了未入账的编号 [[E99]]。',
+  content_json: { heading: '一、问题的提出' },
+  model: 'smoke-model',
+});
+check(badDraft.json.result?.isError, 'save_project_artifact(section_draft) 拦截未入账 [[E99]]');
+
+const goodDraft = toolJson(
+  await call(tok.token, 'save_project_artifact', {
+    project_id: wpId,
+    kind: 'section_draft',
+    section_key: 's1_intro',
+    content_md:
+      '在大国竞争加剧的区域秩序中，东南亚中等强国在防务合作与产业链嵌入上的双轨指数维持在高位 [[E2]]。既有研究正如学者在商榷中所言，“需要指出的是，本文并非否认制度约束的独立效用，而是强调其作用受制于安全认知边界。” [[E1]] 然而，安全认知边界本身如何受国内执政联盟内部利益分化的塑形，仍有待从微观政治动员机制加以拆解。',
+    content_json: { heading: '一、问题的提出', moves_used: ['肯定前人并指明机制黑箱'] },
+    model: 'smoke-model',
+    session_id: ss.session_id,
+  }),
+);
+check(goodDraft.artifact_id && goodDraft.evidence_codes_used?.includes('E1') && goodDraft.evidence_codes_used?.includes('E2'), 'save_project_artifact(section_draft) 通过台账核验并统计字数', goodDraft);
+
+const apvSec1 = toolJson(
+  await call(tok.token, 'review_project_artifact', {
+    artifact_id: goodDraft.artifact_id,
+    decision: 'approve',
+    user_confirmation: '第一节通过，继续写第二节',
+    model: 'smoke-model',
+  }),
+);
+check(apvSec1.status === 'approved' && apvSec1.next_step?.includes('s2_mech'), 'review_project_artifact 认可第一节后 next_step 指向第二节', apvSec1);
+
+const restEv = await api('GET', `/api/projects/${wpId}/evidence`);
+check(restEv.status === 200 && restEv.json?.counts?.total === 2, 'REST GET /api/projects/:id/evidence', restEv.json);
 check((await api('PATCH', `/api/projects/${wpId}`, { status: 'archived' })).status === 200, 'REST PATCH 归档冒烟项目');
 
 const es = toolJson(await call(tok.token, 'end_session', { session_id: ss.session_id, summary: '测试完成', open_questions: '下一步读第二批论文' }));

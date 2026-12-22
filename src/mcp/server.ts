@@ -70,11 +70,24 @@ import {
   reviewProjectArtifact,
   saveProjectArtifact,
 } from '../db/projects';
+import {
+  addEvidence,
+  createProjectAttachment,
+  deleteEvidence,
+  listEvidence,
+  listProjectAttachments,
+  readProjectAttachment,
+  updateEvidence,
+} from '../db/evidence';
 import { buildTopicLandscape, checkTopicNovelty, importExternalRadar, renderLandscapeMd } from '../db/landscape';
+import { getSectionBrief } from '../db/section-brief';
 import { RADAR_FORMATS } from '../domain/radar';
 import {
   ARTIFACT_KIND_LABELS,
   ARTIFACT_KINDS,
+  ATTACHMENT_KINDS,
+  EVIDENCE_KINDS,
+  EVIDENCE_STATUSES,
   FACETS,
   FACET_LABELS,
   JOURNAL_GROUPS,
@@ -82,17 +95,17 @@ import {
   MAX_PAGES_PER_READ,
   NOTE_KINDS,
   NOTE_TARGETS,
-  P4A_ARTIFACT_KINDS,
   PAPER_STATUSES,
   PAPER_STATUS_LABELS,
   PROJECT_STATUSES,
   REVIEW_STATUSES,
   SECTION_TYPES,
+  WRITABLE_ARTIFACT_KINDS,
 } from '../shared/constants';
 import type { PaperStatus } from '../shared/constants';
 import { GUIDE_STAGES, GUIDES } from './guides';
 
-export const SERVER_VERSION = '0.4.0';
+export const SERVER_VERSION = '0.5.0';
 
 const INSTRUCTIONS = `EssayMaster：管理员兼研究者 Jasmine 的国际关系（中文 CSSCI / 英文 SSCI）论文资料库、深度解构与协同写作引擎。
 【自然语言指令路由】用户（Jasmine）只会用简短日常自然语言下达指令（如“开始精读新上传的论文”“归纳《世界经济与政治》风格档案”“对比《世界经济与政治》和《外交评论》”“帮我按《外交评论》风格写一段文献综述”“核查这段引文页码”），无需用户输入工具名或流程细节。你必须自动识别意图，并在进入任一环节前主动调用 get_reading_guide(stage) 拉取内部规范执行：
@@ -102,7 +115,8 @@ const INSTRUCTIONS = `EssayMaster：管理员兼研究者 Jasmine 的国际关�
 - 阶段 3 去事实化文法卡片 → 必先调 get_reading_guide("style")，跨模块精选 12–20 张卡片（original_excerpt 须与原文连续逐字一致，abstract_skeleton 须剥离专名/年份并使用 [语义占位符]），调用 save_style_cards 并修正任何失败或 warnings 项；
 - 阶段 4 期刊风格归纳与跨刊对比 → 必先调 get_reading_guide("journal_profile")，配合 get_journal_profile / compare_journals，先向用户展示草稿征得同意后再调 update_journal_profile；
 - 阶段 5 协同写作与去 AI 润色 → 必先调 get_reading_guide("writing")，组合 query_theory_matrix + get_journal_profile + fetch_style_cards（只学句法骨架、严禁照搬原句史实）+ verify_citation（逐处核查原文与印刷页码并生成合规页下注）；
-- 论文产线（“我想写一篇关于……投《某刊》”“帮我想几个选题”）→ 必先调 get_reading_guide("project")，create_writing_project 生成立项卡 → 确认后 get_reading_guide("project_topic") + build_topic_landscape → 候选选题逐个 check_topic_novelty → save_project_artifact(topic_candidates)，由 Jasmine 选题；之后 get_reading_guide("project_argument") 搭论证框架、get_reading_guide("project_outline") 出期刊化结构。严格门禁：每阶段产物须经 Jasmine 明确认可（review_project_artifact，附她原话）才能进入下一阶段；
+- 论文产线 S0–S4（“我想写一篇关于……投《某刊》”“帮我想几个选题”）→ 必先调 get_reading_guide("project")，create_writing_project 生成立项卡 → 确认后 get_reading_guide("project_topic") + build_topic_landscape → 候选选题逐个 check_topic_novelty → save_project_artifact(topic_candidates)，由 Jasmine 选题；之后 get_reading_guide("project_argument") 搭论证框架、get_reading_guide("project_outline") 出期刊化结构；
+- 论文产线 S5–S6（“准备证据台账 / 看看缺什么材料”“这节我补一份材料”“开始写第一节 / 写《……》这一节”）→ 必先调 get_reading_guide("project_drafting")；先用 verify_citation + add_evidence 建立证据台账（库内缺口以 status="needs_user" 登记请 Jasmine 补充，她补材料后用 add_evidence / update_evidence 入账），再逐节调 get_section_brief(section_key) 起草（正文每处引注必须挂 [[E..]] 编号，只学句法骨架不抄原句）→ save_project_artifact(kind="section_draft", section_key=...) → 展示给 Jasmine 审读。严格门禁：每阶段及每一节均须经 Jasmine 明确认可（review_project_artifact，附她原话）才能推进；
 - “继续写那篇……” → list_writing_projects 定位 → get_project_state，按 next_step 接续；Jasmine 粘贴 CNKI 导出题录 → import_external_radar（只作雷达，不入正式文库）；
 - 随时用 add_note(author="user") 原话记录 Jasmine 的学术判断与偏好（项目相关的传 project_id）；所有写入均填真实 client、model 与 session_id；绝不擅自覆盖 approved 内容；收工时调用 end_session。`;
 
@@ -504,7 +518,7 @@ export function buildServer(ctx: Ctx): McpServer {
     {
       title: '阅读与抽取规范',
       description:
-        '返回指定阶段的阅读与协同规范（Markdown）。overview=工作总则（首次使用必读），triage=分拣，theory=理论机制，style=文法卡片，journal_profile=期刊风格档案与跨刊对比，writing=学术协同写作与去 AI 润色，project=论文产线总则与门禁，project_topic=S1 文献版图与 S2 选题，project_argument=S3 论证框架，project_outline=S4 期刊化结构。',
+        '返回指定阶段的阅读与协同规范（Markdown）。overview=工作总则（首次使用必读），triage=分拣，theory=理论机制，style=文法卡片，journal_profile=期刊风格档案与跨刊对比，writing=学术协同写作与去 AI 润色，project=论文产线总则与门禁，project_topic=S1 文献版图与 S2 选题，project_argument=S3 论证框架，project_outline=S4 期刊化结构，project_drafting=S5 证据台账与 S6 分节成文。',
       inputSchema: { stage: z.enum(GUIDE_STAGES) },
       annotations: { readOnlyHint: true },
     },
@@ -1318,11 +1332,17 @@ export function buildServer(ctx: Ctx): McpServer {
     {
       title: '保存阶段产物（新版本草稿）',
       description:
-        '保存写作项目阶段产物：topic_candidates（5–8 个候选，每个含 puzzle、X→M→Y、依托缺口、advances_paper_ids、期刊契合、数据需求、可行性、风险、查新结论）、topic_card（Jasmine 选定的题卡）、argument（论证框架）、outline（期刊化结构）、或修订 brief / landscape。严格门禁：上一阶段未经 Jasmine 认可时拒绝写入，除非以她的原话填写 skip_gate_reason。content_json 按类型做结构校验，引用的库内论文 ID 必须真实存在。新版本一律为草稿，不覆盖已认可版本；传 artifact_id 可原地修订尚未认可的草稿。对应规范见 get_reading_guide("project_topic" / "project_argument" / "project_outline")。',
+        '保存写作项目阶段产物：topic_candidates（5–8 个候选）、topic_card（选定题卡）、argument（论证框架）、outline（期刊化结构）、section_draft（分节草稿，须传 section_key 并与 outline 一致；正文一切引注须挂已入账的 [[E..]] 编号，系统将自动核验台账、字数、模板腔与文法卡反照抄）、或修订 brief / landscape。严格门禁：上一阶段未经 Jasmine 认可时拒绝写入，除非以她的原话填写 skip_gate_reason。新版本一律为草稿，不覆盖已认可版本；传 artifact_id 可原地修订尚未认可的草稿。对应规范见 get_reading_guide("project_topic" / "project_argument" / "project_outline" / "project_drafting")。',
       inputSchema: {
         project_id: z.string().trim().min(1).max(64),
-        kind: z.enum(P4A_ARTIFACT_KINDS),
-        content_md: z.string().trim().min(1).max(60000).describe('给 Jasmine 阅读的 Markdown 全文'),
+        kind: z.enum(WRITABLE_ARTIFACT_KINDS),
+        section_key: z
+          .string()
+          .trim()
+          .regex(/^[a-z0-9_-]{1,40}$/)
+          .optional()
+          .describe('仅当 kind="section_draft" 时必填，须与大纲章节的 section_key 一致（如 s1_intro）'),
+        content_md: z.string().trim().min(1).max(60000).describe('给 Jasmine 阅读的 Markdown 全文（分节稿中引注一律用 [[E..]] 标注）'),
         content_json: z.record(z.string(), z.unknown()).describe('结构化内容（按 kind 校验）'),
         artifact_id: z.string().trim().max(64).optional().describe('原地修订该草稿（仅限 draft）'),
         skip_gate_reason: z.string().trim().max(2000).optional().describe('仅当 Jasmine 明确授权跳过门禁时，填写她的原话'),
@@ -1338,6 +1358,7 @@ export function buildServer(ctx: Ctx): McpServer {
           {
             project_id: p.id,
             kind: a.kind,
+            section_key: a.section_key,
             content_md: a.content_md,
             content_json: a.content_json,
             artifact_id: a.artifact_id,
@@ -1347,9 +1368,20 @@ export function buildServer(ctx: Ctx): McpServer {
           actorOf(ctx, a),
         );
         const w = res.artifact.warnings;
+        const secLabel = res.artifact.section_key ? `（${res.artifact.section_key}）` : '';
         return ok(
-          { artifact_id: res.artifact.id, kind: res.artifact.kind, version: res.artifact.version, status: res.artifact.status, gate_skipped: res.gate_skipped, warnings: w },
-          `${res.created ? '已保存' : '已修订'}「${ARTIFACT_KIND_LABELS[a.kind]}」v${res.artifact.version}（${res.artifact.status === 'approved' ? '已认可' : '草稿'}）。${w.length ? '存在警告，请先修正或向 Jasmine 说明。' : ''}请向 Jasmine 展示要点，经她明确确认后再调用 review_project_artifact。`,
+          {
+            artifact_id: res.artifact.id,
+            kind: res.artifact.kind,
+            section_key: res.artifact.section_key,
+            version: res.artifact.version,
+            status: res.artifact.status,
+            word_count: res.artifact.content_json.word_count ?? null,
+            evidence_codes_used: res.artifact.content_json.evidence_codes_used ?? undefined,
+            gate_skipped: res.gate_skipped,
+            warnings: w,
+          },
+          `${res.created ? '已保存' : '已修订'}「${ARTIFACT_KIND_LABELS[a.kind]}${secLabel}」v${res.artifact.version}（${res.artifact.status === 'approved' ? '已认可' : '草稿'}）。${w.length ? '存在质量/反照抄警告，请先原地修订消除或向 Jasmine 如实说明。' : ''}请向 Jasmine 展示，经她明确确认后再调用 review_project_artifact。`,
         );
       }),
   );
@@ -1359,7 +1391,7 @@ export function buildServer(ctx: Ctx): McpServer {
     {
       title: '审核阶段产物（代 Jasmine 落槌）',
       description:
-        '仅在 Jasmine 于对话中明确表态后调用：approve（认可；同类旧版本自动标记为 superseded，项目推进到下一阶段；认可 topic_card 时同时认可对应候选清单）或 reject（驳回）。user_confirmation 必须是她的原话。已认可产物的撤销或回滚须她明确授权并传 overwrite_approved=true。',
+        '仅在 Jasmine 于对话中明确表态后调用：approve（认可；同类同节旧版本自动标记为 superseded，项目推进到下一阶段；当全部章节的 section_draft 均获认可后自动进入 S7 review 阶段）或 reject（驳回）。user_confirmation 必须是她的原话。已认可产物的撤销或回滚须她明确授权并传 overwrite_approved=true。',
       inputSchema: {
         artifact_id: z.string().trim().min(1).max(64),
         decision: z.enum(['approve', 'reject']),
@@ -1379,10 +1411,263 @@ export function buildServer(ctx: Ctx): McpServer {
           actor,
         );
         const st = await getProjectState(db, res.artifact.project_id);
+        const secLabel = res.artifact.section_key ? `（${res.artifact.section_key}）` : '';
         return ok(
-          { artifact_id: res.artifact.id, kind: res.artifact.kind, version: res.artifact.version, status: res.artifact.status, project_stage: res.project_stage, next_step: st?.next_step },
-          a.decision === 'approve' ? `已认可「${ARTIFACT_KIND_LABELS[res.artifact.kind]}」v${res.artifact.version}。` : `已驳回「${ARTIFACT_KIND_LABELS[res.artifact.kind]}」v${res.artifact.version}。`,
+          {
+            artifact_id: res.artifact.id,
+            kind: res.artifact.kind,
+            section_key: res.artifact.section_key,
+            version: res.artifact.version,
+            status: res.artifact.status,
+            project_stage: res.project_stage,
+            next_step: st?.next_step,
+          },
+          a.decision === 'approve'
+            ? `已认可「${ARTIFACT_KIND_LABELS[res.artifact.kind]}${secLabel}」v${res.artifact.version}。`
+            : `已驳回「${ARTIFACT_KIND_LABELS[res.artifact.kind]}${secLabel}」v${res.artifact.version}。`,
         );
+      }),
+  );
+
+  // ----- P4-B：S5 证据台账、项目附件与 S6 分节简报 --------------------------
+
+  server.registerTool(
+    'add_evidence',
+    {
+      title: 'S5 登记证据台账',
+      description:
+        '先调 get_reading_guide("project_drafting")。向项目证据台账登记一条证据并自动分配固定编号（如 E1、E2，正文中以 [[E1]] 引用）：library_quote 自动在库内原文与页下注中逐字核验（不匹配直接拒收）并生成目标期刊规范页下注；library_paraphrase 核验库内论文与页码并生成引文；external_literature / data / archive / interview / other 须提供 source_citation 或关联附件（亦可直接传 attachment_filename + attachment_text 把 Jasmine 粘贴的数据表或长档案同步存为项目附件），标为 unverified_external；若系库内缺口待 Jasmine 补充材料，传 status="needs_user"。严格门禁：须 S4 期刊化结构已认可。',
+      inputSchema: {
+        project_id: z.string().trim().min(1).max(64),
+        kind: z.enum(EVIDENCE_KINDS),
+        section_key: z
+          .string()
+          .trim()
+          .regex(/^[a-z0-9_-]{1,40}$/)
+          .optional()
+          .describe('挂接的大纲 section_key（跨节通用可省略）'),
+        slot_hint: z.string().trim().max(500).optional().describe('对应大纲的证据槽位或引证槽位说明'),
+        paper_id: z.string().trim().max(64).optional().describe('库内论文 ID（library_quote / library_paraphrase 必填）'),
+        pdf_page: z.number().int().min(1).max(5000).optional().describe('PDF 页码（自动转换印刷页码）'),
+        claim_or_summary: z.string().trim().min(2).max(5000).describe('该证据支撑的论断、观点转述或待补缺口说明'),
+        excerpt: z.string().trim().max(10000).optional().describe('原文摘录（library_quote 必填且逐字核验）'),
+        source_citation: z.string().trim().max(2000).optional().describe('库外来源的完整题录/数据口径/档案号/访谈编号'),
+        attachment_id: z.string().trim().max(64).optional().describe('关联已有项目附件 ID'),
+        attachment_filename: z.string().trim().max(200).optional().describe('可选：把 Jasmine 在对话中粘贴的 CSV/档案同步存为附件时的文件名'),
+        attachment_text: z.string().max(500000).optional().describe('可选：与 attachment_filename 配合保存的原始文本/CSV 内容'),
+        status: z.enum(EVIDENCE_STATUSES).optional().describe('仅在登记缺口清单时传 "needs_user"'),
+        note: z.string().trim().max(2000).optional(),
+        skip_gate_reason: z.string().trim().max(2000).optional().describe('仅当 Jasmine 明确授权跳过 S4 门禁时填她原话'),
+        ...writeMeta,
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false },
+    },
+    async (a) =>
+      domainGuard(async () => {
+        const p = await resolveProject(a.project_id);
+        const actor = actorOf(ctx, a);
+        let attachmentId = a.attachment_id?.trim() || undefined;
+        if (!attachmentId && a.attachment_text && a.attachment_text.trim()) {
+          const attKind = a.kind === 'data' ? 'data' : a.kind === 'archive' ? 'archive' : a.kind === 'external_literature' ? 'literature' : 'other';
+          const att = await createProjectAttachment(
+            ctx.env,
+            p.id,
+            {
+              filename: a.attachment_filename?.trim() || `${a.kind}_${Date.now()}.txt`,
+              kind: attKind,
+              description: a.slot_hint ?? a.claim_or_summary.slice(0, 120),
+              extracted_text: a.attachment_text,
+            },
+            actor,
+          );
+          attachmentId = att.id;
+        }
+        const res = await addEvidence(
+          db,
+          p.id,
+          {
+            kind: a.kind,
+            section_key: a.section_key ?? null,
+            slot_hint: a.slot_hint ?? null,
+            paper_id: a.paper_id ?? null,
+            pdf_page: a.pdf_page ?? null,
+            claim_or_summary: a.claim_or_summary,
+            excerpt: a.excerpt ?? null,
+            source_citation: a.source_citation ?? null,
+            attachment_id: attachmentId ?? null,
+            status: a.status,
+            note: a.note ?? null,
+            skip_gate_reason: a.skip_gate_reason ?? null,
+          },
+          actor,
+          a.session_id ?? null,
+        );
+        return ok(
+          res,
+          `已入账 ${res.item.placeholder}（${res.item.kind_label}｜${res.item.status_label}）。正文中请用 ${res.item.placeholder} 引用。`,
+        );
+      }),
+  );
+
+  server.registerTool(
+    'list_evidence',
+    {
+      title: 'S5 查看证据台账与槽位缺口',
+      description:
+        '列出项目的证据台账（支持按 section_key、kind、status 与全文关键词筛选），并同时返回大纲各节的证据/引证槽位覆盖统计（slot_coverage）与待 Jasmine 补充的缺口清单（gaps）。',
+      inputSchema: {
+        project_id: z.string().trim().min(1).max(64),
+        section_key: z.string().trim().max(40).optional(),
+        include_global: z.boolean().default(true).describe('按 section_key 筛选时是否同时包含未限定章节的通用证据'),
+        kind: z.enum(EVIDENCE_KINDS).optional(),
+        status: z.enum(EVIDENCE_STATUSES).optional(),
+        q: z.string().trim().max(100).optional(),
+      },
+      annotations: { readOnlyHint: true },
+    },
+    async (a) =>
+      domainGuard(async () => {
+        const p = await resolveProject(a.project_id);
+        return ok(
+          await listEvidence(db, p.id, {
+            section_key: a.section_key,
+            include_global: a.include_global,
+            kind: a.kind,
+            status: a.status,
+            q: a.q,
+          }),
+        );
+      }),
+  );
+
+  server.registerTool(
+    'update_evidence',
+    {
+      title: 'S5 更新证据或补齐缺口',
+      description:
+        '按证据 ID 或编号（如 "E3"）更新台账条目：用于当 Jasmine 提供了缺失材料时将 status="needs_user" 的缺口项补齐为实证证据、补充精确 pdf_page、改挂 section_key 或更新摘录（库内引语同样自动重跑逐字核验）。',
+      inputSchema: {
+        project_id: z.string().trim().min(1).max(64),
+        evidence_id: z.string().trim().min(1).max(64).describe('证据 ID（ev_...）或台账编号（如 E3）'),
+        kind: z.enum(EVIDENCE_KINDS).optional(),
+        section_key: z
+          .string()
+          .trim()
+          .regex(/^[a-z0-9_-]{1,40}$/)
+          .nullable()
+          .optional(),
+        slot_hint: z.string().trim().max(500).nullable().optional(),
+        paper_id: z.string().trim().max(64).nullable().optional(),
+        pdf_page: z.number().int().min(1).max(5000).nullable().optional(),
+        claim_or_summary: z.string().trim().min(2).max(5000).optional(),
+        excerpt: z.string().trim().max(10000).nullable().optional(),
+        source_citation: z.string().trim().max(2000).nullable().optional(),
+        attachment_id: z.string().trim().max(64).nullable().optional(),
+        status: z.enum(EVIDENCE_STATUSES).optional(),
+        note: z.string().trim().max(2000).nullable().optional(),
+        ...writeMeta,
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false },
+    },
+    async (a) =>
+      domainGuard(async () => {
+        const p = await resolveProject(a.project_id);
+        const updated = await updateEvidence(
+          db,
+          p.id,
+          a.evidence_id,
+          {
+            kind: a.kind,
+            section_key: a.section_key,
+            slot_hint: a.slot_hint,
+            paper_id: a.paper_id,
+            pdf_page: a.pdf_page,
+            claim_or_summary: a.claim_or_summary,
+            excerpt: a.excerpt,
+            source_citation: a.source_citation,
+            attachment_id: a.attachment_id,
+            status: a.status,
+            note: a.note,
+          },
+          actorOf(ctx, a),
+          a.session_id ?? null,
+        );
+        return ok(updated, `已更新 ${updated.placeholder}（当前状态：${updated.status_label}）。`);
+      }),
+  );
+
+  server.registerTool(
+    'delete_evidence',
+    {
+      title: '删除证据台账条目',
+      description: '删除冗余或废弃的证据条目（支持传 ev_... 或 E3；其余条目的编号保持不变，不会导致已有 [[E..]] 错位）。',
+      inputSchema: {
+        project_id: z.string().trim().min(1).max(64),
+        evidence_id: z.string().trim().min(1).max(64),
+        ...writeMeta,
+      },
+      annotations: { readOnlyHint: false, destructiveHint: true },
+    },
+    async (a) =>
+      domainGuard(async () => {
+        const p = await resolveProject(a.project_id);
+        const okDel = await deleteEvidence(db, p.id, a.evidence_id, actorOf(ctx, a));
+        if (!okDel) return fail(`未找到证据 ${a.evidence_id}。`);
+        return ok({ deleted: true, evidence_id: a.evidence_id });
+      }),
+  );
+
+  server.registerTool(
+    'get_project_attachment',
+    {
+      title: '查看项目外部附件与 CSV/文本摘要',
+      description:
+        '不传 attachment_id 时列出该项目所有外部附件（含 CSV 列名/行数摘要）；传入 attachment_id 时按 offset/max_chars 分段读取附件提取出的文本或表格内容。',
+      inputSchema: {
+        project_id: z.string().trim().min(1).max(64),
+        attachment_id: z.string().trim().max(64).optional(),
+        offset: z.number().int().min(0).default(0),
+        max_chars: z.number().int().min(200).max(60000).default(12000),
+        kind: z.enum(ATTACHMENT_KINDS).optional(),
+      },
+      annotations: { readOnlyHint: true },
+    },
+    async (a) =>
+      domainGuard(async () => {
+        const p = await resolveProject(a.project_id);
+        if (!a.attachment_id) {
+          const list = await listProjectAttachments(db, p.id);
+          return ok({ attachments: a.kind ? list.filter((x) => x.kind === a.kind) : list });
+        }
+        const detail = await readProjectAttachment(db, p.id, a.attachment_id.trim(), {
+          offset: a.offset,
+          max_chars: a.max_chars,
+        });
+        if (!detail) return fail(`未找到附件 ${a.attachment_id}。`);
+        return ok(detail);
+      }),
+  );
+
+  server.registerTool(
+    'get_section_brief',
+    {
+      title: 'S6 分节写作简报',
+      description:
+        '起草或大改任意一节前必先调用（并先读 get_reading_guide("project_drafting")）。一次性组装指定 section_key 的：大纲任务与字数预算、前后节衔接上下文、题卡与论证框架锚点、主投期刊风格档案与禁忌、按本节修辞动作匹配的去事实化句法骨架卡、相关理论模型、本节可用 [[E..]] 证据与缺口、Jasmine 的项目批注及本节现有草稿。',
+      inputSchema: {
+        project_id: z.string().trim().min(1).max(64),
+        section_key: z
+          .string()
+          .trim()
+          .regex(/^[a-z0-9_-]{1,40}$/)
+          .describe('大纲中的章节键，如 s1_intro'),
+      },
+      annotations: { readOnlyHint: true },
+    },
+    async (a) =>
+      domainGuard(async () => {
+        const p = await resolveProject(a.project_id);
+        return ok(await getSectionBrief(db, p.id, a.section_key));
       }),
   );
 

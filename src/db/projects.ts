@@ -1,3 +1,9 @@
+import {
+  countAcademicWords,
+  detectDraftStyleWarnings,
+  detectStyleCardCopyOverlaps,
+  extractEvidenceCodesFromMarkdown,
+} from '../domain/draft-checks';
 import type { Actor } from '../env';
 import { clip, newId, nowIso, parseJson } from '../lib/util';
 import { ARTIFACT_CONTENT_SCHEMAS, type ProjectPreferences } from '../schemas';
@@ -9,9 +15,9 @@ import {
   PROJECT_STAGE_LABELS,
   type ArtifactKind,
   type ArtifactStatus,
-  type P4AArtifactKind,
   type ProjectStage,
   type ProjectStatus,
+  type WritableArtifactKind,
 } from '../shared/constants';
 import { activityStmt } from './activity';
 import { getJournal, getJournalProfileBundle } from './journals';
@@ -313,7 +319,7 @@ export async function checkGate(db: D1Database, projectId: string, kind: Artifac
 
 export interface SaveArtifactInput {
   project_id: string;
-  kind: P4AArtifactKind;
+  kind: WritableArtifactKind;
   section_key?: string | null;
   content_md: string;
   content_json: Record<string, unknown>;
@@ -341,9 +347,31 @@ function collectPaperIds(v: unknown, out: Set<string>, key = ''): void {
   }
 }
 
+interface OutlineSecLite {
+  section_key: string;
+  heading: string;
+  section_type: string;
+  word_budget: number;
+}
+
+async function readOutlineSectionsLite(db: D1Database, projectId: string): Promise<OutlineSecLite[] | null> {
+  const outline = await getEffectiveArtifact(db, projectId, 'outline');
+  if (!outline || !Array.isArray(outline.content_json.sections)) return null;
+  return (outline.content_json.sections as Record<string, unknown>[])
+    .filter((s) => s && typeof s.section_key === 'string')
+    .map((s) => ({
+      section_key: String(s.section_key),
+      heading: String(s.heading ?? s.section_key),
+      section_type: String(s.section_type ?? 'introduction'),
+      word_budget: typeof s.word_budget === 'number' ? s.word_budget : 2000,
+    }));
+}
+
 async function validateArtifactContent(
   db: D1Database,
-  kind: P4AArtifactKind,
+  project: WritingProjectRow,
+  kind: WritableArtifactKind,
+  sectionKey: string | null,
   json: Record<string, unknown>,
   md: string,
 ): Promise<{ content: Record<string, unknown>; warnings: string[] }> {
@@ -409,6 +437,126 @@ async function validateArtifactContent(
     }
   }
 
+  if (kind === 'section_draft') {
+    if (!sectionKey || !/^[a-z0-9_-]{1,40}$/.test(sectionKey)) {
+      throw new DomainValidationError(
+        'invalid_content',
+        '保存分节草稿（section_draft）必须提供合法的 section_key（与大纲章节的 section_key 一致，如 s1_intro）。',
+      );
+    }
+    const outlineSecs = await readOutlineSectionsLite(db, project.id);
+    const matchedOutlineSec = outlineSecs?.find((s) => s.section_key === sectionKey) ?? null;
+    if (outlineSecs && outlineSecs.length > 0 && !matchedOutlineSec) {
+      throw new DomainValidationError(
+        'unknown_section_key',
+        `结构（outline）中不存在 section_key="${sectionKey}"；可选章节：${outlineSecs.map((s) => s.section_key).join('、')}。`,
+      );
+    }
+
+    // 1. 证据台账 [[E..]] 零幻觉硬校验
+    const mdCodes = extractEvidenceCodesFromMarkdown(md);
+    const declaredCodes = ((content.evidence_codes_used as string[] | undefined) ?? []).map((c) => `E${Number(c.slice(1))}`);
+    const allReferencedCodes = [...new Set([...mdCodes, ...declaredCodes])];
+
+    const { results: evRows } = await db
+      .prepare('SELECT code, kind, status, exact_quote_verified, excerpt FROM evidence_items WHERE project_id = ?')
+      .bind(project.id)
+      .all<{ code: string; kind: string; status: string; exact_quote_verified: number; excerpt: string | null }>();
+    const evByCode = new Map(evRows.map((r) => [r.code.toUpperCase(), r]));
+
+    const missingCodes = allReferencedCodes.filter((c) => !evByCode.has(c.toUpperCase()));
+    if (missingCodes.length > 0) {
+      throw new DomainValidationError(
+        'unknown_evidence_codes',
+        `分节稿引用了证据台账中不存在的编号：${missingCodes.join('、')}。一切引注必须先通过 add_evidence 登记核验后再写入正文。`,
+      );
+    }
+
+    const unreadyCodes = mdCodes.filter((c) => evByCode.get(c.toUpperCase())?.status === 'needs_user');
+    if (unreadyCodes.length > 0) {
+      throw new DomainValidationError(
+        'unready_evidence_cited',
+        `分节稿在正文中引用了尚未补齐的缺口项（status="needs_user"）：${unreadyCodes.join('、')}。请待 Jasmine 补充材料调用 update_evidence 后再引注，或暂将该处记入 open_issues。`,
+      );
+    }
+
+    if (mdCodes.length === 0) {
+      warnings.push('本节正文未包含任何 [[E..]] 证据台账引用，请核查是否遗漏文献或经验材料出处。');
+    }
+    const unusedDeclared = declaredCodes.filter((c) => !mdCodes.includes(c));
+    if (unusedDeclared.length > 0) {
+      warnings.push(`content_json.evidence_codes_used 中列出的 ${unusedDeclared.join('、')} 未在正文 [[E..]] 中出现，已以正文实引为准对齐。`);
+    }
+
+    // 2. 直接引语 vs 观点转述一致性检查
+    const directQuoteWithCite = [...md.matchAll(/“([^”\n]{10,})”\s*\[\[([^\]]+)\]\]/g)];
+    for (const qm of directQuoteWithCite) {
+      const codesInBracket = [...qm[2]!.matchAll(/\bE(\d+)\b/gi)].map((m) => `E${Number(m[1])}`);
+      const citedItems = codesInBracket.map((c) => evByCode.get(c)).filter(Boolean);
+      if (
+        citedItems.length > 0 &&
+        citedItems.every((it) => it!.kind === 'library_paraphrase' && !it!.exact_quote_verified)
+      ) {
+        warnings.push(
+          `直接引语「“${qm[1]!.slice(0, 18)}……”」所挂 [[${codesInBracket.join(', ')}]] 系未逐字核验的观点转述（library_paraphrase），请改为间接转述或补充经逐字核验的 library_quote。`,
+        );
+      }
+    }
+
+    // 3. 防照抄文法卡片原句比对
+    const refCardIds = ((content.style_card_ids_referenced as string[] | undefined) ?? []).filter(Boolean);
+    const cardMap = new Map<string, { id: string; original_excerpt: string }>();
+    if (refCardIds.length > 0) {
+      const slice = refCardIds.slice(0, 50);
+      const { results: refCards } = await db
+        .prepare(`SELECT id, original_excerpt FROM style_cards WHERE id IN (${slice.map(() => '?').join(',')})`)
+        .bind(...slice)
+        .all<{ id: string; original_excerpt: string }>();
+      for (const c of refCards) cardMap.set(c.id, c);
+    }
+    const primaryJid = project.target_journal_ids[0] ?? null;
+    const secType = matchedOutlineSec?.section_type ?? null;
+    const poolWhere = ["review_status != 'rejected'"];
+    const poolBinds: unknown[] = [];
+    if (primaryJid) {
+      poolWhere.push('journal_id = ?');
+      poolBinds.push(primaryJid);
+    }
+    if (secType) {
+      poolWhere.push('section_type = ?');
+      poolBinds.push(secType);
+    }
+    const { results: poolCards } = await db
+      .prepare(`SELECT id, original_excerpt FROM style_cards WHERE ${poolWhere.join(' AND ')} LIMIT 50`)
+      .bind(...poolBinds)
+      .all<{ id: string; original_excerpt: string }>();
+    for (const c of poolCards) cardMap.set(c.id, c);
+
+    const verifiedQuotes = evRows
+      .filter((r) => Boolean(r.exact_quote_verified) && Boolean(r.excerpt))
+      .map((r) => r.excerpt!);
+    const copyHits = detectStyleCardCopyOverlaps(md, [...cardMap.values()], verifiedQuotes);
+    for (const h of copyHits.slice(0, 5)) {
+      warnings.push(`疑似照搬文法卡片 ${h.card_id} 原句表述（连续重合片段：「${h.overlap}」）；只允许借鉴句法骨架，请改写具体措辞与史实。`);
+    }
+
+    // 4. 实测字数与预算核对
+    const actualWords = countAcademicWords(md);
+    content.section_key = sectionKey;
+    content.evidence_codes_used = mdCodes;
+    content.word_count = actualWords;
+    if (matchedOutlineSec && matchedOutlineSec.word_budget > 0) {
+      const diffRatio = Math.abs(actualWords - matchedOutlineSec.word_budget) / matchedOutlineSec.word_budget;
+      if (diffRatio > 0.2) {
+        warnings.push(`本节实测约 ${actualWords} 字，偏离结构预算（${matchedOutlineSec.word_budget} 字）超过 20%。`);
+      }
+    }
+
+    // 5. 去 AI 腔、机械段首与裸引注检查
+    warnings.push(...detectDraftStyleWarnings(md));
+    return { content, warnings };
+  }
+
   const hits = TEMPLATE_PHRASES.filter((p) => md.includes(p));
   if (/首先[\s\S]{0,400}其次/.test(md)) hits.push('首先……其次');
   if (hits.length) warnings.push(`content_md 含模板腔：${hits.join('、')}`);
@@ -418,8 +566,13 @@ async function validateArtifactContent(
 export async function saveProjectArtifact(db: D1Database, input: SaveArtifactInput, actor: Actor) {
   const project = await getWritingProject(db, input.project_id);
   if (!project) throw new DomainValidationError('not_found', `写作项目 ${input.project_id} 不存在。`);
-  const sectionKey = input.section_key?.trim() || null;
-  const { content, warnings } = await validateArtifactContent(db, input.kind, input.content_json, input.content_md);
+  const jsonSecKey = typeof input.content_json.section_key === 'string' ? input.content_json.section_key.trim() : '';
+  const sectionKey =
+    input.kind === 'section_draft' ? (input.section_key?.trim() || jsonSecKey || null) : (input.section_key?.trim() || null);
+  if (input.kind !== 'section_draft' && sectionKey) {
+    throw new DomainValidationError('invalid_content', `产物类型「${input.kind}」不支持设置 section_key（仅 section_draft 使用）。`);
+  }
+  const { content, warnings } = await validateArtifactContent(db, project, input.kind, sectionKey, input.content_json, input.content_md);
   warnings.push(...(input.extra_warnings ?? []));
   const now = nowIso();
 
@@ -428,6 +581,9 @@ export async function saveProjectArtifact(db: D1Database, input: SaveArtifactInp
     const cur = await getArtifact(db, input.artifact_id);
     if (!cur || cur.project_id !== project.id) throw new DomainValidationError('not_found', `产物 ${input.artifact_id} 不存在或不属于该项目。`);
     if (cur.kind !== input.kind) throw new DomainValidationError('invalid_content', `产物 ${cur.id} 类型为 ${cur.kind}，与 ${input.kind} 不符。`);
+    if (input.kind === 'section_draft' && cur.section_key !== sectionKey) {
+      throw new DomainValidationError('invalid_content', `产物 ${cur.id} 所属章节为 ${cur.section_key}，与传入的 ${sectionKey} 不符。`);
+    }
     if (cur.status !== 'draft') {
       throw new DomainValidationError(
         cur.status === 'approved' ? 'already_approved' : 'invalid_status',
@@ -445,7 +601,7 @@ export async function saveProjectArtifact(db: D1Database, input: SaveArtifactInp
         action: 'update',
         entity_type: 'project_artifact',
         entity_id: cur.id,
-        summary: `${project.title}｜${ARTIFACT_KIND_LABELS[input.kind]} v${cur.version}（原地修订草稿）`,
+        summary: `${project.title}｜${ARTIFACT_KIND_LABELS[input.kind]}${sectionKey ? `(${sectionKey})` : ''} v${cur.version}（原地修订草稿）`,
       }),
     ]);
     return { artifact: (await getArtifact(db, cur.id))!, gate_skipped: false, created: false };
@@ -576,8 +732,21 @@ export async function reviewProjectArtifact(db: D1Database, id: string, input: R
         );
       }
     }
-    const after = STAGE_AFTER_APPROVE[art.kind];
-    if (after && stageIdx(after) > stageIdx(stage)) stage = after;
+    if (art.kind === 'section_draft') {
+      const outlineSecs = await readOutlineSectionsLite(db, art.project_id);
+      const { results: apvSecs } = await db
+        .prepare(`SELECT DISTINCT section_key FROM project_artifacts WHERE project_id = ? AND kind = 'section_draft' AND status = 'approved' AND id != ?`)
+        .bind(art.project_id, id)
+        .all<{ section_key: string | null }>();
+      const approvedSet = new Set(apvSecs.map((r) => r.section_key).filter(Boolean));
+      if (art.section_key) approvedSet.add(art.section_key);
+      const allDone = Boolean(outlineSecs && outlineSecs.length > 0 && outlineSecs.every((s) => approvedSet.has(s.section_key)));
+      const targetAfter: ProjectStage = allDone ? 'review' : 'drafting';
+      if (stageIdx(targetAfter) > stageIdx(stage)) stage = targetAfter;
+    } else {
+      const after = STAGE_AFTER_APPROVE[art.kind];
+      if (after && stageIdx(after) > stageIdx(stage)) stage = after;
+    }
   }
   stmts.push(db.prepare('UPDATE writing_projects SET current_stage = ?, updated_at = ? WHERE id = ?').bind(stage, now, project.id));
   stmts.push(
@@ -585,7 +754,7 @@ export async function reviewProjectArtifact(db: D1Database, id: string, input: R
       action: input.decision === 'approve' ? 'approve' : 'reject',
       entity_type: 'project_artifact',
       entity_id: id,
-      summary: `${project.title}｜${ARTIFACT_KIND_LABELS[art.kind]} v${art.version}${input.note ? `｜${input.note}` : ''}`,
+      summary: `${project.title}｜${ARTIFACT_KIND_LABELS[art.kind]}${art.section_key ? `(${art.section_key})` : ''} v${art.version}${input.note ? `｜${input.note}` : ''}`,
     }),
   );
   await db.batch(stmts);
@@ -596,27 +765,88 @@ export async function reviewProjectArtifact(db: D1Database, id: string, input: R
 // 项目全景状态
 // ---------------------------------------------------------------------------
 
-const GATED_ORDER: ArtifactKind[] = ['brief', 'landscape', 'topic_candidates', 'topic_card', 'argument', 'outline'];
+const SINGLETON_ORDER: ArtifactKind[] = ['brief', 'landscape', 'topic_candidates', 'topic_card', 'argument', 'outline'];
+const GATED_ORDER: ArtifactKind[] = ['brief', 'landscape', 'topic_candidates', 'topic_card', 'argument', 'outline', 'section_draft'];
 
-function nextStepText(byKind: Map<ArtifactKind, ArtifactHeader[]>): string {
+interface EvidenceSummaryCounts {
+  total: number;
+  verified: number;
+  unverified_external: number;
+  needs_user: number;
+  attachment_count: number;
+}
+
+function draftingNextStep(
+  sectionDrafts: ArtifactHeader[],
+  outlineSecs: OutlineSecLite[],
+  ev: EvidenceSummaryCounts,
+  withNote: (s: string) => string,
+): string {
+  const gapNote = ev.needs_user > 0 ? `（当前仍有 ${ev.needs_user} 项 status="needs_user" 的证据缺口待 Jasmine 补充材料。）` : '';
+  if (ev.total === 0 && sectionDrafts.length === 0) {
+    return withNote(
+      '调用 get_reading_guide("project_drafting")，对照大纲各节证据与引证槽位，先用 verify_citation 核查库内引文并调用 add_evidence 建立证据台账；库内无法满足的材料以 status="needs_user" 登记缺口清单并请 Jasmine 补充。',
+    );
+  }
+  for (const sec of outlineSecs) {
+    const list = sectionDrafts.filter((a) => a.section_key === sec.section_key);
+    const apv = list.find((a) => a.status === 'approved');
+    if (apv) continue;
+    const dr = list.find((a) => a.status === 'draft');
+    if (dr) {
+      return withNote(
+        `向 Jasmine 展示分节草稿「${sec.heading}」（${sec.section_key} v${dr.version}），说明字数、已用证据 [[E..]] 与待决问题，她明确认可后调用 review_project_artifact(approve)。${gapNote}`,
+      );
+    }
+    return withNote(
+      `调用 get_reading_guide("project_drafting") 与 get_section_brief(section_key="${sec.section_key}")，按句法骨架与已入账证据 [[E..]] 起草「${sec.heading}」，再 save_project_artifact(kind="section_draft", section_key="${sec.section_key}")。${gapNote}`,
+    );
+  }
+  if (outlineSecs.length > 0) {
+    return withNote(
+      `全部 ${outlineSecs.length} 个章节均已获 Jasmine 认可！P4-B（S5 证据台账 → S6 分节成文）已完成，待 P4-C（S7 统稿审查与模拟审稿、S8 Word/Markdown 导出）开放后即可统稿导出。${gapNote}`,
+    );
+  }
+  const anyDraft = sectionDrafts.find((a) => a.status === 'draft');
+  if (anyDraft) {
+    return withNote(
+      `向 Jasmine 展示分节草稿（${anyDraft.section_key} v${anyDraft.version}），她明确认可后调用 review_project_artifact(approve)。${gapNote}`,
+    );
+  }
+  return withNote(`继续调用 get_section_brief 与 save_project_artifact(kind="section_draft") 推进后续章节。${gapNote}`);
+}
+
+function nextStepText(
+  byKind: Map<ArtifactKind, ArtifactHeader[]>,
+  outlineSecs: OutlineSecLite[],
+  ev: EvidenceSummaryCounts,
+): string {
   const has = (k: ArtifactKind, s?: ArtifactStatus) => (byKind.get(k) ?? []).some((a) => (s ? a.status === s : a.status === 'draft' || a.status === 'approved'));
   const approved = (k: ArtifactKind) => has(k, 'approved');
   const draft = (k: ArtifactKind) => has(k, 'draft');
+  const sectionDrafts = (byKind.get('section_draft') ?? []).filter((a) => a.status === 'draft' || a.status === 'approved');
+
   // 从最远阶段倒推：若下游已认可（上游经 Jasmine 明确跳过门禁），以下游为准，并提示未认可的上游。
   const order: ArtifactKind[] = ['brief', 'landscape', 'topic_card', 'argument', 'outline'];
   let furthest = -1;
   order.forEach((k, i) => {
     if (approved(k)) furthest = i;
   });
-  const skipped = order.slice(0, Math.max(furthest, 0)).filter((k) => !approved(k));
+  const inDraftingOrEvidence = furthest >= 4 || sectionDrafts.length > 0 || ev.total > 0;
+  const checkUpTo = inDraftingOrEvidence ? order.length : Math.max(furthest, 0);
+  const skipped = order.slice(0, checkUpTo).filter((k) => !approved(k));
   const skippedNote = skipped.length ? `（注意：${skipped.map((k) => ARTIFACT_KIND_LABELS[k]).join('、')}尚未认可，系经门禁跳过推进，可择机补认可。）` : '';
   const withNote = (s: string) => s + skippedNote;
+
+  if (inDraftingOrEvidence) {
+    return draftingNextStep(sectionDrafts, outlineSecs, ev, withNote);
+  }
   if (furthest >= 2) {
     if (!has('argument')) return withNote('调用 get_reading_guide("project_argument")，搭建论证框架（机制可观察推论、2–4 个竞争性解释及排他检验、边界条件、案例选择逻辑）。');
     if (!approved('argument')) return withNote('向 Jasmine 展示论证框架，重点征询竞争性解释的排他检验与案例选择逻辑，确认后 approve。');
     if (!has('outline')) return withNote('调用 get_reading_guide("project_outline")，对齐目标期刊档案与修辞动作分布生成期刊化结构。');
     if (!approved('outline')) return withNote('向 Jasmine 展示期刊化结构（各节功能、修辞动作序列、字数、证据与引证槽位），确认后 approve。');
-    return withNote('P4-A（S0–S4）已全部认可。证据台账与分节成文（P4-B）尚未开放，可先按结构中的证据槽位整理材料。');
+    return draftingNextStep(sectionDrafts, outlineSecs, ev, withNote);
   }
   if (furthest >= 1 && !approved('brief')) {
     // 版图已认可但立项卡未认可（跳过）——继续按选题推进
@@ -636,7 +866,7 @@ function nextStepText(byKind: Map<ArtifactKind, ArtifactHeader[]>): string {
   if (!approved('argument')) return '向 Jasmine 展示论证框架，重点征询竞争性解释的排他检验与案例选择逻辑，确认后 approve。';
   if (!has('outline')) return '调用 get_reading_guide("project_outline")，对齐目标期刊档案与修辞动作分布生成期刊化结构。';
   if (!approved('outline')) return '向 Jasmine 展示期刊化结构（各节功能、修辞动作序列、字数、证据与引证槽位），确认后 approve。';
-  return 'P4-A（S0–S4）已全部认可。证据台账与分节成文（P4-B）尚未开放，可先按结构中的证据槽位整理材料。';
+  return draftingNextStep(sectionDrafts, outlineSecs, ev, withNote);
 }
 
 export async function getProjectState(db: D1Database, projectId: string) {
@@ -682,7 +912,7 @@ export async function getProjectState(db: D1Database, projectId: string) {
     });
   }
 
-  const artifacts = GATED_ORDER.filter((k) => byKind.has(k)).map((k) => {
+  const artifacts = SINGLETON_ORDER.filter((k) => byKind.has(k)).map((k) => {
     const list = byKind.get(k)!;
     const eff = list.find((a) => a.status === 'approved') ?? list.find((a) => a.status === 'draft') ?? null;
     return {
@@ -693,20 +923,108 @@ export async function getProjectState(db: D1Database, projectId: string) {
     };
   });
 
-  const [notesRes, sessRes, radarRes] = await db.batch([
+  const outlineSecs = (await readOutlineSectionsLite(db, projectId)) ?? [];
+  const [notesRes, sessRes, radarRes, evRes, attRes] = await db.batch([
     db.prepare('SELECT id, author, kind, content, created_at FROM notes WHERE project_id = ? ORDER BY created_at DESC LIMIT 50').bind(projectId),
     db
       .prepare('SELECT id, client, goal, started_at, ended_at, summary, decisions, open_questions FROM reading_sessions WHERE project_id = ? ORDER BY started_at DESC LIMIT 5')
       .bind(projectId),
     db.prepare('SELECT count(*) AS n FROM external_radar_items WHERE project_id = ? OR project_id IS NULL').bind(projectId),
+    db.prepare('SELECT section_key, status, count(*) AS n FROM evidence_items WHERE project_id = ? GROUP BY section_key, status').bind(projectId),
+    db.prepare('SELECT count(*) AS n FROM project_attachments WHERE project_id = ?').bind(projectId),
   ]);
+
+  const evRows = (evRes?.results ?? []) as { section_key: string | null; status: string; n: number }[];
+  let evVerified = 0;
+  let evExternal = 0;
+  let evNeedsUser = 0;
+  const evUsableBySec = new Map<string, number>();
+  const evGapBySec = new Map<string, number>();
+  for (const r of evRows) {
+    if (r.status === 'verified') evVerified += r.n;
+    else if (r.status === 'unverified_external') evExternal += r.n;
+    else if (r.status === 'needs_user') evNeedsUser += r.n;
+    if (r.section_key) {
+      if (r.status === 'needs_user') evGapBySec.set(r.section_key, (evGapBySec.get(r.section_key) ?? 0) + r.n);
+      else evUsableBySec.set(r.section_key, (evUsableBySec.get(r.section_key) ?? 0) + r.n);
+    }
+  }
+  const evidenceSummary: EvidenceSummaryCounts = {
+    total: evVerified + evExternal + evNeedsUser,
+    verified: evVerified,
+    unverified_external: evExternal,
+    needs_user: evNeedsUser,
+    attachment_count: ((attRes?.results?.[0] ?? {}) as { n?: number }).n ?? 0,
+  };
+
+  // 分节写作进度（按 outline 章节顺序排列，并兜底展示可能因大纲调整而脱节的历史分节稿）
+  const sectionDraftList = byKind.get('section_draft') ?? [];
+  const outlineApprovedAt = latestApprovedAt('outline');
+  const seenKeys = new Set<string>();
+  const sectionProgress = [];
+  for (const sec of outlineSecs) {
+    seenKeys.add(sec.section_key);
+    const list = sectionDraftList.filter((a) => a.section_key === sec.section_key);
+    const eff = list.find((a) => a.status === 'approved') ?? list.find((a) => a.status === 'draft') ?? null;
+    const effTime = eff ? (eff.reviewed_at ?? eff.updated_at) : null;
+    sectionProgress.push({
+      section_key: sec.section_key,
+      heading: sec.heading,
+      word_budget: sec.word_budget,
+      in_current_outline: true,
+      evidence_usable_count: evUsableBySec.get(sec.section_key) ?? 0,
+      evidence_gap_count: evGapBySec.get(sec.section_key) ?? 0,
+      effective: eff && {
+        id: eff.id,
+        version: eff.version,
+        status: eff.status,
+        warnings: eff.warnings,
+        stale: Boolean(eff.status === 'approved' && outlineApprovedAt && effTime && outlineApprovedAt > effTime),
+      },
+      versions: list.map((a) => ({
+        id: a.id,
+        version: a.version,
+        status: a.status,
+        client: a.client,
+        model: a.model,
+        created_at: a.created_at,
+        review_note: a.review_note,
+      })),
+    });
+  }
+  for (const orphan of sectionDraftList) {
+    if (!orphan.section_key || seenKeys.has(orphan.section_key)) continue;
+    seenKeys.add(orphan.section_key);
+    const list = sectionDraftList.filter((a) => a.section_key === orphan.section_key);
+    const eff = list.find((a) => a.status === 'approved') ?? list.find((a) => a.status === 'draft') ?? null;
+    sectionProgress.push({
+      section_key: orphan.section_key,
+      heading: `${orphan.section_key}（不在当前结构中）`,
+      word_budget: null,
+      in_current_outline: false,
+      evidence_usable_count: evUsableBySec.get(orphan.section_key) ?? 0,
+      evidence_gap_count: evGapBySec.get(orphan.section_key) ?? 0,
+      effective: eff && { id: eff.id, version: eff.version, status: eff.status, warnings: eff.warnings, stale: true },
+      versions: list.map((a) => ({
+        id: a.id,
+        version: a.version,
+        status: a.status,
+        client: a.client,
+        model: a.model,
+        created_at: a.created_at,
+        review_note: a.review_note,
+      })),
+    });
+  }
 
   return {
     project: { ...project, stage_label: PROJECT_STAGE_LABELS[project.current_stage] },
     target_journals: targetJournals,
     gates,
     artifacts,
-    next_step: nextStepText(byKind),
+    evidence_summary: evidenceSummary,
+    section_progress: sectionProgress,
+    next_step: nextStepText(byKind, outlineSecs, evidenceSummary),
     project_notes: notesRes?.results ?? [],
     recent_sessions: sessRes?.results ?? [],
     radar_item_count: ((radarRes?.results?.[0] ?? {}) as { n?: number }).n ?? 0,

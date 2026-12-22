@@ -4,22 +4,24 @@
 
 ## 一、阶段与产物
 
-| 阶段 | 产物 kind | 由谁生成 | 规范 |
+| 阶段 | 产物 / 台账 | 由谁生成 | 规范 |
 |---|---|---|---|
 | S0 立项 | `brief` | `create_writing_project` 自动生成 | 本文 |
 | S1 文献版图 | `landscape` | `build_topic_landscape` 计算 | `project_topic` |
 | S2 选题 | `topic_candidates` → `topic_card` | 你起草，Jasmine 选择 | `project_topic` |
 | S3 论证框架 | `argument` | 你起草 | `project_argument` |
 | S4 期刊化结构 | `outline` | 你起草 | `project_outline` |
-| S5–S8 | 证据台账、分节成文、统稿审查、导出 | 后续开放 | — |
+| S5 证据台账 | `evidence_items` + `project_attachments` | `add_evidence`（库内自动逐字核验 + 外部材料/缺口清单） | `project_drafting` |
+| S6 分节成文 | `section_draft`（按 `section_key` 独立版本链） | `get_section_brief` → 你逐节起草，Jasmine 逐节认可 | `project_drafting` |
+| S7–S8 | 统稿审查、模拟审稿、Markdown/Word 导出 | P4-C 后续开放 | — |
 
-每类产物都有版本链（v1、v2……），状态为 `draft`（草稿）/ `approved`（已认可）/ `rejected`（已驳回）/ `superseded`（被新版取代）。
+每类产物都有版本链（v1、v2……），状态为 `draft`（草稿）/ `approved`（已认可）/ `rejected`（已驳回）/ `superseded`（被新版取代）；`section_draft` 按大纲各节的 `section_key` 独立演进版本并逐节落槌。
 
 ## 二、严格门禁
 
-- 写入 `landscape` 须 `brief` 已认可；写入 `topic_candidates` 须 `landscape` 已认可；写入 `topic_card` 须已有候选清单；写入 `argument` 须 `topic_card` 已认可；写入 `outline` 须 `argument` 已认可。
+- 写入 `landscape` 须 `brief` 已认可；写入 `topic_candidates` 须 `landscape` 已认可；写入 `topic_card` 须已有候选清单；写入 `argument` 须 `topic_card` 已认可；写入 `outline` 须 `argument` 已认可；建立证据台账（`add_evidence`）与写入分节草稿（`section_draft`）均须 `outline` 已认可，且分节稿正文只能引用已入账且非 `needs_user` 的 `[[E..]]` 证据编号。
 - 门禁未开时写入会被拒绝（`gate_locked`）。**唯一例外**：Jasmine 明确说“跳过/先不管版图，直接……”之类的话，你把她的原话填进 `skip_gate_reason` 重新提交，系统会留痕。不得自行推断“她大概同意跳过”。
-- 上游产物出新版并被认可后，下游已认可产物会被标记 `stale`（陈旧）。此时应提醒 Jasmine，并商量是否据新上游修订下游。
+- 上游产物（如 `outline`）出新版并被认可后，此前已认可的下游产物（含各节 `section_draft`）会被标记 `stale`（陈旧）。此时应提醒 Jasmine，并商量是否据新结构修订对应分节稿。
 
 ## 三、落槌规则（review_project_artifact）
 

@@ -1,5 +1,15 @@
 import { z } from 'zod';
-import { FACETS, NOTE_KINDS, NOTE_TARGETS, PAGE_QUALITIES, SECTION_TYPES, TEXT_SOURCES } from './shared/constants';
+import {
+  ATTACHMENT_KINDS,
+  EVIDENCE_KINDS,
+  EVIDENCE_STATUSES,
+  FACETS,
+  NOTE_KINDS,
+  NOTE_TARGETS,
+  PAGE_QUALITIES,
+  SECTION_TYPES,
+  TEXT_SOURCES,
+} from './shared/constants';
 
 const shortText = z.string().trim().max(500);
 const longText = z.string().trim().max(20000);
@@ -376,6 +386,76 @@ export const outlineContentSchema = z
 /** landscape 通常由 build_topic_landscape 生成，仅要求为对象。 */
 export const landscapeContentSchema = z.object({}).loose();
 
+export const sectionDraftContentSchema = z
+  .object({
+    section_key: z
+      .string()
+      .trim()
+      .regex(/^[a-z0-9_-]{1,40}$/)
+      .optional()
+      .describe('大纲节点键（可省略，由外层 section_key 自动填入）'),
+    heading: z.string().trim().min(1).max(200).describe('本节标题'),
+    moves_used: strList(15, 200).default([]).describe('本节实际执行的修辞动作序列'),
+    evidence_codes_used: z
+      .array(z.string().trim().regex(/^E\d+$/i))
+      .max(120)
+      .default([])
+      .describe('本节正文中引用的证据台账编号（如 ["E1", "E3"]；服务器将与正文中的 [[E..]] 自动对齐核验）'),
+    style_card_ids_referenced: idList.optional().describe('借鉴了句法骨架的文法卡片 ID（供反照抄比对）'),
+    word_count: z.number().int().min(1).max(60000).optional(),
+    transition_to_next: z.string().trim().max(1500).optional().describe('与下一节的逻辑承接说明'),
+    open_issues: strList(12).default([]).describe('本节仍待补充的材料或需 Jasmine 拍板处'),
+  })
+  .loose();
+
+export const evidencePayloadSchema = z.object({
+  kind: z.enum(EVIDENCE_KINDS),
+  section_key: z
+    .string()
+    .trim()
+    .regex(/^[a-z0-9_-]{1,40}$/)
+    .nullable()
+    .optional()
+    .describe('挂接的大纲章节键（跨节通用可留空）'),
+  slot_hint: z.string().trim().max(500).nullable().optional().describe('对应大纲的证据槽位或引证槽位说明'),
+  paper_id: z.string().trim().max(64).nullable().optional().describe('库内论文 ID（library_quote / library_paraphrase 必填）'),
+  pdf_page: z.number().int().min(1).max(5000).nullable().optional().describe('PDF 页码（传入后服务器自动核验并转换印刷页码）'),
+  claim_or_summary: z.string().trim().min(2).max(5000).describe('该条证据支撑的论断、观点转述或缺口说明'),
+  excerpt: z
+    .string()
+    .trim()
+    .max(10000)
+    .nullable()
+    .optional()
+    .describe('原文摘录（library_quote 必填且将逐字核验；外部档案/数据/访谈也可贴关键摘录）'),
+  source_citation: z
+    .string()
+    .trim()
+    .max(2000)
+    .nullable()
+    .optional()
+    .describe('库外来源的完整题录/数据口径/档案卷宗号/访谈编号（库内来源自动生成规范页下注，无需手填）'),
+  attachment_id: z.string().trim().max(64).nullable().optional().describe('关联的项目外部附件 ID'),
+  status: z
+    .enum(EVIDENCE_STATUSES)
+    .optional()
+    .describe('仅在登记缺口清单时传 "needs_user"；库内/库外实证状态由服务器确定性判定'),
+  note: z.string().trim().max(2000).nullable().optional(),
+  skip_gate_reason: z.string().trim().max(2000).nullable().optional().describe('仅当 Jasmine 明确授权跳过 S4 结构门禁时填她原话'),
+});
+export type EvidencePayload = z.infer<typeof evidencePayloadSchema>;
+
+export const evidenceUpdateSchema = evidencePayloadSchema.omit({ skip_gate_reason: true }).partial();
+export type EvidenceUpdate = z.infer<typeof evidenceUpdateSchema>;
+
+export const attachmentTextPayloadSchema = z.object({
+  filename: z.string().trim().min(1).max(200),
+  content_text: z.string().min(1).max(500000),
+  mime_type: z.string().trim().max(120).optional(),
+  kind: z.enum(ATTACHMENT_KINDS).default('other'),
+  description: z.string().trim().max(1000).nullable().optional(),
+});
+
 export const ARTIFACT_CONTENT_SCHEMAS = {
   brief: briefContentSchema,
   landscape: landscapeContentSchema,
@@ -383,4 +463,5 @@ export const ARTIFACT_CONTENT_SCHEMAS = {
   topic_card: topicCardContentSchema,
   argument: argumentContentSchema,
   outline: outlineContentSchema,
+  section_draft: sectionDraftContentSchema,
 } as const;

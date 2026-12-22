@@ -116,9 +116,19 @@ export const ARTIFACT_KINDS = [
   'manuscript',
 ] as const;
 export type ArtifactKind = (typeof ARTIFACT_KINDS)[number];
-/** P4-A 已开放写入的产物类型。 */
+/** 当前已开放写入的产物类型（P4-A S0–S4 + P4-B S6 section_draft）。 */
 export const P4A_ARTIFACT_KINDS = ['brief', 'landscape', 'topic_candidates', 'topic_card', 'argument', 'outline'] as const;
 export type P4AArtifactKind = (typeof P4A_ARTIFACT_KINDS)[number];
+export const WRITABLE_ARTIFACT_KINDS = [
+  'brief',
+  'landscape',
+  'topic_candidates',
+  'topic_card',
+  'argument',
+  'outline',
+  'section_draft',
+] as const;
+export type WritableArtifactKind = (typeof WRITABLE_ARTIFACT_KINDS)[number];
 export const ARTIFACT_KIND_LABELS: Record<ArtifactKind, string> = {
   brief: '立项卡',
   landscape: '文献版图',
@@ -162,7 +172,48 @@ export const ARTIFACT_GATES: Partial<Record<ArtifactKind, { kind: ArtifactKind; 
   section_draft: { kind: 'outline', need: 'approved' },
 };
 
+export const EVIDENCE_KINDS = [
+  'library_quote',
+  'library_paraphrase',
+  'external_literature',
+  'data',
+  'archive',
+  'interview',
+  'other',
+] as const;
+export type EvidenceKind = (typeof EVIDENCE_KINDS)[number];
+export const EVIDENCE_KIND_LABELS: Record<EvidenceKind, string> = {
+  library_quote: '库内逐字引语',
+  library_paraphrase: '库内观点转述',
+  external_literature: '库外文献',
+  data: '数据与统计表',
+  archive: '档案与官方文件',
+  interview: '访谈与田野材料',
+  other: '其他外部材料',
+};
+
+export const EVIDENCE_STATUSES = ['verified', 'unverified_external', 'needs_user'] as const;
+export type EvidenceStatus = (typeof EVIDENCE_STATUSES)[number];
+export const EVIDENCE_STATUS_LABELS: Record<EvidenceStatus, string> = {
+  verified: '已核验（库内原文）',
+  unverified_external: '外部来源（未核验库内原文）',
+  needs_user: '缺口待补（需 Jasmine 提供材料）',
+};
+
+export const ATTACHMENT_KINDS = ['data', 'archive', 'literature', 'notes', 'image', 'other'] as const;
+export type AttachmentKind = (typeof ATTACHMENT_KINDS)[number];
+export const ATTACHMENT_KIND_LABELS: Record<AttachmentKind, string> = {
+  data: '数据/CSV',
+  archive: '档案/公文',
+  literature: '文献摘录',
+  notes: '笔记/提纲',
+  image: '图表/扫描件',
+  other: '其他附件',
+};
+
 /** 单次 read_paper_pages 的最大页数，避免撑爆客户端上下文。 */
 export const MAX_PAGES_PER_READ = 10;
 /** 上传 PDF 大小上限（Workers 请求体上限 100 MB，留余量）。 */
 export const MAX_PDF_BYTES = 90 * 1024 * 1024;
+/** 项目外部附件大小上限（25 MB）。 */
+export const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;

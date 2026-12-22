@@ -64,8 +64,11 @@ import {
 } from '../db/theory';
 import { compareJournals } from '../db/writing';
 import {
+  attachmentTextPayloadSchema,
   bibliographicPatchSchema,
   createPaperSchema,
+  evidencePayloadSchema,
+  evidenceUpdateSchema,
   journalPayloadSchema,
   journalProfilePayloadSchema,
   notePayloadSchema,
@@ -82,8 +85,39 @@ import {
   getDeepSeekStatus,
   triagePaperWithDeepSeek,
 } from '../ai/deepseek';
-import { getArtifact, getProjectState, listWritingProjects, reviewProjectArtifact, updateWritingProject } from '../db/projects';
-import { MAX_PDF_BYTES, PAPER_STATUSES, PROJECT_STATUSES, REVIEW_STATUSES, SECTION_TYPES } from '../shared/constants';
+import {
+  addEvidence,
+  createProjectAttachment,
+  deleteEvidence,
+  deleteProjectAttachment,
+  listEvidence,
+  listProjectAttachments,
+  readProjectAttachment,
+  updateEvidence,
+} from '../db/evidence';
+import {
+  getArtifact,
+  getProjectState,
+  getWritingProject,
+  listWritingProjects,
+  reviewProjectArtifact,
+  updateWritingProject,
+} from '../db/projects';
+import { getSectionBrief } from '../db/section-brief';
+import {
+  ATTACHMENT_KINDS,
+  EVIDENCE_KINDS,
+  EVIDENCE_STATUSES,
+  MAX_ATTACHMENT_BYTES,
+  MAX_PDF_BYTES,
+  PAPER_STATUSES,
+  PROJECT_STATUSES,
+  REVIEW_STATUSES,
+  SECTION_TYPES,
+  type AttachmentKind,
+  type EvidenceKind,
+  type EvidenceStatus,
+} from '../shared/constants';
 
 type AppEnv = { Bindings: Env };
 const USER: Actor = { actor: 'user', client: 'web' };
@@ -685,6 +719,128 @@ api.post('/projects/:id/artifacts/:artifactId/review', async (c) => {
   if (!art || art.project_id !== c.req.param('id')) return bad(c, 'not_found', 404);
   const res = await reviewProjectArtifact(c.env.DB, art.id, body, USER);
   return c.json({ ok: true, artifact: res.artifact, project_stage: res.project_stage });
+});
+
+api.get('/projects/:id/evidence', async (c) => {
+  if (!(await getWritingProject(c.env.DB, c.req.param('id')))) return bad(c, 'not_found', 404);
+  const kind = c.req.query('kind');
+  const status = c.req.query('status');
+  if (kind && !(EVIDENCE_KINDS as readonly string[]).includes(kind)) return bad(c, 'invalid_kind');
+  if (status && !(EVIDENCE_STATUSES as readonly string[]).includes(status)) return bad(c, 'invalid_status');
+  return c.json(
+    await listEvidence(c.env.DB, c.req.param('id'), {
+      section_key: c.req.query('section_key') || undefined,
+      include_global: c.req.query('include_global') !== 'false',
+      kind: (kind as EvidenceKind | undefined) || undefined,
+      status: (status as EvidenceStatus | undefined) || undefined,
+      q: c.req.query('q') || undefined,
+    }),
+  );
+});
+
+api.post('/projects/:id/evidence', async (c) => {
+  const body = await parseBody(c, evidencePayloadSchema);
+  if (body instanceof Response) return body;
+  const res = await addEvidence(c.env.DB, c.req.param('id'), body, USER);
+  return c.json({ ok: true, ...res });
+});
+
+api.patch('/projects/:id/evidence/:evidenceId', async (c) => {
+  const body = await parseBody(c, evidenceUpdateSchema);
+  if (body instanceof Response) return body;
+  const updated = await updateEvidence(c.env.DB, c.req.param('id'), c.req.param('evidenceId'), body, USER);
+  return c.json({ ok: true, item: updated });
+});
+
+api.delete('/projects/:id/evidence/:evidenceId', async (c) => {
+  const deleted = await deleteEvidence(c.env.DB, c.req.param('id'), c.req.param('evidenceId'), USER);
+  return deleted ? c.json({ ok: true }) : bad(c, 'not_found', 404);
+});
+
+api.get('/projects/:id/attachments', async (c) => {
+  if (!(await getWritingProject(c.env.DB, c.req.param('id')))) return bad(c, 'not_found', 404);
+  return c.json({ attachments: await listProjectAttachments(c.env.DB, c.req.param('id')) });
+});
+
+api.post('/projects/:id/attachments', async (c) => {
+  const projectId = c.req.param('id');
+  const ct = c.req.header('content-type') ?? '';
+  if (ct.includes('multipart/form-data')) {
+    const form = await c.req.formData();
+    const file = form.get('file');
+    if (!(file instanceof File)) return bad(c, 'missing_file');
+    if (file.size > MAX_ATTACHMENT_BYTES) return bad(c, 'file_too_large', 413);
+    const kindRaw = String(form.get('kind') ?? '').trim();
+    const kind: AttachmentKind | undefined = (ATTACHMENT_KINDS as readonly string[]).includes(kindRaw)
+      ? (kindRaw as AttachmentKind)
+      : undefined;
+    const desc = form.get('description');
+    const extracted = form.get('extracted_text');
+    const buf = new Uint8Array(await file.arrayBuffer());
+    const created = await createProjectAttachment(
+      c.env,
+      projectId,
+      {
+        filename: file.name,
+        mime_type: file.type || 'application/octet-stream',
+        kind,
+        description: typeof desc === 'string' ? desc : null,
+        bytes: buf,
+        extracted_text: typeof extracted === 'string' && extracted.trim() ? extracted : null,
+      },
+      USER,
+    );
+    return c.json({ ok: true, attachment: created });
+  }
+
+  const body = await parseBody(c, attachmentTextPayloadSchema);
+  if (body instanceof Response) return body;
+  const created = await createProjectAttachment(
+    c.env,
+    projectId,
+    {
+      filename: body.filename,
+      mime_type: body.mime_type ?? 'text/plain; charset=utf-8',
+      kind: body.kind,
+      description: body.description ?? null,
+      extracted_text: body.content_text,
+    },
+    USER,
+  );
+  return c.json({ ok: true, attachment: created });
+});
+
+api.get('/projects/:id/attachments/:attId', async (c) => {
+  const offset = Number(c.req.query('offset') ?? 0);
+  const maxChars = Number(c.req.query('max_chars') ?? 20000);
+  const detail = await readProjectAttachment(c.env.DB, c.req.param('id'), c.req.param('attId'), {
+    offset: Number.isFinite(offset) ? offset : 0,
+    max_chars: Number.isFinite(maxChars) ? maxChars : 20000,
+  });
+  return detail ? c.json(detail) : bad(c, 'not_found', 404);
+});
+
+api.get('/projects/:id/attachments/:attId/file', async (c) => {
+  const detail = await readProjectAttachment(c.env.DB, c.req.param('id'), c.req.param('attId'), { max_chars: 200 });
+  if (!detail?.r2_key) return bad(c, 'not_found', 404);
+  const obj = await c.env.PAPERS.get(detail.r2_key);
+  if (!obj) return bad(c, 'not_found', 404);
+  return new Response(obj.body, {
+    headers: {
+      'content-type': detail.mime_type || 'application/octet-stream',
+      'content-disposition': `inline; filename*=UTF-8''${encodeURIComponent(detail.filename)}`,
+      'cache-control': 'private, max-age=300',
+    },
+  });
+});
+
+api.delete('/projects/:id/attachments/:attId', async (c) => {
+  const deleted = await deleteProjectAttachment(c.env, c.req.param('id'), c.req.param('attId'), USER);
+  return deleted ? c.json({ ok: true }) : bad(c, 'not_found', 404);
+});
+
+api.get('/projects/:id/sections/:sectionKey/brief', async (c) => {
+  return c.json(await getSectionBrief(c.env.DB, c.req.param('id'), c.req.param('sectionKey')));
 });
 
 // ---------------------------------------------------------------------------

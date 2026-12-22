@@ -1,0 +1,68 @@
+# S5 证据台账与 S6 分节成文规范（project_drafting）
+
+进入 S5 或 S6 前必先阅读本规范。在此阶段，论文产线从“结构图纸（S4）”转入“有据可查的逐节学术成文”。核心铁律：**一切引注先进证据台账，一切成文只学句法骨架不抄原句史实，每一节都须经 Jasmine 审读认可**。
+
+---
+
+## 一、S5 证据台账（evidence_items）：先立账、再动笔
+
+S4「期刊化结构（outline）」获 Jasmine 认可后，不得直接提笔写正文，必须先对照每一节的 `evidence_slots` 与 `citation_slots` 建立证据台账。
+
+### 1. 七类证据与三种确定性状态
+
+| 类型（`kind`） | 适用材料 | 入账校验与状态 |
+|---|---|---|
+| `library_quote` | 库内论文的**逐字直接引语**（正文中拟加双引号引述） | 必填 `paper_id` + 连续原句 `excerpt`（可附 `pdf_page`）；服务器在原文与页下注中逐字核验，通过后标为 `verified`（`exact_quote_verified=true`）并自动生成精确印刷页码的页下注。未匹配会直接拒收（`quote_not_verified`） |
+| `library_paraphrase` | 库内论文的**观点概括或间接转述** | 必填 `paper_id` + `claim_or_summary`（建议填 `pdf_page` 精确到页）；自动校验并生成规范引文，标为 `verified` |
+| `external_literature` | 库外中外文专著、期刊论文（注意：外部雷达项不能直接作正式引文，须 Jasmine 确认题录或上传 PDF 入库） | 必填 `source_citation`（完整规范题录），服务器自动标为 `unverified_external` |
+| `data` / `archive` / `interview` / `other` | 统计数据库、官方白皮书/档案卷宗、访谈记录或其他经验材料 | 填 `source_citation`（数据口径/档案号/访谈编号）或关联 `attachment_id`（亦可在 `add_evidence` 中直接附 `attachment_filename` + `attachment_text` 把 Jasmine 粘贴的 CSV/长文本同步存为项目附件），标为 `unverified_external` |
+| 任意类型 + `status="needs_user"` | **缺口清单占位项**：库内找不到、必须由 Jasmine 提供外部文献/数据/档案的槽位 | 允许暂缺 `paper_id` / `source_citation`；在 `claim_or_summary` 中写清需要什么材料、用于证明哪一步机制。**未补齐前严禁在正文中引用该编号** |
+
+### 2. S5 标准动作链
+
+1. 调用 `list_evidence(project_id)` 查看当前各节槽位覆盖情况（`slot_coverage`）与缺口（`gaps`）。
+2. 对库内可满足的引证槽位：先调 `verify_citation`（必要时配合 `read_paper_pages`）核准原文与页码，再逐条调用 `add_evidence` 入账，拿到固定编号 `E1`、`E2`……（编号一经分配永不改变）。
+3. 对库内无法满足的经验数据、档案或核心外文文献：以 `add_evidence(..., status="needs_user")` 登记缺口项，向 Jasmine 汇报简明「证据缺口清单」，请她决定是粘贴材料、在后台上传附件、上传新论文入库，还是调整论证口径。
+4. Jasmine 在对话中粘贴题录、档案段落或 CSV 数据表时：
+   - 若补的是既有缺口（如 `E4`），调用 `update_evidence(evidence_id="E4", ...)`（不要填 `status="needs_user"`），系统会自动将其转为 `unverified_external`（或库内 `verified`）；
+   - 若她粘贴了较长的数据表或档案全文，可在 `add_evidence` 中同时传入 `attachment_filename` 与 `attachment_text`，系统会自动存入项目附件并关联；已在后台上传的附件可用 `get_project_attachment` 查看列名、行数与文本切片。
+
+---
+
+## 二、S6 分节成文（section_draft）：一节一简报、一节一落槌
+
+### 1. 动笔前必调 `get_section_brief`
+
+每写一节（或大改一节）前，**必须调用 `get_section_brief(project_id, section_key)`**。它会一次性返回：
+- `section_plan`：本节标题、体裁类型、论证功能、修辞动作序列（`moves`）、字数预算与推荐区间（±15%）；
+- `neighbors`：上一节定稿/草稿的收尾段落与 `transition_to_next` 承接钩子、下一节标题与功能，确保跨节气脉贯通；
+- `project_anchors`：已认可的题卡（研究问题、谜题、因果链）与论证框架（机制可观察推论、竞争性解释排他检验、边界条件、案例选择逻辑）；
+- `journal_guidance`：主投期刊风格档案与忌讳红线；
+- `style_skeletons`：按本节修辞动作匹配的去事实化句法骨架卡（`abstract_skeleton` + `connectors`）；
+- `evidence`：本节可用的 `[[E..]]` 证据项、尚未补齐的 `gaps_needing_user` 及项目附件清单；
+- `project_notes`：Jasmine 此前留下的原话批注。
+
+### 2. 正文写作与引注五条硬约束（服务器保存时自动校验）
+
+1. **统一 `[[E..]]` 台账引注**：正文（`content_md`）中每一处文献观点、直接引语、统计数据或档案史实，必须在句中或句末标注台账占位符，如 `[[E1]]` 或 `[[E2, E5]]`。
+   - 引用台账中不存在的编号 → 服务器直接报错拒收（`unknown_evidence_codes`）；
+   - 引用仍处于 `needs_user` 的缺口编号 → 服务器直接报错拒收（`unready_evidence_cited`）；
+   - 严禁在正文中手写 `[^1]`、`①` 角注或未挂 `[[E..]]` 的 `（作者，年份）` 裸引用（服务器会发出警告）。
+2. **直接引语与转述严格区分**：凡加双引号（`“……”`）直接引述库内文献原话，所挂 `[[E..]]` 必须是 `library_quote`（`exact_quote_verified=true`）；对 `library_paraphrase` 只能用你自己的学术语言概括转述，不得加双引号伪造原话。
+3. **只学句法骨架、严禁照抄文法卡原句**：借鉴 `style_skeletons` 时，只迁移 `abstract_skeleton` 的句群推进结构与 `connectors` 的转折搭配，填入本文全新的理论与案例内容。
+   - 请在 `content_json.style_card_ids_referenced` 中如实填入参考的卡片 ID；
+   - 服务器会将草稿与文法卡片的 `original_excerpt` 做连续子串比对（已排除合法引证的 `library_quote`），凡连续超过 10 个汉字（或 8 个英文词）重合即触发防照抄警告，出现警告必须立即改写。
+4. **严控篇幅与去 AI 腔**：
+   - 服务器自动计算学术正文字数并写入 `content_json.word_count`，偏离大纲 `word_budget` 超过 ±20% 会发出警告；
+   - 严禁出现“首先/其次/最后”“第一，……第二，……第三，”“值得注意的是”“总而言之”“综上所述”“显而易见”“毋庸置疑”等模板套话，严禁相邻自然段以同一四字连接词机械起首。
+5. **诚实标注未决事项**：若某处经验细节仍待 Jasmine 拍板或补材料，绝不自行编造史实填空；在正文中如实收束论证边界，并将待补事项写入 `content_json.open_issues`，同时在 `content_json.transition_to_next` 写清与下一节的衔接逻辑。
+
+### 3. 提交、修订与逐节认可
+
+1. 起草完成后调用 `save_project_artifact(project_id, kind="section_draft", section_key="...", content_md, content_json)`。
+2. 若返回 `warnings`（如疑似照搬文法卡、模板腔、直接引语挂了转述编号、字数严重超标），**先调用 `save_project_artifact(..., artifact_id=刚生成的草稿ID)` 原地修正干净**，再呈现给 Jasmine。
+3. 向 Jasmine 展示该节全文（或核心段落 + 结构与证据对照说明：实测字数、使用了哪些 `[[E..]]`、有哪些 `open_issues`）。
+4. **必经人在回路**：
+   - 她提出修改意见但尚未放行 → 用 `save_project_artifact(artifact_id=...)` 原地修订（或另起 v2 新版本）并把她的批评用 `add_note(author="user", project_id=...)` 原话留痕；
+   - 她明确表态认可该节后 → 调用 `review_project_artifact(artifact_id=..., decision="approve", user_confirmation=她的原话)`，再按 `next_step` 进入下一节。
+   - 当大纲全部章节均获 `approved` 后，项目自动推进到 `review`（S7 统稿审校阶段）。
