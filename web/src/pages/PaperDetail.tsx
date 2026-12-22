@@ -17,6 +17,7 @@ import type {
 } from '../api';
 import { api, ApiError } from '../api';
 import { copyText, fmtSize, fmtTime, inputValue, Loading, navigate, ReviewBadge, StatusBadge, TableScroll, useAsync } from '../components/ui';
+import { formatAuthorsForInput, parseAuthorsInput } from '../lib/metadata';
 import { reextractAndRepairPaper, summarizeReextract } from '../lib/reprocess';
 import {
   FACET_LABELS,
@@ -1299,7 +1300,7 @@ function paperToBibForm(paper: Paper) {
     title: paper.title,
     subtitle: paper.subtitle ?? '',
     title_en: paper.title_en ?? '',
-    authors: paper.authors.map((a) => (a.affiliation ? `${a.name}（${a.affiliation}）` : a.name)).join('、'),
+    authors: formatAuthorsForInput(paper.authors),
     journal_id: paper.journal_id ?? '',
     pub_year: paper.pub_year ? String(paper.pub_year) : '',
     volume: paper.volume ?? '',
@@ -1333,14 +1334,7 @@ function BibTab({ paper, reload }: { paper: Paper; reload: () => Promise<unknown
         title: f.title.trim(),
         subtitle: f.subtitle.trim() || null,
         title_en: f.title_en.trim() || null,
-        authors: f.authors
-          .split(/[、;；\n]+/)
-          .map((x) => x.trim())
-          .filter(Boolean)
-          .map((x) => {
-            const m = x.match(/^(.+?)\s*[（(](.+)[)）]$/);
-            return m ? { name: m[1]!.trim(), affiliation: m[2]!.trim() } : { name: x };
-          }),
+        authors: parseAuthorsInput(f.authors),
         journal_id: f.journal_id || null,
         pub_year: f.pub_year ? Number(f.pub_year) : null,
         volume: f.volume || null,

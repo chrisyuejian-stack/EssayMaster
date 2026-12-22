@@ -7,8 +7,38 @@ import { fileURLToPath } from 'node:url';
 import { describe, it, expect, beforeAll } from 'vitest';
 import * as pdfjs from 'pdfjs-dist';
 import { cleanExtractedText, extractPdf, type ExtractResult } from '../src/lib/extract';
-import { detectMeta } from '../src/lib/metadata';
+import { detectMeta, formatAuthorsForInput, parseAuthorsInput } from '../src/lib/metadata';
+import { buildSamplePagesForAi } from '../src/lib/reprocess';
+import { aiMetaResponseSchema } from '../../src/ai/deepseek';
 import type { Journal } from '../src/api';
+
+function makeMockPdfDoc(
+  pagesSpec: {
+    width?: number;
+    height?: number;
+    items: { str: string; x: number; y: number; w: number; size: number }[];
+  }[],
+) {
+  return {
+    numPages: pagesSpec.length,
+    async getPage(n: number) {
+      const spec = pagesSpec[n - 1]!;
+      const width = spec.width ?? 595;
+      const height = spec.height ?? 794;
+      return {
+        getViewport: () => ({ width, height, viewBox: [0, 0, width, height] }),
+        getTextContent: async () => ({
+          items: spec.items.map((it) => ({
+            str: it.str,
+            width: it.w,
+            transform: [it.size, 0, 0, it.size, it.x, it.y],
+          })),
+        }),
+        cleanup: () => {},
+      };
+    },
+  };
+}
 
 describe('方正书版/知网排版空格清理', () => {
   it('清除汉字与中文标点间的拉宽字距空格，保留多作者单空格', () => {
@@ -30,6 +60,247 @@ describe('方正书版/知网排版空格清理', () => {
     expect(cleanExtractedText('DOI：10. 16502 / j. cnki. 11-3404 / d. 2026. 04. 010')).toBe(
       'DOI：10.16502/j.cnki.11-3404/d.2026.04.010',
     );
+  });
+});
+
+describe('作者输入框括号深度感知解析与 DeepSeek Schema 容错', () => {
+  it('保留中文单位内的顿号与英文单位内的逗号及嵌套括号', () => {
+    const zh = parseAuthorsInput('高程（中国社会科学院大学副校长、教授）、张立锟（同济大学政治与国际关系学院博士生）');
+    expect(zh).toEqual([
+      { name: '高程', affiliation: '中国社会科学院大学副校长、教授' },
+      { name: '张立锟', affiliation: '同济大学政治与国际关系学院博士生' },
+    ]);
+    expect(parseAuthorsInput(formatAuthorsForInput(zh))).toEqual(zh);
+
+    const en = parseAuthorsInput(
+      'Mariana Mazzucato（Professor, Science Policy Research Unit (SPRU), University of Sussex, UK）, Douglas K.R. Robinson（LISIS, France）',
+    );
+    expect(en).toEqual([
+      {
+        name: 'Mariana Mazzucato',
+        affiliation: 'Professor, Science Policy Research Unit (SPRU), University of Sussex, UK',
+      },
+      { name: 'Douglas K.R. Robinson', affiliation: 'LISIS, France' },
+    ]);
+    expect(parseAuthorsInput(formatAuthorsForInput(en))).toEqual(en);
+  });
+
+  it('aiMetaResponseSchema 兼容 null 数组、字符串年份与字符串作者/关键词', () => {
+    const parsedNulls = aiMetaResponseSchema.parse({
+      title: '美国国家治理底层逻辑失衡及其影响',
+      subtitle: null,
+      authors: null,
+      keywords: null,
+      pub_year: '2026年',
+      printed_page_offset: '21',
+      language: '中文',
+    });
+    expect(parsedNulls.authors).toEqual([]);
+    expect(parsedNulls.keywords).toEqual([]);
+    expect(parsedNulls.pub_year).toBe(2026);
+    expect(parsedNulls.printed_page_offset).toBe(21);
+    expect(parsedNulls.language).toBe('zh');
+
+    const parsedStrings = aiMetaResponseSchema.parse({
+      title: 'NASA Low Earth Orbit Microgravity Strategy',
+      authors: ['National Aeronautics and Space Administration (NASA)'],
+      keywords: 'Microgravity; Low Earth Orbit, Commercial Space Stations',
+      pub_year: '2024',
+      language: 'English',
+    });
+    expect(parsedStrings.authors).toEqual([{ name: 'National Aeronautics and Space Administration (NASA)' }]);
+    expect(parsedStrings.keywords).toEqual(['Microgravity', 'Low Earth Orbit', 'Commercial Space Stations']);
+    expect(parsedStrings.pub_year).toBe(2024);
+    expect(parsedStrings.language).toBe('en');
+  });
+
+  it('buildSamplePagesForAi 对封面极短的战略报告自动扩展前 5 页采样', () => {
+    const mkPages = (p1Chars: number, total: number): ExtractResult => ({
+      page_count: total,
+      offset: { value: 0, votes: total, candidates: total },
+      first_page_lines: [],
+      pages: Array.from({ length: total }, (_, idx) => ({
+        pdf_page: idx + 1,
+        body_text: idx === 0 ? 'A'.repeat(p1Chars) : idx === 1 ? 'B'.repeat(80) : 'Body content '.repeat(120),
+        footnote_text: '',
+        text_source: 'pdfjs' as const,
+        quality: 'ok' as const,
+        detected_page_number: idx + 1,
+        header_text: '',
+      })),
+    });
+    expect(buildSamplePagesForAi(mkPages(45, 12)).map((p) => p.pdf_page)).toEqual([1, 2, 3, 4, 5, 11, 12]);
+    expect(buildSamplePagesForAi(mkPages(2000, 12)).map((p) => p.pdf_page)).toEqual([1, 2, 3, 11, 12]);
+  });
+});
+
+describe('8pt 英文双栏/表格/参考文献与中文首字下沉/外侧边注版面回归', () => {
+  it('正确提取 8pt Elsevier 双栏正文，隔离首页侧栏、底部大表与文末 References 不入脚注', async () => {
+    const mkColLines = (x: number, yTop: number, count: number, prefix: string, size = 8.0) =>
+      Array.from({ length: count }, (_, k) => ({
+        str: `${prefix} line ${k + 1} with commercial space station analysis in low Earth orbit.`,
+        x,
+        y: yTop - k * 11,
+        w: 245,
+        size,
+      }));
+
+    const mockDoc = makeMockPdfDoc([
+      // Page 1: ScienceDirect banner + Title + Authors + ARTICLE INFO | ABSTRACT + 2-col 8pt body + bottom * Corresponding author
+      {
+        items: [
+          { str: 'Contents lists available at ScienceDirect', x: 38, y: 720, w: 180, size: 7 },
+          { str: 'Acta Astronautica', x: 38, y: 700, w: 160, size: 16 },
+          { str: 'journal homepage: www.elsevier.com/locate/actaastro', x: 38, y: 684, w: 230, size: 7 },
+          { str: 'Toward the LEO economy: Commercial stations in orbit', x: 38, y: 650, w: 430, size: 13.4 },
+          { str: 'Alessandro Paravano, Brendan Rosseau', x: 38, y: 626, w: 220, size: 10.6 },
+          { str: 'Politecnico di Milano, Milan, Italy', x: 38, y: 608, w: 190, size: 6.4 },
+          // Left sidebar ARTICLE INFO + Keywords (x=38..130)
+          { str: 'A R T I C L E   I N F O', x: 38, y: 580, w: 90, size: 7 },
+          { str: 'Keywords:', x: 38, y: 564, w: 50, size: 6.4 },
+          { str: 'Microgravity', x: 38, y: 552, w: 60, size: 6.4 },
+          { str: 'Space debris', x: 38, y: 540, w: 60, size: 6.4 },
+          { str: 'Orbital economy', x: 38, y: 528, w: 75, size: 6.4 },
+          // Right ABSTRACT block (x=202..555)
+          { str: 'A B S T R A C T', x: 202, y: 580, w: 70, size: 7 },
+          ...Array.from({ length: 5 }, (_, k) => ({
+            str: `In 2021 NASA established commercial LEO platforms for microgravity research sentence ${k + 1}.`,
+            x: 202,
+            y: 564 - k * 11,
+            w: 350,
+            size: 7.2,
+          })),
+          // Lower two-column 8pt body
+          ...mkColLines(38, 450, 14, 'P1Left', 8.0),
+          ...mkColLines(308, 450, 14, 'P1Right', 8.0),
+          // Genuine page-1 bottom footnote
+          { str: '* Corresponding author.', x: 42, y: 120, w: 110, size: 6.4 },
+          { str: 'E-mail addresses: paravano@polimi.it (A. Paravano).', x: 42, y: 108, w: 320, size: 6.4 },
+        ],
+      },
+      // Page 2: Upper 2-col 8pt body + lower full-width 6.4pt Table 1 with [22] citation cell
+      {
+        items: [
+          ...mkColLines(38, 720, 15, 'P2Left', 8.0),
+          ...mkColLines(308, 720, 15, 'P2Right', 8.0),
+          { str: 'Table 1', x: 38, y: 515, w: 45, size: 7.2 },
+          { str: 'Consortia characteristics and value streams across commercial space stations.', x: 38, y: 503, w: 340, size: 7.2 },
+          { str: '[22] Axiom Space consortium partners and orbital manufacturing modules', x: 44, y: 485, w: 230, size: 6.4 },
+          { str: 'Northrop Grumman Starlab partnership notes', x: 335, y: 485, w: 210, size: 6.4 },
+          { str: '[24] Blue Origin Orbital Reef commercial research park', x: 44, y: 470, w: 230, size: 6.4 },
+          { str: 'Nanoracks and Voyager Space operations', x: 335, y: 470, w: 210, size: 6.4 },
+        ],
+      },
+      // Page 3: Pure 2-col 8pt body + References start in right column
+      {
+        items: [
+          ...mkColLines(38, 720, 30, 'P3Left', 8.0),
+          ...mkColLines(308, 720, 12, 'P3Right', 8.0),
+          { str: 'References', x: 308, y: 560, w: 60, size: 8.5 },
+          ...Array.from({ length: 12 }, (_, k) => ({
+            str: `[${k + 1}] Author ${k + 1}, Commercial space stations in LEO, Acta Astronautica (2024).`,
+            x: 308,
+            y: 540 - k * 12,
+            w: 245,
+            size: 6.4,
+          })),
+        ],
+      },
+      // Page 4: Continuation of 6.4pt References across entire page
+      {
+        items: [
+          ...Array.from({ length: 25 }, (_, k) => ({
+            str: `[${k + 13}] Reference entry ${k + 13} on orbital economics, Space Policy (2023).`,
+            x: 38,
+            y: 720 - k * 12,
+            w: 245,
+            size: 6.4,
+          })),
+          ...Array.from({ length: 25 }, (_, k) => ({
+            str: `[${k + 38}] Reference entry ${k + 38} on public-private partnerships, Research Policy (2022).`,
+            x: 308,
+            y: 720 - k * 12,
+            w: 245,
+            size: 6.4,
+          })),
+        ],
+      },
+    ]);
+
+    const res = await extractPdf(mockDoc as never);
+    // Page 1: ARTICLE INFO keywords do not interleave into ABSTRACT; only * Corresponding author is in footnote_text
+    expect(res.pages[0]!.body_text).toContain('In 2021 NASA established commercial LEO platforms for microgravity research sentence 1.');
+    expect(res.pages[0]!.body_text).not.toContain('Keywords: In 2021');
+    expect(res.pages[0]!.footnote_text).toContain('* Corresponding author.');
+    expect(res.pages[0]!.footnote_text).toContain('E-mail addresses:');
+    expect(res.pages[0]!.footnote_text).not.toContain('In 2021 NASA');
+
+    // Page 2: Upper 2-col does not interleave Left & Right; Table 1 stays 100% in body_text
+    const p2Body = res.pages[1]!.body_text;
+    expect(p2Body.indexOf('P2Left line 10')).toBeLessThan(p2Body.indexOf('P2Right line 1'));
+    expect(p2Body).toContain('[22] Axiom Space');
+    expect(res.pages[1]!.footnote_text).toBe('');
+
+    // Pages 3 & 4: References stay 100% in body_text, zero in footnote_text
+    expect(res.pages[2]!.body_text).toContain('[1] Author 1');
+    expect(res.pages[2]!.footnote_text).toBe('');
+    expect(res.pages[3]!.body_text).toContain('[13] Reference entry 13');
+    expect(res.pages[3]!.body_text).toContain('[38] Reference entry 38');
+    expect(res.pages[3]!.footnote_text).toBe('');
+
+    // Local detectMeta skips "Acta Astronautica" masthead and parses paper title + subtitle
+    const meta = detectMeta(res, []);
+    expect(meta.title).toBe('Toward the LEO economy');
+    expect(meta.subtitle).toBe('Commercial stations in orbit');
+    expect(meta.journal_hint).toBe('Acta Astronautica');
+    expect(meta.authors.map((a) => a.name)).toEqual(['Alessandro Paravano', 'Brendan Rosseau']);
+    expect(meta.keywords).toContain('Microgravity');
+    expect(meta.abstract).toContain('In 2021 NASA established');
+  });
+
+  it('正确归位中文双栏首字下沉，并将页面外侧小字号边注剥离进页下注', async () => {
+    const mockDoc = makeMockPdfDoc([
+      {
+        height: 808,
+        items: [
+          // Left body column with 26.6pt drop-cap "底" spanning first 2 lines
+          { str: '层逻辑指的是对客观事物发展背', x: 154, y: 694, w: 142, size: 10 },
+          { str: '底', x: 127, y: 680, w: 26.6, size: 26.6 },
+          { str: '后因果关系和运行机理的基本认', x: 154, y: 678, w: 142, size: 10 },
+          { str: '知，国家治理的底层逻辑至关重要。', x: 108, y: 661, w: 188, size: 10 },
+          ...Array.from({ length: 12 }, (_, k) => ({
+            str: `左栏正文第${k + 4}行持续讨论国家治理逻辑与制度能力。`,
+            x: 108,
+            y: 644 - k * 17,
+            w: 188,
+            size: 10,
+          })),
+          // Right column with 13pt Title + 8pt Author bio + 10pt continuation body
+          { str: '美国国家治理底层逻辑失衡及其影响', x: 326, y: 675, w: 208, size: 13 },
+          { str: '贾庆国，全国政协常委，北京大学国际关系学院教授', x: 338, y: 646, w: 184, size: 8 },
+          ...Array.from({ length: 12 }, (_, k) => ({
+            str: `右栏正文第${k + 1}行深入剖析市场竞争与权力制衡异化。`,
+            x: 313,
+            y: 612 - k * 17,
+            w: 235,
+            size: 10,
+          })),
+          // Outer-left narrow margin-note strip (x=33..92, size=8)
+          { str: '①阚静文：《特', x: 33, y: 610, w: 58, size: 8 },
+          { str: '朗普执政一年间》，', x: 33, y: 596, w: 58, size: 8 },
+          { str: '2026年1月20日。', x: 33, y: 582, w: 58, size: 8 },
+        ],
+      },
+    ]);
+
+    const res = await extractPdf(mockDoc as never);
+    expect(res.pages[0]!.body_text).toContain('底层逻辑指的是对客观事物发展背后因果关系和运行机理的基本认知');
+    expect(res.pages[0]!.body_text).not.toContain('阚静文');
+    expect(res.pages[0]!.footnote_text).toContain('①阚静文');
+
+    const meta = detectMeta(res, []);
+    expect(meta.title).toBe('美国国家治理底层逻辑失衡及其影响');
+    expect(meta.authors).toEqual([{ name: '贾庆国' }]);
   });
 });
 

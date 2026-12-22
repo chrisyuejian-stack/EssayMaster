@@ -2,18 +2,29 @@ import { api } from '../api';
 import { detectMeta } from './metadata';
 import { extractPdf, ocrPage, openPdf, type ExtractResult } from './extract';
 
-/** 选取首 2 页与末 2 页发送给 DeepSeek 抽取题录（兼顾首页题录与末页英文摘要/收稿信息/页码跳变识别）。 */
+/**
+ * 选取首部关键页与末尾 2 页发送给 DeepSeek 抽取题录：
+ * - 常规期刊论文取第 1~3 页 + 末 2 页（兼顾 JSTOR/SSRN 封面页、首页题录与末页英文摘要/页码跳变）；
+ * - 若前 2 页正文极短（<1200 字，常见于 NASA/智库报告封面+扉页+目录），额外纳入第 4~5 页以覆盖前言与执行摘要。
+ */
 export function buildSamplePagesForAi(result: ExtractResult) {
   const n = result.page_count;
-  const wanted = new Set<number>([1, 2, Math.max(1, n - 1), n].filter((p) => p >= 1 && p <= n));
+  const p1Len = result.pages[0]?.body_text.trim().length ?? 0;
+  const p2Len = result.pages[1]?.body_text.trim().length ?? 0;
+  const sparseFront = p1Len + p2Len < 1200;
+  const candidates = sparseFront
+    ? [1, 2, 3, 4, 5, Math.max(1, n - 1), n]
+    : [1, 2, ...(n >= 5 ? [3] : []), Math.max(1, n - 1), n];
+  const wanted = new Set<number>(candidates.filter((p) => p >= 1 && p <= n));
   return result.pages
     .filter((p) => wanted.has(p.pdf_page))
+    .slice(0, 8)
     .map((p) => ({
       pdf_page: p.pdf_page,
       detected_page_number: p.detected_page_number,
-      header_text: p.header_text,
-      body_text: p.body_text,
-      footnote_text: p.footnote_text,
+      header_text: p.header_text.slice(0, 4000),
+      body_text: p.body_text.slice(0, 24000),
+      footnote_text: p.footnote_text.slice(0, 14000),
     }));
 }
 

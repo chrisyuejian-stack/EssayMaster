@@ -175,9 +175,41 @@ function joinItems(items: Item[]): string {
 
 const SUPERSCRIPT_ONLY_RE = /^([①-⑳]+|\[\d{1,3}\]|〔\d{1,3}〕|[*∗＊※†‡]+|\d{1,2})$/;
 
+const DROP_CAP_STR_RE = /^["“‘'([（【]?[\u3400-\u9fffA-Za-z]$/;
+
 function buildLines(items: Item[]): Line[] {
-  const sorted = [...items].sort((a, b) => b.y - a.y || a.x - b.x);
-  const lines: { items: Item[]; y: number; size: number }[] = [];
+  if (!items.length) return [];
+
+  // 识别首字下沉（Drop-Cap）：大字号单字位于紧邻 2 行以上正常字号文本左侧且纵向覆盖它们
+  const dropCaps = new Set<Item>();
+  const dropCapAssignments: { dc: Item; candidates: Item[] }[] = [];
+  for (const it of items) {
+    const s = it.str.trim();
+    if (!DROP_CAP_STR_RE.test(s) || it.size < 16) continue;
+    const rightNeighbors = items.filter(
+      (o) =>
+        o !== it &&
+        o.size <= it.size * 0.65 &&
+        o.x >= it.x + it.w * 0.55 &&
+        o.x - (it.x + it.w) <= it.size * 1.1 &&
+        o.y >= it.y - o.size * 0.6 &&
+        o.y <= it.y + it.size * 1.15,
+    );
+    const distinctYs: number[] = [];
+    for (const n of rightNeighbors) {
+      if (!distinctYs.some((y) => Math.abs(y - n.y) < Math.max(2, n.size * 0.5))) {
+        distinctYs.push(n.y);
+      }
+    }
+    if (distinctYs.length >= 2) {
+      dropCaps.add(it);
+      dropCapAssignments.push({ dc: it, candidates: rightNeighbors });
+    }
+  }
+
+  const normalItems = dropCaps.size ? items.filter((i) => !dropCaps.has(i)) : items;
+  const sorted = [...normalItems].sort((a, b) => b.y - a.y || a.x - b.x);
+  const lines: { items: Item[]; y: number; size: number; xOverride?: number }[] = [];
   for (const it of sorted) {
     const last = lines[lines.length - 1];
     if (last && Math.abs(last.y - it.y) < Math.max(2, Math.min(last.size, it.size) * 0.45)) {
@@ -187,8 +219,43 @@ function buildLines(items: Item[]): Line[] {
       lines.push({ items: [it], y: it.y, size: it.size });
     }
   }
+
+  // 将首字下沉字符并入其右侧最顶部的首行，并修正环绕在首字下沉右侧的次行左边界以避免误判为新段缩进
+  const minLineLeft = lines.length ? Math.min(...lines.map((l) => Math.min(...l.items.map((i) => i.x)))) : 0;
+  for (const { dc } of dropCapAssignments) {
+    const matchingLines = lines
+      .filter(
+        (l) =>
+          l.size <= dc.size * 0.68 &&
+          l.y >= dc.y - l.size * 0.6 &&
+          l.y <= dc.y + dc.size * 1.15 &&
+          Math.min(...l.items.map((i) => i.x)) >= dc.x + dc.w * 0.55 &&
+          Math.min(...l.items.map((i) => i.x)) - (dc.x + dc.w) <= dc.size * 1.1,
+      )
+      .sort((a, b) => b.y - a.y);
+    if (matchingLines.length) {
+      const topLine = matchingLines[0]!;
+      const firstX = Math.min(...topLine.items.map((i) => i.x));
+      const tightWidth = CJK_RE.test(dc.str) ? dc.w : Math.max(dc.w, firstX - dc.x - topLine.size * 0.1);
+      topLine.items.unshift({
+        str: dc.str,
+        x: dc.x,
+        y: topLine.y,
+        w: Math.max(1, tightWidth),
+        size: topLine.size,
+      });
+      const colLeft = Math.min(minLineLeft, dc.x);
+      for (const wrapped of matchingLines.slice(1)) {
+        wrapped.xOverride = colLeft;
+      }
+    } else {
+      lines.push({ items: [dc], y: dc.y, size: dc.size });
+      lines.sort((a, b) => b.y - a.y);
+    }
+  }
+
   // 将方正书版等排版中上浮 0.25~0.75 字号的上标注号（①、∗、[1] 等）按 x 坐标并回基线所在行
-  const merged: { items: Item[]; y: number; size: number }[] = [];
+  const merged: { items: Item[]; y: number; size: number; xOverride?: number }[] = [];
   for (let i = 0; i < lines.length; i++) {
     const cur = lines[i]!;
     const next = lines[i + 1];
@@ -201,7 +268,7 @@ function buildLines(items: Item[]): Line[] {
   }
   return merged.map((l) => {
     const its = l.items.sort((a, b) => a.x - b.x);
-    const x = its[0]!.x;
+    const x = l.xOverride ?? its[0]!.x;
     const right = Math.max(...its.map((i) => i.x + i.w));
     // 行字号取字符数加权众数，避免上标/注号干扰
     const sizeCount = new Map<number, number>();
@@ -232,9 +299,14 @@ function linesToParagraphs(lines: Line[]): string {
   const rights = filtered.map((l) => l.right).sort((a, b) => a - b);
   const left = xs[Math.floor(xs.length * 0.2)] ?? 0;
   const right = rights[Math.floor(rights.length * 0.8)] ?? 0;
+  const isNarrowMetaSidebar =
+    right - left < 150 &&
+    filtered.some((l) => /^(?:Keywords?|Key\s+words?|A\s*R\s*T\s*I\s*C\s*L\s*E\s+I\s*N\s*F\s*O)\b/i.test(l.text.trim()));
+  let inSidebarKeywords = false;
   let out = '';
   let prev: Line | null = null;
   for (const l of filtered) {
+    const trimmed = l.text.trim();
     if (!prev) {
       out = l.text;
     } else {
@@ -244,10 +316,12 @@ function linesToParagraphs(lines: Line[]): string {
       const heading = HEADING_RE.test(l.text);
       const sizeJump = Math.abs(l.size - prev.size) > 1.2;
       const bigGap = prev.y - l.y > Math.max(prev.size, l.size) * 2.2;
-      if (indent || prevShort || heading || sizeJump || bigGap) out += `\n${l.text}`;
+      const sidebarKwItem = isNarrowMetaSidebar && inSidebarKeywords && /^[A-Z0-9“"‘']/.test(trimmed);
+      if (indent || prevShort || heading || sizeJump || bigGap || sidebarKwItem) out += `\n${l.text}`;
       else if (isLatinEnd(out) && isLatinStart(l.text)) out += out.endsWith('-') ? l.text : ` ${l.text}`;
       else out += l.text;
     }
+    if (isNarrowMetaSidebar && /^(?:Keywords?|Key\s+words?)\b/i.test(trimmed)) inSidebarKeywords = true;
     prev = l;
   }
   return cleanExtractedText(out);
@@ -272,24 +346,60 @@ function bodyFontSize(items: Item[]): number {
   return [...count.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ?? 10;
 }
 
-/** 跨全篇上半页统计正文字号众数，避免单页大量西文长脚注反超正文字数导致字号误判。 */
+/** 跨全篇上半页统计正文字号众数，兼容 8pt 英文双栏（Elsevier/Springer）与 10.5pt 中文排版，避免首页大标题或长脚注误导。 */
 function inferDocBodySize(rawPages: { H: number; content: Item[] }[]): number {
-  const upperCount = new Map<number, number>();
-  for (const p of rawPages) {
-    for (const i of p.content) {
-      if (i.y >= p.H * 0.42 && i.y <= p.H * 0.86 && i.size >= 8.8 && i.size <= 14.5) {
+  const sampleMode = (pages: { H: number; content: Item[] }[]) => {
+    const bodyWindow = new Map<number, number>();
+    const allUpper = new Map<number, number>();
+    let winTotal = 0;
+    let upperTotal = 0;
+    for (const p of pages) {
+      for (const i of p.content) {
+        if (i.y < p.H * 0.38 || i.y > p.H * 0.86) continue;
+        const w = charVisualWeight(i.str);
         const k = Math.round(i.size * 10) / 10;
-        upperCount.set(k, (upperCount.get(k) ?? 0) + charVisualWeight(i.str));
+        if (i.size >= 6.0 && i.size <= 18.0) {
+          allUpper.set(k, (allUpper.get(k) ?? 0) + w);
+          upperTotal += w;
+        }
+        // 7.3~13.0pt 覆盖英文双栏正文(7.8~9.5pt)与中英文单栏正文(9.5~12pt)，同时排除 6.4pt 脚注/参考文献与 >=13.4pt 标题
+        if (i.size >= 7.3 && i.size <= 13.0) {
+          bodyWindow.set(k, (bodyWindow.get(k) ?? 0) + w);
+          winTotal += w;
+        }
       }
     }
+    const bestWin = [...bodyWindow.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ?? null;
+    const bestUpper = [...allUpper.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ?? null;
+    return { bestWin, bestUpper, winTotal, upperTotal };
+  };
+
+  if (rawPages.length >= 4) {
+    const interior = sampleMode(rawPages.slice(1, rawPages.length - 1));
+    if (interior.bestWin !== null && interior.winTotal >= 300 && interior.winTotal >= interior.upperTotal * 0.15) {
+      return interior.bestWin;
+    }
   }
-  const best = [...upperCount.entries()].sort((a, b) => b[1] - a[1])[0]?.[0];
-  if (best) return best;
+  const all = sampleMode(rawPages);
+  if (all.bestWin !== null && all.winTotal > 0 && all.winTotal >= all.upperTotal * 0.12) {
+    return all.bestWin;
+  }
+  if (all.bestUpper !== null && all.upperTotal > 0) {
+    return all.bestUpper;
+  }
   return bodyFontSize(rawPages.flatMap((p) => p.content));
 }
 
-/** 检测双栏：在页面中部寻找没有文字覆盖的竖向空白带。返回分栏 x 坐标或 null。 */
-function detectGutter(items: Item[], pageWidth: number, minChars = 200): number | null {
+interface GutterOptions {
+  loFrac?: number;
+  hiFrac?: number;
+  minBins?: number;
+  minLeftRatio?: number;
+  minRightRatio?: number;
+}
+
+/** 检测分栏竖向空白带。默认搜索页面中部对称双栏 [0.38, 0.62]，也可用于识别首页侧栏 [0.18, 0.38]。 */
+function detectGutter(items: Item[], pageWidth: number, minChars = 200, opts: GutterOptions = {}): number | null {
   const BINS = 120;
   const cover = new Array<number>(BINS).fill(0);
   let total = 0;
@@ -301,8 +411,11 @@ function detectGutter(items: Item[], pageWidth: number, minChars = 200): number 
     total += w;
   }
   if (total < minChars) return null;
-  const lo = Math.floor(BINS * 0.38);
-  const hi = Math.ceil(BINS * 0.62);
+  const lo = Math.floor(BINS * (opts.loFrac ?? 0.38));
+  const hi = Math.ceil(BINS * (opts.hiFrac ?? 0.62));
+  const minBins = opts.minBins ?? 1;
+  const minLeft = opts.minLeftRatio ?? 0.22;
+  const minRight = opts.minRightRatio ?? 0.22;
   let best: [number, number] | null = null;
   let runStart = -1;
   for (let k = lo; k <= hi + 1; k++) {
@@ -313,40 +426,67 @@ function detectGutter(items: Item[], pageWidth: number, minChars = 200): number 
       runStart = -1;
     }
   }
-  if (!best || best[1] - best[0] < 1) return null;
+  if (!best || best[1] - best[0] < minBins) return null;
   const leftMass = cover.slice(0, best[0]).reduce((s, v) => s + v, 0);
   const rightMass = cover.slice(best[1]).reduce((s, v) => s + v, 0);
-  if (leftMass < total * 0.22 || rightMass < total * 0.22) return null;
+  if (leftMass < total * minLeft || rightMass < total * minRight) return null;
   return (((best[0] + best[1]) / 2) * pageWidth) / BINS;
 }
 
-const FN_MARKER_RE =
-  /^([①-⑳]|\[\d{1,3}\]|［\d{1,3}］|〔\d{1,3}〕|\(\d{1,3}\)|（\d{1,3}）|\d{1,3}[\s.、)）]|[*∗＊※†‡]|[\[【［]?(?:作者简介|基金项目|收稿日期|致谢))/;
-const FRONT_MATTER_STOP_RE = /^[\[【［]?(?:内容提要|内容摘要|摘\s*要|关\s*键\s*词|中图分类号|文献标识码|文章编号|DOI)\b/i;
-const TABLE_CAPTION_RE = /^(?:表|图)\s*\d+/;
-const TABLE_SOURCE_RE = /^(?:资料来源|数据来源|注\s*[:：])/;
+const STRONG_FN_MARKER_RE =
+  /^(?:[①-⑳]|〔\d{1,3}〕|［\d{1,3}］|[*∗＊※†‡]\s*\S|[\[【［]?(?:作者简介|作者介绍|基金项目|收稿日期|致谢|通讯作者|通信作者)|本文(?:系|是|为|受|获|得到)\S*(?:基金|项目|课题|资助|成果)|[Ee]-?mail\s+address(?:es)?\s*:)/;
+const NUMERIC_FN_MARKER_RE =
+  /^(?:\[\d{1,3}\]\s+\S|\(\d{1,3}\)\s*\S|（\d{1,3}）\s*\S|\d{1,3}(?:[.)、）]\s+|\s+)(?:[A-Z\u3400-\u9fff“"‘'《(（]|https?:\/\/|(?:ibid|id\.|op\.\s*cit|loc\.\s*cit|cf\.|see\b|for\b|on\b|in\b|e\.g\.)))/;
+const NON_FN_LINE_RE =
+  /^(?:\d+\.\d+|\d+\s*(?:%|km|m|cm|mm|kg|g|t|s|ms|Hz|kHz|MHz|GHz|USD|EUR|RMB|million|billion|years?|months?|days?)\b)|\.{4,}\s*\d+\s*$/i;
 
-/** 在单栏（或双栏中的某一栏）内自底向上分离小字号页下注。 */
+function isFootnoteMarkerLine(txt: string): boolean {
+  if (!txt || NON_FN_LINE_RE.test(txt)) return false;
+  return STRONG_FN_MARKER_RE.test(txt) || NUMERIC_FN_MARKER_RE.test(txt);
+}
+
+const FRONT_MATTER_HARD_STOP_RE =
+  /^(?:[\[【［]?(?:内容提要|内容摘要|摘\s*要|关\s*键\s*词|中图分类号|文献标识码|文章编号)\b|A\s*B\s*S\s*T\s*R\s*A\s*C\s*T\b|Abstract\b|A\s*R\s*T\s*I\s*C\s*L\s*E\s+I\s*N\s*F\s*O\b|Article\s+(?:info|history)\b|Keywords?\b|Key\s+words\b|Highlights\b|Graphical\s+abstract\b)/i;
+const TABLE_CAPTION_RE =
+  /^(?:(?:表|图|框|附表|附图|Table|Fig\.?|Figure|Box|Exhibit|Appendix)\s*[A-Z]?\d+|Table\b.*\(continued\)|Abbreviations\b|Nomenclature\b)/i;
+const TABLE_SOURCE_RE = /^(?:资料来源|数据来源|注\s*[:：]|Source\s*[:.]|Notes?\s*[:.])/i;
+const REFERENCES_HEADING_RE =
+  /^(?:(?:\d+\.?\s+|[一二三四五六七八九十]+、\s*)?(?:References|Bibliography|Works\s+Cited|Literature\s+Cited|参\s*考\s*文\s*献))\s*$/i;
+const TOC_HEADING_RE = /^(?:Table\s+of\s+Contents|Contents|目\s*录)\s*$/i;
+
+/** 在单栏（或双栏中的某一栏）内自底向上分离小字号页下注，排除表格、目录、首页摘要与文末参考文献。 */
 function splitFootnotesFromRegion(
   regionItems: Item[],
   docBodySize: number,
   pageHeight: number,
   pdfPage: number,
-): { bodyLines: Line[]; fnLines: Line[] } {
+  opts: { inReferences?: boolean; hasBodyAboveInPage?: boolean } = {},
+): { bodyLines: Line[]; fnLines: Line[]; enteredReferences: boolean } {
   const lines = buildLines(regionItems);
-  if (!lines.length) return { bodyLines: [], fnLines: [] };
+  if (!lines.length) return { bodyLines: [], fnLines: [], enteredReferences: false };
+
+  const refHeadingIdx = lines.findIndex((l) => REFERENCES_HEADING_RE.test(l.text.trim()));
+  if (opts.inReferences) {
+    return { bodyLines: lines, fnLines: [], enteredReferences: true };
+  }
+
+  const dotLeaderCount = lines.filter((l) => /\.{4,}\s*\d+\s*$/.test(l.text.trim())).length;
+  if (dotLeaderCount >= 3 || lines.some((l) => TOC_HEADING_RE.test(l.text.trim()))) {
+    return { bodyLines: lines, fnLines: [], enteredReferences: refHeadingIdx >= 0 };
+  }
+
   const threshold = docBodySize * 0.935;
   let fnStart = lines.length;
   for (let k = lines.length - 1; k >= 0; k--) {
     const l = lines[k]!;
     const txt = l.text.trim();
     if (l.y > pageHeight * 0.80) break;
-    if (TABLE_CAPTION_RE.test(txt)) break;
-    if (pdfPage === 1 && FRONT_MATTER_STOP_RE.test(txt)) {
-      // 仅当上方不再有带注号的小字号页下注行时才停止（避免脚注内折行的 "DOI: 10.xxx" 误触首页题录停止线）
+    if (refHeadingIdx >= 0 && k <= refHeadingIdx) break;
+    if (pdfPage === 1 && FRONT_MATTER_HARD_STOP_RE.test(txt)) break;
+    if (pdfPage === 1 && /^DOI\b/i.test(txt)) {
       const hasFnAbove = lines
         .slice(0, k)
-        .some((u) => u.y <= pageHeight * 0.78 && u.size < threshold && FN_MARKER_RE.test(u.text.trim()));
+        .some((u) => u.y <= pageHeight * 0.55 && u.size < threshold && isFootnoteMarkerLine(u.text.trim()));
       if (!hasFnAbove) break;
     }
     if (l.size < threshold) {
@@ -354,27 +494,98 @@ function splitFootnotesFromRegion(
     } else {
       // 容忍脚注块内部偶发单行字号异常（只要上方紧邻 1~2 行仍是带注号的小字号行）
       const upper = lines.slice(Math.max(0, k - 2), k);
-      const hasUpperFn = upper.some((u) => u.y <= pageHeight * 0.78 && u.size < threshold && FN_MARKER_RE.test(u.text.trim()));
+      const hasUpperFn = upper.some(
+        (u) => u.y <= pageHeight * 0.78 && u.size < threshold && isFootnoteMarkerLine(u.text.trim()),
+      );
       if (hasUpperFn) fnStart = k;
       else break;
     }
   }
-  let candidateFn = lines.slice(fnStart);
-  while (candidateFn.length && TABLE_SOURCE_RE.test(candidateFn[0]!.text.trim())) {
+
+  const enteredReferences = refHeadingIdx >= 0;
+  if (fnStart >= lines.length) return { bodyLines: lines, fnLines: [], enteredReferences };
+
+  // 文末参考文献标题之后的小字号条目全部属于正文参考文献，绝不归入页下注
+  if (refHeadingIdx >= 0 && fnStart > refHeadingIdx) {
+    return { bodyLines: lines, fnLines: [], enteredReferences: true };
+  }
+
+  // 若整栏从页面顶部 (>68% H) 起就没有任何正常正文字号行，说明该栏整体为小字号参考文献续页/附录/通栏表
+  if (!opts.hasBodyAboveInPage && lines[0]!.y > pageHeight * 0.68 && !lines.slice(0, fnStart).some((u) => u.size >= threshold)) {
+    return { bodyLines: lines, fnLines: [], enteredReferences };
+  }
+
+  // 若候选小字号块紧跟在表/图/框/缩略语标题之下（含跨整页续表 Table X (continued)），则主体为图表内容而非页下注
+  let lastTableCapIdx = -1;
+  for (let i = 0; i < lines.length; i++) {
+    if (!TABLE_CAPTION_RE.test(lines[i]!.text.trim())) continue;
+    const bodyLinesBetween = i < fnStart ? lines.slice(i + 1, fnStart).filter((u) => u.size >= threshold).length : 0;
+    if (i >= fnStart - 2 || bodyLinesBetween < 2) {
+      lastTableCapIdx = i;
+    }
+  }
+  if (lastTableCapIdx >= 0) {
+    let realFnAfterTable = -1;
+    for (let i = lastTableCapIdx + 1; i < lines.length; i++) {
+      const cur = lines[i]!;
+      const prev = lines[i - 1]!;
+      if (
+        cur.y <= pageHeight * 0.24 &&
+        prev.y - cur.y >= docBodySize * 1.35 &&
+        STRONG_FN_MARKER_RE.test(cur.text.trim())
+      ) {
+        realFnAfterTable = i;
+        break;
+      }
+    }
+    if (realFnAfterTable < 0) return { bodyLines: lines, fnLines: [], enteredReferences };
+    fnStart = Math.max(fnStart, realFnAfterTable);
+  }
+
+  while (fnStart < lines.length && TABLE_SOURCE_RE.test(lines[fnStart]!.text.trim())) {
     fnStart++;
+  }
+
+  let candidateFn = lines.slice(fnStart);
+  if (!candidateFn.length) return { bodyLines: lines, fnLines: [], enteredReferences };
+
+  const firstMarkerIdx = candidateFn.findIndex((l) => isFootnoteMarkerLine(l.text.trim()));
+  if (firstMarkerIdx < 0) return { bodyLines: lines, fnLines: [], enteredReferences };
+
+  // 若候选块顶部存在无注号小字号行，仅在跨页脚注续行（非首页、位于页面底部 <=35% H 且行距紧凑）时保留，否则裁回正文
+  if (firstMarkerIdx > 0) {
+    const leading = candidateFn.slice(0, firstMarkerIdx + 1);
+    let maxGap = 0;
+    for (let i = 1; i < leading.length; i++) {
+      maxGap = Math.max(maxGap, leading[i - 1]!.y - leading[i]!.y);
+    }
+    const isCrossPageContinuation =
+      pdfPage > 1 && candidateFn[0]!.y <= pageHeight * 0.35 && maxGap <= docBodySize * 1.7;
+    if (!isCrossPageContinuation) {
+      fnStart += firstMarkerIdx;
+      candidateFn = lines.slice(fnStart);
+    }
+  }
+
+  // 西文页面/分栏的数字脚注不会出现在上半页（避免将正文内小字号编号列表误判为页下注）
+  const regionHasCjk = lines.some((l) => CJK_RE.test(l.text));
+  if (!regionHasCjk && candidateFn[0]!.y > pageHeight * 0.48 && !STRONG_FN_MARKER_RE.test(candidateFn[0]!.text.trim())) {
+    const lowerIdx = candidateFn.findIndex((l) => l.y <= pageHeight * 0.45 && isFootnoteMarkerLine(l.text.trim()));
+    if (lowerIdx < 0) return { bodyLines: lines, fnLines: [], enteredReferences };
+    fnStart += lowerIdx;
     candidateFn = lines.slice(fnStart);
   }
-  const hasMarker = candidateFn.some((l) => FN_MARKER_RE.test(l.text.trim()));
-  if (!hasMarker) return { bodyLines: lines, fnLines: [] };
-  return { bodyLines: lines.slice(0, fnStart), fnLines: candidateFn };
+
+  return { bodyLines: lines.slice(0, fnStart), fnLines: candidateFn, enteredReferences };
 }
 
-const PAGE_NO_RE = /^[·•●○\-—–―\s]*(\d{1,4})[·•●○\-—–―\s]*$/;
-const PAGE_NO_EDGE_RE = /^[·•●○\-—–―]*(\d{1,4})[·•●○\-—–―]*\s+\S.*|.*\S\s+[·•●○\-—–―]*(\d{1,4})[·•●○\-—–―]*$/;
+const PAGE_NO_RE = /^[·•●○\-—–―|｜\s]*(\d{1,4})[·•●○\-—–―|｜\s]*$/;
+const PAGE_NO_EDGE_RE =
+  /^[·•●○\-—–―|｜]*\s*(\d{1,4})\s*[·•●○\-—–―|｜]*\s+\S.*|.*\S\s+[·•●○\-—–―|｜]*\s*(\d{1,4})\s*[·•●○\-—–―|｜]*$/;
 
 function pageNumberFrom(text: string): number | null {
   const t = normalizeFullwidthAlnum(text)
-    .replace(/(?<=[·•●○\-—–―\d])\s+(?=[·•●○\-—–―\d])/g, '')
+    .replace(/(?<=[·•●○\-—–―|｜\d])\s+(?=[·•●○\-—–―|｜\d])/g, '')
     .trim();
   const m = t.match(PAGE_NO_RE);
   if (m) {
@@ -456,6 +667,8 @@ async function collectRawPage(page: PDFPageProxy, pdfPage: number): Promise<RawP
     // 丢弃旋转文字（斜向水印、侧边栏）
     if (Math.abs(b) > 0.01 * Math.abs(a || 1) || Math.abs(c) > 0.01 * Math.abs(d || 1)) continue;
     const size = Math.hypot(c, d) || Math.abs(a) || 10;
+    // 过滤方正/知网 PDF 偶发的零宽度隐形汉字重影（如与脚注 "*" 同坐标的 w=0 幻影字）
+    if (CJK_RE.test(str.trim()) && raw.width < size * 0.05) continue;
     // 将 PDF 坐标转换到以页面左下角为原点（考虑 viewBox 偏移）
     const x = e - (vp.viewBox?.[0] ?? 0);
     const y = f - (vp.viewBox?.[1] ?? 0);
@@ -509,74 +722,328 @@ async function collectRawPage(page: PDFPageProxy, pdfPage: number): Promise<RawP
   return { pdfPage, W, H, content, pageNo, header_text };
 }
 
-function finalizePage(raw: RawPageData, docBodySize: number) {
-  const { pdfPage, W, H, content, pageNo, header_text } = raw;
+function lineBridgesGutter(l: Line, g: number, docBodySize: number): boolean {
+  if (l.items.some((it) => it.x < g - 2.5 && it.x + it.w > g + 2.5)) return true;
+  const left = l.items.filter((it) => it.x + it.w / 2 < g);
+  const right = l.items.filter((it) => it.x + it.w / 2 >= g);
+  if (left.length > 0 && right.length > 0) {
+    const leftMax = Math.max(...left.map((i) => i.x + i.w));
+    const rightMin = Math.min(...right.map((i) => i.x));
+    if (rightMin - leftMax < Math.max(7.5, Math.min(docBodySize, l.size) * 0.92)) return true;
+  }
+  return false;
+}
 
-  // 先检测双栏（含首页上半页通栏摘要 + 下半页双栏正文的情况），再在各栏内部自底向上分离脚注
-  let gutter = detectGutter(content, W, 200);
-  let bandTop = H;
-  if (gutter === null) {
-    for (const frac of [0.75, 0.62, 0.5, 0.4]) {
-      const band = content.filter((i) => i.y <= H * frac);
-      const g = detectGutter(band, W, 140);
-      if (g !== null) {
-        gutter = g;
-        bandTop = H * frac;
-        break;
+/** 分离《世界知识》等期刊排在页面最外侧窄栏的小字号边注（旁注 ①、②），避免与正文栏水平混排。 */
+function extractOuterMarginNotes(
+  items: Item[],
+  W: number,
+  docBodySize: number,
+): { mainItems: Item[]; marginFnLines: Line[] } {
+  if (items.length < 15) return { mainItems: items, marginFnLines: [] };
+  const threshold = docBodySize * 0.935;
+  if (!items.some((i) => i.size >= threshold)) return { mainItems: items, marginFnLines: [] };
+
+  const sides: { loFrac: number; hiFrac: number; minLeftRatio: number; minRightRatio: number; pickLeft: boolean }[] = [
+    { loFrac: 0.12, hiFrac: 0.22, minLeftRatio: 0.015, minRightRatio: 0.70, pickLeft: true },
+    { loFrac: 0.78, hiFrac: 0.88, minLeftRatio: 0.70, minRightRatio: 0.015, pickLeft: false },
+  ];
+
+  for (const side of sides) {
+    const mg = detectGutter(items, W, 160, {
+      loFrac: side.loFrac,
+      hiFrac: side.hiFrac,
+      minBins: 2,
+      minLeftRatio: side.minLeftRatio,
+      minRightRatio: side.minRightRatio,
+    });
+    if (mg === null) continue;
+    if (items.some((it) => it.x < mg - 2 && it.x + it.w > mg + 2)) continue;
+    const stripItems = items.filter((i) => (side.pickLeft ? i.x + i.w / 2 < mg : i.x + i.w / 2 >= mg));
+    const mainItems = items.filter((i) => (side.pickLeft ? i.x + i.w / 2 >= mg : i.x + i.w / 2 < mg));
+    const stripLines = buildLines(stripItems);
+    if (
+      stripLines.length >= 2 &&
+      stripLines.every((l) => l.size < threshold) &&
+      stripLines.some((l) => STRONG_FN_MARKER_RE.test(l.text.trim()))
+    ) {
+      return { mainItems, marginFnLines: stripLines };
+    }
+  }
+  return { mainItems: items, marginFnLines: [] };
+}
+
+/** 跨全篇纯双栏页推算标准分栏中线比例（如 0.501），防止局部多列表格列缝喧宾夺主。 */
+function inferDocGutterRatio(rawPages: RawPageData[], docBodySize: number): number | null {
+  const ratios: number[] = [];
+  for (const p of rawPages) {
+    const { mainItems } = extractOuterMarginNotes(p.content, p.W, docBodySize);
+    const g = detectGutter(mainItems, p.W, 320);
+    if (g !== null) ratios.push(g / p.W);
+  }
+  if (!ratios.length) return null;
+  ratios.sort((a, b) => a - b);
+  const median = ratios[Math.floor(ratios.length / 2)]!;
+  const close = ratios.filter((r) => Math.abs(r - median) <= 0.03);
+  if (close.length >= 2 || (rawPages.length <= 2 && close.length >= 1)) {
+    return close.reduce((s, v) => s + v, 0) / close.length;
+  }
+  return null;
+}
+
+interface TwoColPartition {
+  gutter: number;
+  above: Item[];
+  leftCol: Item[];
+  rightCol: Item[];
+  below: Item[];
+}
+
+function partitionTwoColumns(
+  items: Item[],
+  W: number,
+  H: number,
+  docBodySize: number,
+  opts: { preferredGutter?: number; strictGutter?: number; allowSmallOnly?: boolean } = {},
+): TwoColPartition | null {
+  const prelimLines = buildLines(items);
+  if (prelimLines.length < 3) return null;
+  const threshold = docBodySize * 0.935;
+  const pageHasBodyFont = items.some((i) => i.size >= threshold);
+
+  const probes: { g: number | null; bot: number; top: number }[] = [];
+  const fullG = detectGutter(items, W, 200);
+  if (fullG !== null) probes.push({ g: fullG, bot: 0, top: H });
+  if (opts.preferredGutter !== undefined) {
+    probes.push({ g: opts.preferredGutter, bot: 0, top: H });
+  }
+  for (const f of [0.68, 0.56, 0.44, 0.32, 0.20]) {
+    const bandUp = items.filter((i) => i.y >= H * f);
+    probes.push({ g: detectGutter(bandUp, W, 120), bot: H * f, top: H });
+  }
+  for (const f of [0.82, 0.70, 0.58, 0.45, 0.32]) {
+    const bandLo = items.filter((i) => i.y <= H * f);
+    probes.push({ g: detectGutter(bandLo, W, 120), bot: 0, top: H * f });
+  }
+  for (const [a, b] of [
+    [0.20, 0.78],
+    [0.28, 0.68],
+    [0.35, 0.82],
+  ]) {
+    const bandMid = items.filter((i) => i.y >= H * a! && i.y <= H * b!);
+    probes.push({ g: detectGutter(bandMid, W, 120), bot: H * a!, top: H * b! });
+  }
+
+  let bestCandidate: { score: number; part: TwoColPartition } | null = null;
+
+  for (const p of probes) {
+    if (p.g === null) continue;
+    if (opts.strictGutter !== undefined && Math.abs(p.g - opts.strictGutter) > W * 0.06) continue;
+    const g = p.g;
+
+    // 遇到跨栏桥接行，或紧接在表格标题（Table X / 表 X）下的纯小字号表格区时切断双栏连续段
+    const nonBridge: boolean[] = new Array<boolean>(prelimLines.length).fill(false);
+    let inSmallTable = false;
+    for (let idx = 0; idx < prelimLines.length; idx++) {
+      const l = prelimLines[idx]!;
+      const bridges = lineBridgesGutter(l, g, docBodySize);
+      if (TABLE_CAPTION_RE.test(l.text.trim())) {
+        const nextFew = prelimLines.slice(idx + 1, idx + 5);
+        if (bridges || nextFew.some((n) => lineBridgesGutter(n, g, docBodySize)) || (pageHasBodyFont && nextFew.length >= 2 && nextFew.every((n) => n.size < threshold))) {
+          inSmallTable = true;
+        }
+      } else if (inSmallTable && l.size >= threshold && !bridges) {
+        inSmallTable = false;
+      }
+      nonBridge[idx] = !bridges && !inSmallTable;
+    }
+
+    let curStart = -1;
+    for (let idx = 0; idx <= prelimLines.length; idx++) {
+      const ok = idx < prelimLines.length && nonBridge[idx];
+      if (ok && curStart < 0) curStart = idx;
+      if (!ok && curStart >= 0) {
+        const curEnd = idx - 1;
+        const overlapsSeed = prelimLines[curStart]!.y >= p.bot - 2 && prelimLines[curEnd]!.y <= p.top + 2;
+        if (overlapsSeed && curEnd - curStart >= 2) {
+          const topIdx = curStart;
+          let botIdx = curEnd;
+          if (botIdx + 1 < prelimLines.length && botIdx > topIdx && TABLE_CAPTION_RE.test(prelimLines[botIdx]!.text.trim())) {
+            botIdx--;
+          }
+          const topLine = prelimLines[topIdx]!;
+          const botLine = prelimLines[botIdx]!;
+          const twoColTop = topIdx === 0 ? H + 10 : (prelimLines[topIdx - 1]!.y + topLine.y) / 2;
+          const twoColBot = botIdx === prelimLines.length - 1 ? -10 : (botLine.y + prelimLines[botIdx + 1]!.y) / 2;
+
+          const mid = items.filter((i) => i.y >= twoColBot && i.y <= twoColTop);
+          const leftCol = mid.filter((i) => i.x + i.w / 2 < g);
+          const rightCol = mid.filter((i) => i.x + i.w / 2 >= g);
+          const leftWeight = leftCol.reduce((s, i) => s + charVisualWeight(i.str), 0);
+          const rightWeight = rightCol.reduce((s, i) => s + charVisualWeight(i.str), 0);
+          const bodyWeight = mid
+            .filter((i) => i.size >= threshold)
+            .reduce((s, i) => s + charVisualWeight(i.str), 0);
+
+          if (
+            leftWeight >= 60 &&
+            rightWeight >= 60 &&
+            leftWeight >= (leftWeight + rightWeight) * 0.18 &&
+            rightWeight >= (leftWeight + rightWeight) * 0.18 &&
+            (!pageHasBodyFont || opts.allowSmallOnly || bodyWeight >= 80)
+          ) {
+            const prefBonus =
+              opts.preferredGutter !== undefined && Math.abs(g - opts.preferredGutter) <= W * 0.025 ? 1.15 : 1.0;
+            const score = (bodyWeight * 3 + leftWeight + rightWeight) * prefBonus;
+            if (!bestCandidate || score > bestCandidate.score) {
+              bestCandidate = {
+                score,
+                part: {
+                  gutter: g,
+                  above: items.filter((i) => i.y > twoColTop),
+                  leftCol,
+                  rightCol,
+                  below: items.filter((i) => i.y < twoColBot),
+                },
+              };
+            }
+          }
+        }
+        curStart = -1;
       }
     }
   }
 
+  return bestCandidate?.part ?? null;
+}
+
+/** 识别英文期刊（如 Elsevier/Springer）首页上半部“左侧窄栏 ARTICLE INFO/Keywords + 右侧宽栏 ABSTRACT”的非对称分栏。 */
+function splitPageOneFrontMatter(aboveItems: Item[], W: number): Line[][] {
+  if (!aboveItems.length) return [];
+  const pLines = buildLines(aboveItems);
+  const maxProbe = Math.min(18, Math.max(0, pLines.length - 3));
+  for (let k = 0; k <= maxProbe; k++) {
+    const yCutoff = k === 0 ? Infinity : (pLines[k - 1]!.y + pLines[k]!.y) / 2;
+    const sub = aboveItems.filter((i) => i.y <= yCutoff);
+    const sg = detectGutter(sub, W, 80, {
+      loFrac: 0.18,
+      hiFrac: 0.38,
+      minBins: 3,
+      minLeftRatio: 0.03,
+      minRightRatio: 0.45,
+    });
+    if (sg === null) continue;
+    if (sub.some((it) => it.x < sg - 2.5 && it.x + it.w > sg + 2.5)) continue;
+    const leftLines = buildLines(sub.filter((i) => i.x + i.w / 2 < sg));
+    const rightLines = buildLines(sub.filter((i) => i.x + i.w / 2 >= sg));
+    if (leftLines.length >= 3 && rightLines.length >= 3) {
+      const topLines = buildLines(aboveItems.filter((i) => i.y > yCutoff));
+      return [topLines, leftLines, rightLines].filter((ls) => ls.length > 0);
+    }
+  }
+  return [pLines];
+}
+
+function finalizePage(
+  raw: RawPageData,
+  docBodySize: number,
+  inReferencesAtStart = false,
+  docGutterRatio: number | null = null,
+) {
+  const { pdfPage, W, H, content, pageNo, header_text } = raw;
+
+  // 先剥离外侧窄栏小字号边注（如《世界知识》旁注），再检测正文双栏并在各栏内部自底向上分离页下注
+  const { mainItems, marginFnLines } = extractOuterMarginNotes(content, W, docBodySize);
+  const preferredGutter = docGutterRatio !== null ? docGutterRatio * W : undefined;
+  const part = partitionTwoColumns(mainItems, W, H, docBodySize, {
+    preferredGutter,
+    allowSmallOnly: inReferencesAtStart,
+  });
+
   let body: string;
   let footnote: string;
-  if (gutter === null) {
-    const { bodyLines, fnLines } = splitFootnotesFromRegion(content, docBodySize, H, pdfPage);
-    body = linesToParagraphs(bodyLines);
-    footnote = linesToParagraphs(fnLines);
-  } else {
-    const g = gutter;
-    let above: Item[];
-    let leftCol: Item[];
-    let rightCol: Item[];
-    let below: Item[];
+  let orderedFirstPageLines: Line[] = [];
+  let inRefs = inReferencesAtStart;
 
-    if (bandTop < H) {
-      // 上半页通栏（标题/摘要/关键词/DOI），下半页双栏
-      const lowerZone = content.filter((i) => i.y <= bandTop && !(i.x < g - 4 && i.x + i.w > g + docBodySize));
-      const maxColY = Math.max(...lowerZone.map((i) => i.y), 0) + docBodySize * 0.4;
-      above = content.filter((i) => i.y > maxColY);
-      const rest = content.filter((i) => i.y <= maxColY);
-      below = rest.filter((i) => i.x < g - 4 && i.x + i.w > g + docBodySize);
-      const belowSet = new Set(below);
-      leftCol = rest.filter((i) => !belowSet.has(i) && i.x + i.w / 2 < g);
-      rightCol = rest.filter((i) => !belowSet.has(i) && i.x + i.w / 2 >= g);
-    } else {
-      const spanning = content.filter((i) => i.x < g - 4 && i.x + i.w > g + docBodySize);
-      const spanSet = new Set(spanning);
-      leftCol = content.filter((i) => !spanSet.has(i) && i.x + i.w / 2 < g);
-      rightCol = content.filter((i) => !spanSet.has(i) && i.x + i.w / 2 >= g);
-      const colTop = Math.max(...[...leftCol, ...rightCol].map((i) => i.y), 0);
-      above = spanning.filter((i) => i.y >= colTop);
-      below = spanning.filter((i) => i.y < colTop);
+  if (part === null) {
+    const split = splitFootnotesFromRegion(mainItems, docBodySize, H, pdfPage, { inReferences: inRefs });
+    if (split.enteredReferences) inRefs = true;
+    body = linesToParagraphs(split.bodyLines);
+    footnote = [split.fnLines, marginFnLines]
+      .map((lines) => linesToParagraphs(lines))
+      .filter(Boolean)
+      .join('\n');
+    if (pdfPage === 1) orderedFirstPageLines = [...split.bodyLines, ...split.fnLines, ...marginFnLines];
+  } else {
+    const aboveBlocks = pdfPage === 1 ? splitPageOneFrontMatter(part.above, W) : part.above.length ? [buildLines(part.above)] : [];
+    for (const blk of aboveBlocks) {
+      if (blk.some((l) => REFERENCES_HEADING_RE.test(l.text.trim()))) inRefs = true;
     }
 
-    const leftSplit = splitFootnotesFromRegion(leftCol, docBodySize, H, pdfPage);
-    const rightSplit = splitFootnotesFromRegion(rightCol, docBodySize, H, pdfPage);
-    const belowSplit = splitFootnotesFromRegion(below, docBodySize, H, pdfPage);
+    const leftSplit = splitFootnotesFromRegion(part.leftCol, docBodySize, H, pdfPage, { inReferences: inRefs });
+    if (leftSplit.enteredReferences) inRefs = true;
+    const rightSplit = splitFootnotesFromRegion(part.rightCol, docBodySize, H, pdfPage, { inReferences: inRefs });
+    if (rightSplit.enteredReferences) inRefs = true;
 
-    body = [buildLines(above), leftSplit.bodyLines, rightSplit.bodyLines, belowSplit.bodyLines]
+    const bodyBlocks: Line[][] = [...aboveBlocks, leftSplit.bodyLines, rightSplit.bodyLines];
+    const fnBlocks: Line[][] = [leftSplit.fnLines, rightSplit.fnLines];
+    const hasUpperBody = leftSplit.bodyLines.length > 0 || rightSplit.bodyLines.length > 0;
+
+    // 若中部通栏图表下方仍有双栏正文，继续拆分下半部双栏
+    const subPart =
+      part.below.length >= 25
+        ? partitionTwoColumns(part.below, W, H, docBodySize, {
+            preferredGutter: part.gutter,
+            strictGutter: part.gutter,
+            allowSmallOnly: inRefs,
+          })
+        : null;
+    if (subPart !== null) {
+      if (subPart.above.length) {
+        const midLines = buildLines(subPart.above);
+        if (midLines.some((l) => REFERENCES_HEADING_RE.test(l.text.trim()))) inRefs = true;
+        bodyBlocks.push(midLines);
+      }
+      const left2 = splitFootnotesFromRegion(subPart.leftCol, docBodySize, H, pdfPage, { inReferences: inRefs });
+      if (left2.enteredReferences) inRefs = true;
+      const right2 = splitFootnotesFromRegion(subPart.rightCol, docBodySize, H, pdfPage, { inReferences: inRefs });
+      if (right2.enteredReferences) inRefs = true;
+      const below2 = splitFootnotesFromRegion(subPart.below, docBodySize, H, pdfPage, {
+        inReferences: inRefs,
+        hasBodyAboveInPage: hasUpperBody || left2.bodyLines.length > 0 || right2.bodyLines.length > 0,
+      });
+      if (below2.enteredReferences) inRefs = true;
+      bodyBlocks.push(left2.bodyLines, right2.bodyLines, below2.bodyLines);
+      fnBlocks.push(left2.fnLines, right2.fnLines, below2.fnLines);
+    } else if (part.below.length) {
+      const belowSplit = splitFootnotesFromRegion(part.below, docBodySize, H, pdfPage, {
+        inReferences: inRefs,
+        hasBodyAboveInPage: hasUpperBody,
+      });
+      if (belowSplit.enteredReferences) inRefs = true;
+      bodyBlocks.push(belowSplit.bodyLines);
+      fnBlocks.push(belowSplit.fnLines);
+    }
+    if (marginFnLines.length) fnBlocks.push(marginFnLines);
+
+    body = bodyBlocks
       .map((lines) => linesToParagraphs(lines))
       .filter(Boolean)
       .join('\n');
-    footnote = [leftSplit.fnLines, rightSplit.fnLines, belowSplit.fnLines]
+    footnote = fnBlocks
       .map((lines) => linesToParagraphs(lines))
       .filter(Boolean)
       .join('\n');
+    if (pdfPage === 1) {
+      orderedFirstPageLines = [...bodyBlocks.flat(), ...fnBlocks.flat()];
+    }
   }
 
   const quality = assessQuality(body + footnote);
   const firstLines =
-    pdfPage === 1 ? buildLines(content).map((l) => ({ text: cleanExtractedText(l.text), size: l.size, y: l.y / H })) : [];
+    pdfPage === 1
+      ? orderedFirstPageLines.map((l) => ({ text: cleanExtractedText(l.text), size: l.size, y: l.y / H }))
+      : [];
   return {
     page: {
       pdf_page: pdfPage,
@@ -588,6 +1055,7 @@ function finalizePage(raw: RawPageData, docBodySize: number) {
       header_text,
     },
     firstLines,
+    inReferencesAfter: inRefs,
   };
 }
 
@@ -618,11 +1086,14 @@ export async function extractPdf(
     onProgress?.(n, doc.numPages);
   }
   const docBodySize = inferDocBodySize(rawPages);
+  const docGutterRatio = inferDocGutterRatio(rawPages, docBodySize);
   const pages: ExtractedPage[] = [];
   let firstPageLines: ExtractResult['first_page_lines'] = [];
+  let inReferences = false;
   for (const raw of rawPages) {
-    const r = finalizePage(raw, docBodySize);
+    const r = finalizePage(raw, docBodySize, inReferences, docGutterRatio);
     pages.push(r.page);
+    inReferences = r.inReferencesAfter;
     if (raw.pdfPage === 1) firstPageLines = r.firstLines;
   }
   return { page_count: doc.numPages, pages, offset: inferOffset(pages), first_page_lines: firstPageLines };

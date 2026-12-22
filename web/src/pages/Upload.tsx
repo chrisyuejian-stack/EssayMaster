@@ -4,7 +4,7 @@ import { api, ApiError } from '../api';
 import { fmtSize, inputValue, useAsync } from '../components/ui';
 import type { ExtractedPage, ExtractResult } from '../lib/extract';
 import { extractPdf, ocrPage, openPdf, sha256OfBuffer, terminateOcr } from '../lib/extract';
-import { detectMeta } from '../lib/metadata';
+import { detectMeta, formatAuthorsForInput, parseAuthorsInput } from '../lib/metadata';
 import { buildSamplePagesForAi, printedPageForUpload } from '../lib/reprocess';
 import { GROUP_LABELS, JOURNAL_TIERS, MAX_PDF_BYTES, TIER_LABELS } from '../../../src/shared/constants';
 
@@ -65,14 +65,7 @@ const STAGE_LABEL: Record<Stage, string> = {
 const ACTIVE: Stage[] = ['hashing', 'extracting', 'ocr', 'ai_meta'];
 
 function parseAuthors(s: string) {
-  return s
-    .split(/[、;；\n]+|,(?![^（(]*[)）])|，(?![^（(]*[)）])/)
-    .map((x) => x.trim())
-    .filter(Boolean)
-    .map((x) => {
-      const m = x.match(/^(.+?)\s*[（(](.+)[)）]$/);
-      return m ? { name: m[1]!.trim(), affiliation: m[2]!.trim() } : { name: x };
-    });
+  return parseAuthorsInput(s);
 }
 
 function qualitySummary(pages: ExtractedPage[]) {
@@ -160,7 +153,7 @@ export function Upload() {
       title: meta.title || fallbackTitle,
       subtitle: meta.subtitle ?? '',
       title_en: meta.title_en ?? '',
-      authors: meta.authors.map((a) => (a.affiliation ? `${a.name}（${a.affiliation}）` : a.name)).join('、'),
+      authors: formatAuthorsForInput(meta.authors),
       journal_id: meta.journal_id ?? '',
       pub_year: meta.pub_year ? String(meta.pub_year) : '',
       volume: meta.volume ?? '',
