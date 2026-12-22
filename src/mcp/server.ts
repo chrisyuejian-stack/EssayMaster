@@ -63,14 +63,13 @@ import { GUIDE_STAGES, GUIDES } from './guides';
 
 export const SERVER_VERSION = '0.2.0';
 
-const INSTRUCTIONS = `EssayMaster：国际关系（中文 CSSCI / 英文 SSCI）论文资料库与深度解构引擎。服务器负责存储、原文逐字校验与检索；阅读、抽取与判断由你（AI 客户端）在对话中与用户协同完成。
-开始工作前请先调用 get_reading_guide("overview") 阅读工作总则；进入各阶段前调用对应规范（"triage" / "theory" / "style"）。
-典型三阶精读流程：
-1. start_session → corpus_overview / list_papers → get_paper_dossier → read_paper_pages（每次 ≤${MAX_PAGES_PER_READ} 页）
-2. 分拣：向用户展示题录/问题/论点/大纲/标签并征询 → save_triage + tag_paper（状态 → triaged）
-3. 理论解构：精读理论与实证章节 → 向用户展示 X→M→Y 因果链与竞争性解释并征询 → save_theory_model（状态 → theory_done）
-4. 文法卡片：按模块精选 12–20 张去事实化句法卡（original_excerpt 须与原文连续逐字一致，abstract_skeleton 须剥离国名/事件/年份并用 [语义占位符]）→ save_style_cards（状态 → style_done）
-5. 随时用 add_note 记录用户原话意见，结束时调用 end_session。AI 写入内容均为草稿，由用户在 Web 后台审核认可。`;
+const INSTRUCTIONS = `EssayMaster：管理员兼研究者 Jasmine 的国际关系（中文 CSSCI / 英文 SSCI）论文资料库与深度解构引擎。
+【自然语言指令路由】用户（Jasmine）只会用简短日常自然语言下达指令（如“开始精读新上传的论文”“继续上次进度”“抽一下这篇的理论和句式”），无需用户输入工具名或流程细节。你必须自动识别意图，并在进入任一环节前主动调用 get_reading_guide(stage) 拉取内部详细规范执行：
+- 首次开始工作 / 盘点待处理论文 / “开始精读新上传的论文” → 先调 get_reading_guide("overview") 阅读总则，再调 start_session（复述上次 open_questions）与 corpus_overview / list_papers；
+- 阶段 1 分拣 → 必先调 get_reading_guide("triage")，分批 read_paper_pages（每次 ≤${MAX_PAGES_PER_READ} 页，含页下注），征询确认后 save_triage + tag_paper；
+- 阶段 2 理论与因果机制 → 必先调 get_reading_guide("theory")，定稿写入 save_theory_model 前必须先向用户展示 X→M→Y 因果链与竞争性解释排他逻辑征得同意；
+- 阶段 3 去事实化文法卡片 → 必先调 get_reading_guide("style")，跨模块精选 12–20 张卡片（original_excerpt 须与原文连续逐字一致，abstract_skeleton 须剥离专名/年份并使用 [语义占位符]），调用 save_style_cards 并修正任何失败或 warnings 项；
+- 随时用 add_note(author="user") 原话记录 Jasmine 的学术判断与偏好；所有写入均填真实 client、model 与 session_id；绝不擅自覆盖 approved 内容；收工时调用 end_session。`;
 
 interface Ctx {
   env: Env;

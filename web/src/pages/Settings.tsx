@@ -228,13 +228,13 @@ export function Settings() {
         <h3>其他支持远程 MCP 的客户端（Cursor 等）</h3>
         <CodeBlock code={JSON.stringify({ mcpServers: { essaymaster: { url: mcpUrl, headers: { Authorization: `Bearer ${tk}` } } } }, null, 2)} />
 
-        <h3>协同精读开场提示词（可直接复制给 AI）</h3>
+        <h3>日常使用：连接后直接用一句话自然语言指令</h3>
+        <p class="small muted">
+          协同规程已内置在仓库根目录的 <span class="mono">AGENTS.md</span> 与 MCP 握手说明中（若你在任意空目录启动 Codex，也可把仓库里的{' '}
+          <span class="mono">AGENTS.md</span> 复制一份到 <span class="mono">~/.codex/AGENTS.md</span> 作为全局规则）。连接成功后无需输入任何工具名，直接说自然语言即可，AI 会自动拉取内部规范文档执行：
+        </p>
         <CodeBlock
-          code={
-            '请连接 essaymaster MCP，先调用 get_reading_guide("overview") 阅读工作总则，然后调用 start_session 与 corpus_overview。' +
-            '我们按“分拣(triage) → 理论与因果机制解构(theory) → 去事实化学术文法卡片(style)”三阶流程精读论文：' +
-            '每进入一阶前请先读取对应的 get_reading_guide，在写入理论模型前先向我展示 X→M→Y 因果链与竞争性解释摘要征求我的意见。'
-          }
+          code={`开始精读新上传的论文\n继续上次没读完的那篇\n把《世界经济与政治》那几篇抽一下理论模型和文法卡片\n今天先到这，收工总结一下`}
         />
       </div>
     </>
