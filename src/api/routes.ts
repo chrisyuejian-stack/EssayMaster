@@ -38,6 +38,7 @@ import {
   getStyleCard,
   listStyleCards,
   listStyleCardsForPaper,
+  reverifyStyleCardsForPaper,
   reviewStyleCard,
   saveStyleCardsBatch,
 } from '../db/style';
@@ -223,9 +224,18 @@ api.put('/papers/:id/pages', async (c) => {
   if (body.printed_page_offset !== undefined && body.printed_page_offset !== paper.printed_page_offset) {
     await updatePaper(c.env.DB, id, { printed_page_offset: body.printed_page_offset }, USER);
   }
-  await replacePages(c.env.DB, id, body.pages, effectiveOffset, USER);
+  const replaced = await replacePages(c.env.DB, id, body.pages, effectiveOffset, USER, {
+    overwrite_manual: body.overwrite_manual === true,
+  });
+  const cards = await reverifyStyleCardsForPaper(c.env.DB, id, replaced.pages);
   await advanceStatus(c.env.DB, id, 'text_ready', USER);
-  return c.json({ ok: true, pages: body.pages.length });
+  return c.json({
+    ok: true,
+    pages: body.pages.length,
+    preserved_manual: replaced.preserved_manual,
+    style_cards_reverified: cards.reverified,
+    style_cards_stale: cards.stale,
+  });
 });
 
 api.get('/papers/:id', async (c) => {
@@ -428,8 +438,8 @@ api.post('/style-cards/:id/review', async (c) => {
 
 api.post('/papers/:id/style-cards/approve-all', async (c) => {
   if (!(await getPaper(c.env.DB, c.req.param('id')))) return bad(c, 'not_found', 404);
-  const approved = await approveDraftStyleCardsForPaper(c.env.DB, c.req.param('id'), USER);
-  return c.json({ ok: true, approved });
+  const { approved, skipped } = await approveDraftStyleCardsForPaper(c.env.DB, c.req.param('id'), USER);
+  return c.json({ ok: true, approved, skipped });
 });
 
 api.delete('/style-cards/:id', async (c) => {

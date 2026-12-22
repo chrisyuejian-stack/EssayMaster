@@ -17,6 +17,17 @@ export function buildSamplePagesForAi(result: ExtractResult) {
     }));
 }
 
+/** 优先使用该页识别到的印刷页码；仅当该页无识别结果时才回退到 pdf_page + offset。 */
+export function printedPageForUpload(
+  detected: number | null | undefined,
+  pdfPage: number,
+  offset: number | null,
+): string | undefined {
+  if (detected != null && Number.isFinite(detected)) return String(detected);
+  if (offset != null && Number.isFinite(offset)) return String(pdfPage + offset);
+  return undefined;
+}
+
 /**
  * 从 R2 拉取已入库论文的原始 PDF，在浏览器本地用修复后的规则重提取分页文本（可自动 OCR 空白/乱码页），
  * 写回 D1，并可选调用 DeepSeek (deepseek-v4-pro · max) 修正题录。
@@ -27,9 +38,11 @@ export async function reextractAndRepairPaper(
     autoOcr?: boolean;
     fixMetaWithAi?: boolean;
     preserveOffset?: boolean;
+    printedPageOffset?: number | null;
+    overwriteManual?: boolean;
     onStep?: (step: string) => void;
   } = {},
-): Promise<{ pages: number; offset: number | null; changedFields: string[] }> {
+): Promise<{ pages: number; offset: number | null; changedFields: string[]; style_cards_stale?: number }> {
   opts.onStep?.('下载原始 PDF…');
   const res = await fetch(`/api/papers/${paperId}/pdf`, { credentials: 'same-origin' });
   if (!res.ok) throw new Error(`下载 PDF 失败 (HTTP ${res.status})`);
@@ -55,10 +68,14 @@ export async function reextractAndRepairPaper(
   }
 
   opts.onStep?.('写回干净分页正文与页下注…');
-  await api.put(`/papers/${paperId}/pages`, {
+  const offsetForPages =
+    !opts.preserveOffset && result.offset.value !== null ? result.offset.value : (opts.printedPageOffset ?? result.offset.value);
+  const putRes = await api.put<{ style_cards_stale?: number }>(`/papers/${paperId}/pages`, {
     ...(!opts.preserveOffset && result.offset.value !== null ? { printed_page_offset: result.offset.value } : {}),
+    ...(opts.overwriteManual ? { overwrite_manual: true } : {}),
     pages: result.pages.map((p) => ({
       pdf_page: p.pdf_page,
+      printed_page: printedPageForUpload(p.detected_page_number, p.pdf_page, offsetForPages) ?? null,
       body_text: p.body_text,
       footnote_text: p.footnote_text,
       text_source: p.text_source,
@@ -80,5 +97,6 @@ export async function reextractAndRepairPaper(
     pages: result.page_count,
     offset: result.offset.value,
     changedFields,
+    style_cards_stale: putRes.style_cards_stale,
   };
 }

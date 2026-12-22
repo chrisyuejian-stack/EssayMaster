@@ -216,20 +216,53 @@ export async function setR2Key(db: D1Database, id: string, key: string, size: nu
   await db.prepare('UPDATE papers SET r2_key = ?, file_size = ?, updated_at = ? WHERE id = ?').bind(key, size, nowIso(), id).run();
 }
 
-/** 整体替换分页文本（重新提取时使用）。 */
-export async function replacePages(db: D1Database, id: string, pages: PageInput[], offset: number | null, actor: Actor): Promise<void> {
+/** 整体替换分页文本（重新提取时使用）。UPSERT 写入，默认保留 text_source=manual 的页面。 */
+export async function replacePages(
+  db: D1Database,
+  id: string,
+  pages: PageInput[],
+  offset: number | null,
+  actor: Actor,
+  opts: { overwrite_manual?: boolean } = {},
+): Promise<{ pages: number; preserved_manual: number }> {
   const sorted = [...pages].sort((a, b) => a.pdf_page - b.pdf_page);
-  await db.prepare('DELETE FROM paper_pages WHERE paper_id = ?').bind(id).run();
+  const maxPage = sorted.reduce((m, p) => Math.max(m, p.pdf_page), 0);
+  const overwriteManual = opts.overwrite_manual === true;
+
+  const { results: manualRows } = await db
+    .prepare(`SELECT pdf_page FROM paper_pages WHERE paper_id = ? AND text_source = 'manual'`)
+    .bind(id)
+    .all<{ pdf_page: number }>();
+  const manualPages = new Set((manualRows ?? []).map((r) => r.pdf_page));
+  const toWrite = overwriteManual ? sorted : sorted.filter((pg) => !manualPages.has(pg.pdf_page));
+  const preservedManual = overwriteManual ? 0 : sorted.filter((pg) => manualPages.has(pg.pdf_page)).length;
+
+  const upsertSql = overwriteManual
+    ? `INSERT INTO paper_pages (paper_id, pdf_page, printed_page, body_text, footnote_text, text_source, quality)
+       VALUES (?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(paper_id, pdf_page) DO UPDATE SET
+         printed_page = excluded.printed_page,
+         body_text = excluded.body_text,
+         footnote_text = excluded.footnote_text,
+         text_source = excluded.text_source,
+         quality = excluded.quality`
+    : `INSERT INTO paper_pages (paper_id, pdf_page, printed_page, body_text, footnote_text, text_source, quality)
+       VALUES (?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(paper_id, pdf_page) DO UPDATE SET
+         printed_page = excluded.printed_page,
+         body_text = excluded.body_text,
+         footnote_text = excluded.footnote_text,
+         text_source = excluded.text_source,
+         quality = excluded.quality
+       WHERE paper_pages.text_source != 'manual'`;
+
   const CHUNK = 40;
-  for (let i = 0; i < sorted.length; i += CHUNK) {
-    const chunk = sorted.slice(i, i + CHUNK);
+  for (let i = 0; i < toWrite.length; i += CHUNK) {
+    const chunk = toWrite.slice(i, i + CHUNK);
     await db.batch(
       chunk.map((pg) =>
         db
-          .prepare(
-            `INSERT INTO paper_pages (paper_id, pdf_page, printed_page, body_text, footnote_text, text_source, quality)
-             VALUES (?, ?, ?, ?, ?, ?, ?)`,
-          )
+          .prepare(upsertSql)
           .bind(
             id,
             pg.pdf_page,
@@ -242,18 +275,21 @@ export async function replacePages(db: D1Database, id: string, pages: PageInput[
       ),
     );
   }
+
   const now = nowIso();
   const stats = summarizeQuality(sorted);
   await db.batch([
+    db.prepare('DELETE FROM paper_pages WHERE paper_id = ? AND pdf_page > ?').bind(id, maxPage),
     db.prepare('UPDATE papers SET page_count = ?, updated_at = ? WHERE id = ?').bind(sorted.length, now, id),
     activityStmt(db, actor, {
       action: 'pages',
       entity_type: 'paper',
       entity_id: id,
-      summary: `写入 ${sorted.length} 页文本`,
-      diff: stats,
+      summary: `写入 ${toWrite.length} 页文本${preservedManual ? `（保留 ${preservedManual} 页人工修订）` : ''}`,
+      diff: { ...stats, preserved_manual: preservedManual, overwrite_manual: overwriteManual },
     }),
   ]);
+  return { pages: sorted.length, preserved_manual: preservedManual };
 }
 
 function summarizeQuality(pages: PageInput[]) {

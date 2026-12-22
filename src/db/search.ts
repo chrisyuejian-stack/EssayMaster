@@ -24,8 +24,28 @@ function likeSnippet(text: string, terms: string[], radius = 60): string {
   return text.slice(0, radius * 2);
 }
 
+function likeClause(termCount: number): string {
+  return Array.from({ length: termCount }, () => '(pg.body_text LIKE ? OR pg.footnote_text LIKE ?)').join(' AND ');
+}
+
+function likeBind(terms: string[]): string[] {
+  return terms.flatMap((t) => [`%${t}%`, `%${t}%`]);
+}
+
+function likeFrequencyOrder(terms: string[]): { sql: string; params: unknown[] } {
+  const parts = terms.map(
+    () =>
+      `((length(pg.body_text) - length(replace(pg.body_text, ?, ''))) + (length(pg.footnote_text) - length(replace(pg.footnote_text, ?, ''))))`,
+  );
+  return {
+    sql: `(${parts.join(' + ')}) DESC, coalesce(p.pub_year, 0) DESC, pg.paper_id ASC, pg.pdf_page ASC`,
+    params: terms.flatMap((t) => [t, t]),
+  };
+}
+
 /**
- * 全文检索。所有检索词 ≥3 字时走 FTS5（trigram）；否则退化为 LIKE 扫描。
+ * 全文检索。≥3 字检索词走 FTS5（trigram）缩小候选；<3 字检索词叠加 LIKE。
+ * 全部为短词时退化为 LIKE，并按匹配频次 / 发表年 / 论文与页码稳定排序。
  * 多个检索词以空格分隔，按 AND 组合。
  */
 export async function searchFulltext(
@@ -45,8 +65,12 @@ export async function searchFulltext(
   if (opts.paper_id) (filters.push('pg.paper_id = ?'), fparams.push(opts.paper_id));
   if (opts.journal_id) (filters.push('p.journal_id = ?'), fparams.push(opts.journal_id));
 
-  if (terms.every((t) => [...t].length >= TRIGRAM_MIN)) {
-    const match = terms.map((t) => `"${t.replace(/"/g, '""')}"`).join(' ');
+  const longTerms = terms.filter((t) => [...t].length >= TRIGRAM_MIN);
+  const shortTerms = terms.filter((t) => [...t].length < TRIGRAM_MIN);
+
+  if (longTerms.length > 0) {
+    const match = longTerms.map((t) => `"${t.replace(/"/g, '""')}"`).join(' ');
+    const shortSql = shortTerms.length ? `AND ${likeClause(shortTerms.length)}` : '';
     const { results } = await db
       .prepare(
         `SELECT pg.paper_id, p.title, j.name_zh AS journal, p.pub_year, pg.pdf_page, pg.printed_page,
@@ -55,16 +79,15 @@ export async function searchFulltext(
          JOIN paper_pages pg ON pg.rowid = paper_pages_fts.rowid
          JOIN papers p ON p.id = pg.paper_id
          LEFT JOIN journals j ON j.id = p.journal_id
-         WHERE paper_pages_fts MATCH ? ${filters.map((f) => `AND ${f}`).join(' ')}
+         WHERE paper_pages_fts MATCH ? ${shortSql} ${filters.map((f) => `AND ${f}`).join(' ')}
          ORDER BY rank LIMIT ?`,
       )
-      .bind(match, ...fparams, limit)
+      .bind(match, ...likeBind(shortTerms), ...fparams, limit)
       .all<SearchHit>();
     return { mode: 'fts', hits: results };
   }
 
-  const likeClauses = terms.map(() => '(pg.body_text LIKE ? OR pg.footnote_text LIKE ?)');
-  const likeParams = terms.flatMap((t) => [`%${t}%`, `%${t}%`]);
+  const order = likeFrequencyOrder(terms);
   const { results } = await db
     .prepare(
       `SELECT pg.paper_id, p.title, j.name_zh AS journal, p.pub_year, pg.pdf_page, pg.printed_page,
@@ -72,10 +95,11 @@ export async function searchFulltext(
        FROM paper_pages pg
        JOIN papers p ON p.id = pg.paper_id
        LEFT JOIN journals j ON j.id = p.journal_id
-       WHERE ${likeClauses.join(' AND ')} ${filters.map((f) => `AND ${f}`).join(' ')}
+       WHERE ${likeClause(terms.length)} ${filters.map((f) => `AND ${f}`).join(' ')}
+       ORDER BY ${order.sql}
        LIMIT ?`,
     )
-    .bind(...likeParams, ...fparams, limit)
+    .bind(...likeBind(terms), ...fparams, ...order.params, limit)
     .all<SearchHit & { body_text: string; footnote_text: string }>();
   return {
     mode: 'like',

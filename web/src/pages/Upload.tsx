@@ -5,7 +5,7 @@ import { fmtSize, inputValue, useAsync } from '../components/ui';
 import type { ExtractedPage, ExtractResult } from '../lib/extract';
 import { extractPdf, ocrPage, openPdf, sha256OfBuffer, terminateOcr } from '../lib/extract';
 import { detectMeta } from '../lib/metadata';
-import { buildSamplePagesForAi } from '../lib/reprocess';
+import { buildSamplePagesForAi, printedPageForUpload } from '../lib/reprocess';
 import { GROUP_LABELS, MAX_PDF_BYTES, TIER_LABELS } from '../../../src/shared/constants';
 
 type Stage = 'queued' | 'hashing' | 'extracting' | 'ocr' | 'ai_meta' | 'review' | 'uploading' | 'done' | 'duplicate' | 'skipped' | 'error';
@@ -341,6 +341,7 @@ export function Upload() {
         printed_page_offset: Number.isFinite(offset) ? offset : null,
         pages: it.result.pages.map((p) => ({
           pdf_page: p.pdf_page,
+          printed_page: printedPageForUpload(p.detected_page_number, p.pdf_page, Number.isFinite(offset) ? offset : null) ?? null,
           body_text: p.body_text,
           footnote_text: p.footnote_text,
           text_source: p.text_source,

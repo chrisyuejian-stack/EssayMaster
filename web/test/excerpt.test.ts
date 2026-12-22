@@ -44,7 +44,10 @@ describe('原文示范句逐字核验 verifyExcerptOnPages', () => {
   it('拒绝编造改写句与使用省略号删节中间词句的摘录', () => {
     const fake = verifyExcerptOnPages('既有学者虽然讨论了国际体系压力，但忽视了领导人心理认知的作用。', 1, samplePages, 2);
     expect(fake.ok).toBe(false);
-    if (!fake.ok) expect(fake.code).toBe('excerpt_not_found');
+    if (!fake.ok) {
+      expect(fake.code).toBe('excerpt_not_found');
+      expect(fake.nearest_snippet).toBeTruthy();
+    }
 
     const elided = verifyExcerptOnPages('既有解释虽触及……却未能廓清单元层次认知变量如何塑造国家的战略选择。', 1, samplePages, 2);
     expect(elided.ok).toBe(false);
@@ -59,6 +62,31 @@ describe('原文示范句逐字核验 verifyExcerptOnPages', () => {
     const short = verifyExcerptOnPages('既有解释', 1, samplePages, 2);
     expect(short.ok).toBe(false);
     if (!short.ok) expect(short.code).toBe('excerpt_too_short');
+  });
+
+  it('摘录出现在 ±1 窗口之外时报告实际页码与来源，否则返回目标页近似片段', () => {
+    const pages = [
+      ...samplePages,
+      {
+        pdf_page: 4,
+        body_text: '联盟重组改变了地区均势结构，中等强国因此更加重视对冲空间的制度保障。',
+        footnote_text: '参见作者对威慑信号成本的进一步讨论，这一注释提供了可核对的页下注原句。',
+      },
+    ];
+    const elsewhere = verifyExcerptOnPages('联盟重组改变了地区均势结构，中等强国因此更加重视对冲空间的制度保障。', 1, pages, 4);
+    expect(elsewhere.ok).toBe(false);
+    if (!elsewhere.ok) {
+      expect(elsewhere.code).toBe('excerpt_not_found');
+      expect(elsewhere.found_pdf_page).toBe(4);
+      expect(elsewhere.found_in).toBe('body');
+    }
+
+    const footnoteHit = verifyExcerptOnPages('参见作者对威慑信号成本的进一步讨论，这一注释提供了可核对的页下注原句。', 1, pages, 4);
+    expect(footnoteHit.ok).toBe(false);
+    if (!footnoteHit.ok) {
+      expect(footnoteHit.found_pdf_page).toBe(4);
+      expect(footnoteHit.found_in).toBe('footnote');
+    }
   });
 });
 

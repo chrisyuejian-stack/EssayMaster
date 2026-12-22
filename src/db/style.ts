@@ -1,4 +1,4 @@
-import { validateSkeleton, verifyExcerptOnPages, type PageExcerptSource } from '../domain/excerpt';
+import { normalizeForExcerptMatch, validateSkeleton, verifyExcerptOnPages, type PageExcerptSource } from '../domain/excerpt';
 import type { Actor } from '../env';
 import { newId, nowIso, parseJson } from '../lib/util';
 import type { StyleCardPayload } from '../schemas';
@@ -28,15 +28,20 @@ export interface StyleCardRow {
   client: string | null;
   model: string | null;
   review_status: ReviewStatus;
+  validation_warnings: string[];
   created_at: string;
   updated_at: string;
   reviewed_at: string | null;
 }
 
-type RawStyleCard = Omit<StyleCardRow, 'connectors'> & { connectors: string };
+type RawStyleCard = Omit<StyleCardRow, 'connectors' | 'validation_warnings'> & {
+  connectors: string;
+  validation_warnings?: string | null;
+};
 const toStyleCard = (r: RawStyleCard): StyleCardRow => ({
   ...r,
   connectors: parseJson<string[]>(r.connectors, []),
+  validation_warnings: parseJson<string[]>(r.validation_warnings, []),
 });
 
 const SELECT_CARD = `
@@ -177,6 +182,10 @@ export interface StyleCardSaveItemResult {
   matched_in?: 'body' | 'footnote' | 'cross_page';
   adjusted_from_page?: number;
   warnings?: string[];
+  duplicate?: boolean;
+  found_pdf_page?: number;
+  found_in?: 'body' | 'footnote';
+  nearest_snippet?: string;
   code?: string;
   error?: string;
 }
@@ -197,6 +206,14 @@ export async function saveStyleCardsBatch(
   const stmts: D1PreparedStatement[] = [];
   const now = nowIso();
   let savedCount = 0;
+  const { results: existingExcerptRows } = await db
+    .prepare('SELECT id, original_excerpt FROM style_cards WHERE paper_id = ?')
+    .bind(paper.id)
+    .all<{ id: string; original_excerpt: string }>();
+  const existingByExcerpt = new Map<string, string>();
+  for (const row of existingExcerptRows ?? []) {
+    existingByExcerpt.set(normalizeForExcerptMatch(row.original_excerpt), row.id);
+  }
 
   for (let i = 0; i < cards.length; i++) {
     const card = cards[i]!;
@@ -207,7 +224,14 @@ export async function saveStyleCardsBatch(
 
       const excerptCheck = verifyExcerptOnPages(card.original_excerpt, card.excerpt_pdf_page, pages, paper.page_count);
       if (!excerptCheck.ok) {
-        results.push({ index: i, ok: false, code: excerptCheck.code, error: excerptCheck.reason });
+        results.push({
+          index: i,
+          ok: false,
+          code: excerptCheck.code,
+          error: excerptCheck.reason,
+          ...(excerptCheck.found_pdf_page ? { found_pdf_page: excerptCheck.found_pdf_page, found_in: excerptCheck.found_in } : {}),
+          ...(excerptCheck.nearest_snippet ? { nearest_snippet: excerptCheck.nearest_snippet } : {}),
+        });
         continue;
       }
 
@@ -215,6 +239,25 @@ export async function saveStyleCardsBatch(
       if (!skelCheck.ok) {
         results.push({ index: i, ok: false, code: skelCheck.code, error: skelCheck.reason });
         continue;
+      }
+
+      if (!card.id) {
+        const dupId = existingByExcerpt.get(normalizeForExcerptMatch(card.original_excerpt));
+        if (dupId) {
+          savedCount++;
+          results.push({
+            index: i,
+            ok: true,
+            id: dupId,
+            created: false,
+            duplicate: true,
+            matched_pdf_page: excerptCheck.matched_pdf_page,
+            matched_in: excerptCheck.matched_in,
+            ...(excerptCheck.adjusted_from ? { adjusted_from_page: excerptCheck.adjusted_from } : {}),
+            ...(skelCheck.warnings.length ? { warnings: skelCheck.warnings } : {}),
+          });
+          continue;
+        }
       }
 
       let existing: StyleCardRow | null = null;
@@ -253,7 +296,7 @@ export async function saveStyleCardsBatch(
                SET journal_id = ?, language = ?, section_type = ?, move_term_id = ?,
                    abstract_skeleton = ?, original_excerpt = ?, excerpt_pdf_page = ?,
                    connectors = ?, usage_notes = ?, created_by = ?, client = ?, model = ?,
-                   review_status = ?, updated_at = ?, reviewed_at = ?
+                   review_status = ?, validation_warnings = ?, updated_at = ?, reviewed_at = ?
                WHERE id = ?`,
             )
             .bind(
@@ -270,6 +313,7 @@ export async function saveStyleCardsBatch(
               actor.client,
               actor.model ?? null,
               review,
+              JSON.stringify(skelCheck.warnings),
               now,
               review === 'approved' ? now : null,
               id,
@@ -282,8 +326,8 @@ export async function saveStyleCardsBatch(
               `INSERT INTO style_cards (
                  id, paper_id, journal_id, language, section_type, move_term_id,
                  abstract_skeleton, original_excerpt, excerpt_pdf_page, connectors, usage_notes,
-                 created_by, client, model, review_status, created_at, updated_at, reviewed_at
-               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                 created_by, client, model, review_status, validation_warnings, created_at, updated_at, reviewed_at
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
             )
             .bind(
               id,
@@ -301,11 +345,13 @@ export async function saveStyleCardsBatch(
               actor.client,
               actor.model ?? null,
               review,
+              JSON.stringify(skelCheck.warnings),
               now,
               now,
               review === 'approved' ? now : null,
             ),
         );
+        existingByExcerpt.set(normalizeForExcerptMatch(card.original_excerpt), id);
       }
 
       savedCount++;
@@ -376,25 +422,84 @@ export async function reviewStyleCard(
   return getStyleCard(db, id);
 }
 
-/** 一键认可某篇论文下所有处于 draft 状态的文法卡片。 */
-export async function approveDraftStyleCardsForPaper(db: D1Database, paperId: string, actor: Actor): Promise<number> {
+const EXCERPT_STALE_PREFIX = '[excerpt_stale]';
+
+function hasBlockingWarnings(raw: string | null | undefined): boolean {
+  return parseJson<string[]>(raw, []).some((w) => w.trim().length > 0);
+}
+
+/** 一键认可某篇论文下所有处于 draft 且无校验警告的文法卡片。 */
+export async function approveDraftStyleCardsForPaper(
+  db: D1Database,
+  paperId: string,
+  actor: Actor,
+): Promise<{ approved: number; skipped: number }> {
   const now = nowIso();
-  const { results } = await db
-    .prepare(
-      "UPDATE style_cards SET review_status = 'approved', reviewed_at = ?, updated_at = ? WHERE paper_id = ? AND review_status = 'draft' RETURNING id",
-    )
-    .bind(now, now, paperId)
-    .all<{ id: string }>();
-  const changed = results.length;
-  if (changed > 0) {
+  const { results: drafts } = await db
+    .prepare("SELECT id, validation_warnings FROM style_cards WHERE paper_id = ? AND review_status = 'draft'")
+    .bind(paperId)
+    .all<{ id: string; validation_warnings: string | null }>();
+  const approvable = (drafts ?? []).filter((r) => !hasBlockingWarnings(r.validation_warnings));
+  const skipped = (drafts ?? []).length - approvable.length;
+  if (approvable.length > 0) {
+    const stmts = approvable.map((r) =>
+      db
+        .prepare("UPDATE style_cards SET review_status = 'approved', reviewed_at = ?, updated_at = ? WHERE id = ? AND review_status = 'draft'")
+        .bind(now, now, r.id),
+    );
+    const CHUNK = 30;
+    for (let i = 0; i < stmts.length; i += CHUNK) {
+      await db.batch(stmts.slice(i, i + CHUNK));
+    }
     await activityStmt(db, actor, {
       action: 'approve_batch',
       entity_type: 'paper',
       entity_id: paperId,
-      summary: `批量认可 ${changed} 张草稿文法卡片`,
+      summary: `批量认可 ${approvable.length} 张草稿文法卡片${skipped ? `（跳过 ${skipped} 张含校验警告）` : ''}`,
     }).run();
   }
-  return changed;
+  return { approved: approvable.length, skipped };
+}
+
+/** 重提取分页文本后，复核既有文法卡片的 original_excerpt 是否仍能匹配。 */
+export async function reverifyStyleCardsForPaper(
+  db: D1Database,
+  paperId: string,
+  pageCount: number,
+): Promise<{ reverified: number; stale: number }> {
+  const { pages } = await loadPaperExcerptContext(db, paperId);
+  const cards = await listStyleCardsForPaper(db, paperId);
+  let stale = 0;
+  const now = nowIso();
+  const stmts: D1PreparedStatement[] = [];
+  for (const card of cards) {
+    const check = verifyExcerptOnPages(card.original_excerpt, card.excerpt_pdf_page, pages, pageCount);
+    const kept = card.validation_warnings.filter((w) => !w.startsWith(EXCERPT_STALE_PREFIX));
+    if (check.ok) {
+      if (kept.length !== card.validation_warnings.length) {
+        stmts.push(
+          db.prepare('UPDATE style_cards SET validation_warnings = ?, updated_at = ? WHERE id = ?').bind(JSON.stringify(kept), now, card.id),
+        );
+      }
+      continue;
+    }
+    stale++;
+    const warning = `${EXCERPT_STALE_PREFIX} 重提取后原文示范句未能在 PDF 第 ${card.excerpt_pdf_page} 页（及相邻页）匹配：${check.reason}`;
+    stmts.push(
+      db
+        .prepare(
+          `UPDATE style_cards
+           SET validation_warnings = ?, review_status = 'draft', reviewed_at = NULL, updated_at = ?
+           WHERE id = ?`,
+        )
+        .bind(JSON.stringify([...kept, warning]), now, card.id),
+    );
+  }
+  const CHUNK = 30;
+  for (let i = 0; i < stmts.length; i += CHUNK) {
+    await db.batch(stmts.slice(i, i + CHUNK));
+  }
+  return { reverified: cards.length, stale };
 }
 
 export async function deleteStyleCard(
