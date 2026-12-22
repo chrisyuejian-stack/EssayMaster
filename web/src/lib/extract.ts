@@ -623,17 +623,26 @@ export function assessQuality(text: string): PageQuality {
   const chars = [...text.replace(/\s/g, '')];
   if (chars.length < 20) return 'empty';
   let bad = 0;
+  let extOrExotic = 0;
   let cjk = 0;
   let common = 0;
   for (const ch of chars) {
     const cp = ch.codePointAt(0)!;
     if ((cp >= 0xe000 && cp <= 0xf8ff) || cp === 0xfffd || cp < 0x20 || (cp >= 0xf0000 && cp <= 0x10ffff)) bad++;
+    else if (
+      (cp >= 0x3400 && cp <= 0x4dbf) ||
+      (cp >= 0x2e80 && cp <= 0x2fdf) ||
+      (cp >= 0x1100 && cp <= 0x19ff) ||
+      (cp >= 0x0590 && cp <= 0x0dff)
+    ) {
+      extOrExotic++;
+    }
     if (CJK_RE.test(ch)) {
       cjk++;
       if (COMMON_ZH.has(ch)) common++;
     }
   }
-  if (bad / chars.length > 0.08) return 'garbled';
+  if ((bad + extOrExotic) / chars.length > 0.08) return 'garbled';
   // 中文页面：常用字比例异常低，多为字体映射错乱（知网 PDF 常见）
   if (cjk > 150 && common / cjk < 0.06) return 'garbled';
   return 'ok';
@@ -745,15 +754,15 @@ function extractOuterMarginNotes(
   if (!items.some((i) => i.size >= threshold)) return { mainItems: items, marginFnLines: [] };
 
   const sides: { loFrac: number; hiFrac: number; minLeftRatio: number; minRightRatio: number; pickLeft: boolean }[] = [
-    { loFrac: 0.12, hiFrac: 0.22, minLeftRatio: 0.015, minRightRatio: 0.70, pickLeft: true },
-    { loFrac: 0.78, hiFrac: 0.88, minLeftRatio: 0.70, minRightRatio: 0.015, pickLeft: false },
+    { loFrac: 0.10, hiFrac: 0.22, minLeftRatio: 0.015, minRightRatio: 0.70, pickLeft: true },
+    { loFrac: 0.78, hiFrac: 0.90, minLeftRatio: 0.70, minRightRatio: 0.015, pickLeft: false },
   ];
 
   for (const side of sides) {
     const mg = detectGutter(items, W, 160, {
       loFrac: side.loFrac,
       hiFrac: side.hiFrac,
-      minBins: 2,
+      minBins: 1,
       minLeftRatio: side.minLeftRatio,
       minRightRatio: side.minRightRatio,
     });
