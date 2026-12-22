@@ -397,7 +397,7 @@ function JournalDetailDrawer({
                     <strong>版本 v{activeView.version}</strong>
                     {activeView.is_current && <span class="badge ok">当前生效</span>}
                     <ReviewBadge status={activeView.review_status} />
-                    <span class={`badge ${activeView.created_by}`}>
+                    <span class={`badge wrap ${activeView.created_by}`}>
                       {activeView.created_by === 'ai'
                         ? `${activeView.client ?? 'AI'}${activeView.model ? ` · ${activeView.model}` : ''}`
                         : '用户'}
@@ -648,7 +648,7 @@ function CompareJournalsPanel({ journals }: { journals: Journal[] }) {
                   </div>
                   <div class="row">
                     {item.corpus_metrics.focused_moves.map((m) => (
-                      <span class="badge" key={m.move_name}>
+                      <span class="badge wrap" key={m.move_name}>
                         {m.move_name} · {m.count}
                       </span>
                     ))}

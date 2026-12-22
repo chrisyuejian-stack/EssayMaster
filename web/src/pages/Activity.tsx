@@ -64,7 +64,7 @@ export function Activity() {
                           {fmtTime(a.ts)}
                         </td>
                         <td class="small">
-                          <span class={`badge ${a.actor}`}>{a.client ?? a.actor}</span>
+                          <span class={`badge wrap ${a.actor}`}>{a.client ?? a.actor}</span>
                           {a.model && <div class="muted">{a.model}</div>}
                         </td>
                         <td class="small">{a.action}</td>
@@ -101,7 +101,7 @@ export function Activity() {
           {(sessions.data ?? []).map((s) => (
             <div class="panel" key={s.id}>
               <div class="row small">
-                <span class="badge ai">{s.client ?? 'AI'}</span>
+                <span class="badge wrap ai">{s.client ?? 'AI'}</span>
                 {s.model && <span class="muted">{s.model}</span>}
                 <span class="muted">
                   {fmtTime(s.started_at)} → {s.ended_at ? fmtTime(s.ended_at) : '进行中'}

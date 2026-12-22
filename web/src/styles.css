@@ -95,7 +95,8 @@ input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent-soft
 .snippet { background: #fcfbf9; padding: 6px 10px; border-left: 3px solid var(--line); margin: 4px 0; font-size: 13px; overflow-wrap: anywhere; word-break: break-word; max-width: 100%; }
 .snippet mark { background: #fbe3a6; }
 .code-block { position: relative; max-width: 100%; min-width: 0; }
-pre.code { background: #23201d; color: #eee; padding: 12px 64px 12px 12px; border-radius: 6px; overflow: auto; font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; max-width: 100%; }
+pre.code { background: #23201d; color: #eee; padding: 12px; border-radius: 6px; overflow: auto; font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; max-width: 100%; }
+.code-block pre.code { padding-right: 64px; }
 .login { max-width: 360px; margin: 12vh auto; width: calc(100% - 32px); }
 .kv { display: grid; grid-template-columns: minmax(88px, 118px) minmax(0, 1fr); gap: 8px 12px; min-width: 0; }
 .kv > * { min-width: 0; overflow-wrap: anywhere; word-break: break-word; }

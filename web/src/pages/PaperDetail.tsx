@@ -1489,7 +1489,7 @@ export function NotesTab({ id, notes, reload, targetType = 'paper' }: { id: stri
         {notes.map((n) => (
           <li key={n.id}>
             <div class="row small">
-              <span class={`badge ${n.author}`}>{n.author === 'user' ? '用户' : (n.client ?? 'AI')}</span>
+              <span class={`badge wrap ${n.author}`}>{n.author === 'user' ? '用户' : (n.client ?? 'AI')}</span>
               <span class="badge">{NOTE_KIND_LABELS[n.kind as keyof typeof NOTE_KIND_LABELS] ?? n.kind}</span>
               <span class="muted">{fmtTime(n.created_at)}</span>
               {n.author === 'user' && n.client && n.client !== 'web' && <span class="muted">经 {n.client} 记录</span>}

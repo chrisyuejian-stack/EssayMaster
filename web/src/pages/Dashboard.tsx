@@ -164,7 +164,7 @@ export function Dashboard() {
               <ul class="list-plain small">
                 {data.recent_activity.map((a, i) => (
                   <li key={i}>
-                    <span class="muted">{fmtTime(a.ts)}</span> <span class={`badge ${a.actor}`}>{a.client ?? a.actor}</span> {a.action}{' '}
+                    <span class="muted">{fmtTime(a.ts)}</span> <span class={`badge wrap ${a.actor}`}>{a.client ?? a.actor}</span> {a.action}{' '}
                     {a.entity_type} <span class="muted">{a.summary?.slice(0, 60)}</span>
                   </li>
                 ))}
