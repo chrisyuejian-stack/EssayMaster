@@ -408,6 +408,39 @@ export const sectionDraftContentSchema = z
   })
   .loose();
 
+export const externalBibliographySchema = z
+  .object({
+    authors: z.array(z.string().trim().min(1).max(100)).max(30).optional(),
+    title: z.string().trim().max(500).nullable().optional(),
+    container_title: z.string().trim().max(300).nullable().optional().describe('期刊名、书名或报告系列名'),
+    year: z.number().int().min(1000).max(2100).nullable().optional(),
+    volume: z.string().trim().max(20).nullable().optional(),
+    issue: z.string().trim().max(20).nullable().optional(),
+    pages: z.string().trim().max(40).nullable().optional(),
+    publisher: z.string().trim().max(200).nullable().optional(),
+    place: z.string().trim().max(100).nullable().optional(),
+    doi: z.string().trim().max(200).nullable().optional(),
+    url: z.string().trim().max(500).nullable().optional(),
+    language: z.enum(['zh', 'en']).nullable().optional(),
+    item_type: z.enum(['journal', 'book', 'chapter', 'report', 'web', 'other']).nullable().optional(),
+  })
+  .loose();
+export type ExternalBibliographyInput = z.infer<typeof externalBibliographySchema>;
+
+export const projectFrontMatterSchema = z
+  .object({
+    abstract_zh: z.string().trim().max(20000).nullable().optional(),
+    title_en: z.string().trim().max(500).nullable().optional(),
+    abstract_en: z.string().trim().max(20000).nullable().optional(),
+    keywords_zh: z.array(z.string().trim().min(1).max(60)).max(30).optional(),
+    keywords_en: z.array(z.string().trim().min(1).max(60)).max(30).optional(),
+    author: z.string().trim().max(200).nullable().optional(),
+    affiliation: z.string().trim().max(300).nullable().optional(),
+    fund_note: z.string().trim().max(2000).nullable().optional(),
+  })
+  .partial();
+export type ProjectFrontMatterPatch = z.infer<typeof projectFrontMatterSchema>;
+
 export const evidencePayloadSchema = z.object({
   kind: z.enum(EVIDENCE_KINDS),
   section_key: z
@@ -435,6 +468,7 @@ export const evidencePayloadSchema = z.object({
     .nullable()
     .optional()
     .describe('库外来源的完整题录/数据口径/档案卷宗号/访谈编号（库内来源自动生成规范页下注，无需手填）'),
+  bibliography: externalBibliographySchema.nullable().optional().describe('库外文献的结构化题录，供导出参考文献表与再次引用短格式'),
   attachment_id: z.string().trim().max(64).nullable().optional().describe('关联的项目外部附件 ID'),
   status: z
     .enum(EVIDENCE_STATUSES)

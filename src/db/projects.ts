@@ -2,11 +2,11 @@ import {
   countAcademicWords,
   detectDraftStyleWarnings,
   detectStyleCardCopyOverlaps,
-  extractEvidenceCodesFromMarkdown,
+  parseEvidenceCitationMarkers,
 } from '../domain/draft-checks';
 import type { Actor } from '../env';
 import { clip, newId, nowIso, parseJson } from '../lib/util';
-import { ARTIFACT_CONTENT_SCHEMAS, type ProjectPreferences } from '../schemas';
+import { ARTIFACT_CONTENT_SCHEMAS, type ProjectFrontMatterPatch, type ProjectPreferences } from '../schemas';
 import {
   ARTIFACT_GATES,
   ARTIFACT_KIND_LABELS,
@@ -40,12 +40,33 @@ export interface WritingProjectRow {
   model: string | null;
   created_at: string;
   updated_at: string;
+  abstract_zh: string | null;
+  title_en: string | null;
+  abstract_en: string | null;
+  keywords_zh: string[];
+  keywords_en: string[];
+  author: string | null;
+  affiliation: string | null;
+  fund_note: string | null;
 }
-type RawProject = Omit<WritingProjectRow, 'target_journal_ids' | 'preferences'> & { target_journal_ids: string; preferences: string };
+type RawProject = Omit<WritingProjectRow, 'target_journal_ids' | 'preferences' | 'keywords_zh' | 'keywords_en'> & {
+  target_journal_ids: string;
+  preferences: string;
+  keywords_zh?: string | null;
+  keywords_en?: string | null;
+};
 const toProject = (r: RawProject): WritingProjectRow => ({
   ...r,
   target_journal_ids: parseJson<string[]>(r.target_journal_ids, []),
   preferences: parseJson<ProjectPreferences>(r.preferences, {}),
+  abstract_zh: r.abstract_zh ?? null,
+  title_en: r.title_en ?? null,
+  abstract_en: r.abstract_en ?? null,
+  keywords_zh: parseJson<string[]>(r.keywords_zh ?? '[]', []),
+  keywords_en: parseJson<string[]>(r.keywords_en ?? '[]', []),
+  author: r.author ?? null,
+  affiliation: r.affiliation ?? null,
+  fund_note: r.fund_note ?? null,
 });
 
 export interface ArtifactHeader {
@@ -210,7 +231,7 @@ export async function createWritingProject(db: D1Database, input: CreateProjectI
 export async function updateWritingProject(
   db: D1Database,
   id: string,
-  patch: { title?: string; status?: ProjectStatus; preferences?: ProjectPreferences },
+  patch: { title?: string; status?: ProjectStatus; preferences?: ProjectPreferences } & ProjectFrontMatterPatch,
   actor: Actor,
 ): Promise<WritingProjectRow> {
   const cur = await getWritingProject(db, id);
@@ -220,6 +241,14 @@ export async function updateWritingProject(
   if (patch.title !== undefined) (sets.push('title = ?'), params.push(patch.title));
   if (patch.status !== undefined) (sets.push('status = ?'), params.push(patch.status));
   if (patch.preferences !== undefined) (sets.push('preferences = ?'), params.push(JSON.stringify({ ...cur.preferences, ...patch.preferences })));
+  if (patch.abstract_zh !== undefined) (sets.push('abstract_zh = ?'), params.push(patch.abstract_zh));
+  if (patch.title_en !== undefined) (sets.push('title_en = ?'), params.push(patch.title_en));
+  if (patch.abstract_en !== undefined) (sets.push('abstract_en = ?'), params.push(patch.abstract_en));
+  if (patch.keywords_zh !== undefined) (sets.push('keywords_zh = ?'), params.push(JSON.stringify(patch.keywords_zh)));
+  if (patch.keywords_en !== undefined) (sets.push('keywords_en = ?'), params.push(JSON.stringify(patch.keywords_en)));
+  if (patch.author !== undefined) (sets.push('author = ?'), params.push(patch.author));
+  if (patch.affiliation !== undefined) (sets.push('affiliation = ?'), params.push(patch.affiliation));
+  if (patch.fund_note !== undefined) (sets.push('fund_note = ?'), params.push(patch.fund_note));
   if (!sets.length) return cur;
   sets.push('updated_at = ?');
   params.push(nowIso());
@@ -329,6 +358,8 @@ export interface SaveArtifactInput {
   skip_gate_reason?: string | null;
   session_id?: string | null;
   extra_warnings?: string[];
+  /** 用户直接写入已认可新版本并取代当前 approved 时须显式授权 */
+  overwrite_approved?: boolean;
 }
 
 const TEMPLATE_PHRASES = ['值得注意的是', '总而言之', '综上所述', '不难发现', '众所周知', '毋庸置疑', '在当今世界'];
@@ -454,7 +485,14 @@ async function validateArtifactContent(
     }
 
     // 1. 证据台账 [[E..]] 零幻觉硬校验
-    const mdCodes = extractEvidenceCodesFromMarkdown(md);
+    const parsedMarkers = parseEvidenceCitationMarkers(md);
+    if (parsedMarkers.invalid.length > 0) {
+      throw new DomainValidationError(
+        'invalid_citation_marker',
+        `分节稿含有无法解析的引注标记：${parsedMarkers.invalid.slice(0, 8).join('、')}。合法写法仅为 [[E1]] 或 [[E1, E2]] / [[E1；E3]]（分隔符为逗号或分号）；页码、参见等修饰请写入证据台账，不要塞进 [[...]]。`,
+      );
+    }
+    const mdCodes = parsedMarkers.codes;
     const declaredCodes = ((content.evidence_codes_used as string[] | undefined) ?? []).map((c) => `E${Number(c.slice(1))}`);
     const allReferencedCodes = [...new Set([...mdCodes, ...declaredCodes])];
 
@@ -626,11 +664,29 @@ export async function saveProjectArtifact(db: D1Database, input: SaveArtifactInp
   const version = next?.v ?? 1;
   const id = newId('pa');
   const status: ArtifactStatus = actor.actor === 'user' ? 'approved' : 'draft';
+  const currentApproved = await getEffectiveArtifact(db, project.id, input.kind, sectionKey, { approvedOnly: true });
+  if (status === 'approved' && currentApproved && !input.overwrite_approved) {
+    throw new DomainValidationError(
+      'already_approved',
+      `「${ARTIFACT_KIND_LABELS[input.kind]}${sectionKey ? `(${sectionKey})` : ''}」已有认可版本 v${currentApproved.version}；如 Jasmine 明确要求以新版本取代，请传 overwrite_approved=true。`,
+    );
+  }
   const targetStage = ARTIFACT_STAGE[input.kind];
   const newStage = stageIdx(targetStage) > stageIdx(project.current_stage) ? targetStage : project.current_stage;
   const gateSkipped = !gate.open && Boolean(skip);
 
-  const stmts = [
+  const stmts: D1PreparedStatement[] = [];
+  if (status === 'approved' && currentApproved) {
+    stmts.push(
+      db
+        .prepare(
+          `UPDATE project_artifacts SET status = 'superseded', updated_at = ?
+           WHERE project_id = ? AND kind = ? AND coalesce(section_key, '') = ? AND status = 'approved'`,
+        )
+        .bind(now, project.id, input.kind, sectionKey ?? ''),
+    );
+  }
+  stmts.push(
     db
       .prepare(
         `INSERT INTO project_artifacts (id, project_id, kind, section_key, version, content_md, content_json, warnings, status,
@@ -664,7 +720,7 @@ export async function saveProjectArtifact(db: D1Database, input: SaveArtifactInp
       entity_id: id,
       summary: `${project.title}｜${ARTIFACT_KIND_LABELS[input.kind]}${sectionKey ? `(${sectionKey})` : ''} v${version}${gateSkipped ? `｜跳过门禁：${skip}` : ''}`,
     }),
-  ];
+  );
   await db.batch(stmts);
   return { artifact: (await getArtifact(db, id))!, gate_skipped: gateSkipped, created: true };
 }
@@ -685,24 +741,31 @@ export async function reviewProjectArtifact(db: D1Database, id: string, input: R
   const art = await getArtifact(db, id);
   if (!art) throw new DomainValidationError('not_found', `产物 ${id} 不存在。`);
   const project = (await getWritingProject(db, art.project_id))!;
-  if (art.status === 'approved' && input.decision === 'reject' && !input.overwrite_approved) {
-    throw new DomainValidationError('already_approved', `产物 ${id} 已被认可；如 Jasmine 明确要求撤销，请传 overwrite_approved=true。`);
+  if (art.status === 'approved' && !input.overwrite_approved) {
+    throw new DomainValidationError(
+      'already_approved',
+      `产物 ${id} 已被认可；如 Jasmine 明确要求改判、重写审核记录或撤销，请传 overwrite_approved=true。`,
+    );
   }
   if (art.status === 'superseded' && input.decision === 'approve' && !input.overwrite_approved) {
     throw new DomainValidationError('invalid_status', `产物 ${id} 已被新版取代；如需回滚到此版本，请经 Jasmine 授权后传 overwrite_approved=true。`);
+  }
+  if (input.decision === 'approve') {
+    const currentApproved = await getEffectiveArtifact(db, art.project_id, art.kind, art.section_key, { approvedOnly: true });
+    if (currentApproved && currentApproved.id !== art.id && !input.overwrite_approved) {
+      throw new DomainValidationError(
+        'already_approved',
+        `「${ARTIFACT_KIND_LABELS[art.kind]}${art.section_key ? `(${art.section_key})` : ''}」当前认可版本为 v${currentApproved.version}；批准其他版本（含草稿或曾被驳回的版本）会取代已认可产物，须经 Jasmine 授权并传 overwrite_approved=true。`,
+      );
+    }
   }
   const now = nowIso();
   const reviewer = actor.actor === 'user' ? `user(${actor.client})` : `user(经 ${actor.client} 转达)`;
   const stmts: D1PreparedStatement[] = [];
   const newStatus: ArtifactStatus = input.decision === 'approve' ? 'approved' : 'rejected';
-  stmts.push(
-    db
-      .prepare('UPDATE project_artifacts SET status = ?, review_note = ?, reviewed_by = ?, reviewed_at = ?, updated_at = ? WHERE id = ?')
-      .bind(newStatus, input.note ?? null, reviewer, now, now, id),
-  );
   let stage = project.current_stage;
   if (input.decision === 'approve') {
-    // 同类同节其他已认可版本、以及更早的草稿 → superseded
+    // 先把同类同节其他已认可版本、以及更早的草稿标为 superseded，再写入本条 approved，以满足唯一索引。
     stmts.push(
       db
         .prepare(
@@ -712,6 +775,13 @@ export async function reviewProjectArtifact(db: D1Database, id: string, input: R
         )
         .bind(now, art.project_id, art.kind, art.section_key ?? '', id, art.version),
     );
+  }
+  stmts.push(
+    db
+      .prepare('UPDATE project_artifacts SET status = ?, review_note = ?, reviewed_by = ?, reviewed_at = ?, updated_at = ? WHERE id = ?')
+      .bind(newStatus, input.note ?? null, reviewer, now, now, id),
+  );
+  if (input.decision === 'approve') {
     // 选定题卡即视为对候选选题清单的选择
     if (art.kind === 'topic_card') {
       const cand = await db

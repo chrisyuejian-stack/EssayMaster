@@ -613,13 +613,27 @@ export function formatAcademicCitations(c: {
   page_end: string | null;
   printed_page: string | null;
   pdf_page: number;
-}): { cssci_footnote: string; ssci_footnote: string; inline_author_year: string; page_warning?: string } {
+}): {
+  cssci_footnote: string;
+  ssci_footnote: string;
+  inline_author_year: string;
+  cssci_bibliography: string;
+  ssci_bibliography: string;
+  cssci_short: string;
+  ssci_short: string;
+  page_warning?: string;
+} {
   const pageWarning = !c.printed_page
     ? `该页尚未标定期刊印刷页码（当前仅知 PDF 第 ${c.pdf_page} 页），正式投稿前请核对原刊页码。`
     : undefined;
 
   const fullTitle = c.subtitle ? `${c.title}——${c.subtitle}` : c.title;
   const names = c.authors.map((a) => a.name).filter(Boolean);
+  const englishSurname = (name: string) => {
+    const trimmed = name.trim();
+    if (trimmed.includes(',')) return trimmed.split(',')[0]!.trim() || trimmed;
+    return trimmed.split(/\s+/).pop() ?? trimmed;
+  };
 
   if (c.language === 'en') {
     const authorStr = names.length ? names.join(', ') : 'Unknown Author';
@@ -628,12 +642,18 @@ export function formatAcademicCitations(c: {
     const noPart = c.issue ? `, No. ${c.issue}` : '';
     const yearPart = c.pub_year ? ` (${c.pub_year})` : '';
     const pgPart = c.printed_page ? `, p. ${c.printed_page}` : c.page_start ? `, pp. ${c.page_start}–${c.page_end ?? ''}` : '';
-    const firstSurname = names[0]?.split(/\s+/).pop() ?? 'Author';
-    const inlineAuthor = names.length > 2 ? `${firstSurname} et al.` : names.length === 2 ? `${firstSurname} and ${names[1]!.split(/\s+/).pop()}` : firstSurname;
+    const bibPg = c.page_start ? `, pp. ${c.page_start}–${c.page_end ?? ''}` : '';
+    const firstSurname = names[0] ? englishSurname(names[0]) : 'Author';
+    const inlineAuthor = names.length > 2 ? `${firstSurname} et al.` : names.length === 2 ? `${firstSurname} and ${englishSurname(names[1]!)}` : firstSurname;
+    const shortPage = c.printed_page ? `, p. ${c.printed_page}` : '';
     return {
       cssci_footnote: `${authorStr}, “${fullTitle},” ${jName}${volPart}${noPart}${yearPart}${pgPart}.`,
       ssci_footnote: `${authorStr}, "${fullTitle}," ${jName}${volPart}${noPart}${yearPart}${pgPart}.`,
       inline_author_year: `(${inlineAuthor} ${c.pub_year ?? 'n.d.'}${c.printed_page ? `, ${c.printed_page}` : ''})`,
+      cssci_bibliography: `${authorStr}, “${fullTitle},” ${jName}${volPart}${noPart}${yearPart}${bibPg}.`,
+      ssci_bibliography: `${authorStr}, "${fullTitle}," ${jName}${volPart}${noPart}${yearPart}${bibPg}.`,
+      cssci_short: `${inlineAuthor}, “${fullTitle},”${shortPage || ` ${jName}`}.`,
+      ssci_short: `${inlineAuthor}, "${fullTitle},"${shortPage || ` ${jName}`}.`,
       ...(pageWarning ? { page_warning: pageWarning } : {}),
     };
   }
@@ -647,11 +667,114 @@ export function formatAcademicCitations(c: {
       ? `第${c.page_start}—${c.page_end ?? ''}页（待核具体页）`
       : `（PDF第${c.pdf_page}页，待核原刊印刷页码）`;
 
+  const bibPageZh = c.page_start ? `第${c.page_start}—${c.page_end ?? ''}页` : '';
+  const shortPageZh = c.printed_page ? `第${c.printed_page}页` : '';
+  const shortAuthor = names[0] ?? '佚名';
+
   return {
     cssci_footnote: `${authorZh}：《${fullTitle}》，载${jZh}${yrIssue ? `${yrIssue}，` : ''}${pageZh}。`,
     ssci_footnote: `${authorZh}, "${fullTitle}," ${c.journal_name_en || c.journal_name || ''} ${c.pub_year ?? ''}${c.issue ? `(${c.issue})` : ''}${c.printed_page ? `: ${c.printed_page}` : ''}.`,
-    inline_author_year: `（${names[0] ?? '佚名'}${names.length > 1 ? '等' : ''}，${c.pub_year ?? ''}${c.printed_page ? `：${c.printed_page}` : ''}）`,
+    inline_author_year: `（${shortAuthor}${names.length > 1 ? '等' : ''}，${c.pub_year ?? ''}${c.printed_page ? `：${c.printed_page}` : ''}）`,
+    cssci_bibliography: `${authorZh}：《${fullTitle}》，载${jZh}${yrIssue ? `${yrIssue}` : ''}${bibPageZh ? `，${bibPageZh}` : ''}。`,
+    ssci_bibliography: `${authorZh}, "${fullTitle}," ${c.journal_name_en || c.journal_name || ''} ${c.pub_year ?? ''}${c.issue ? `(${c.issue})` : ''}${c.page_start ? `: ${c.page_start}–${c.page_end ?? ''}` : ''}.`,
+    cssci_short: `${shortAuthor}${names.length > 1 ? '等' : ''}：《${fullTitle}》${shortPageZh ? `，${shortPageZh}` : ''}。`,
+    ssci_short: `${shortAuthor}${names.length > 1 ? ' et al.' : ''}, "${fullTitle},"${c.printed_page ? ` p. ${c.printed_page}` : ''}.`,
     ...(pageWarning ? { page_warning: pageWarning } : {}),
+  };
+}
+
+export interface ExternalBibliography {
+  authors?: string[];
+  title?: string | null;
+  container_title?: string | null;
+  year?: number | null;
+  volume?: string | null;
+  issue?: string | null;
+  pages?: string | null;
+  publisher?: string | null;
+  place?: string | null;
+  doi?: string | null;
+  url?: string | null;
+  language?: 'zh' | 'en' | null;
+  item_type?: 'journal' | 'book' | 'chapter' | 'report' | 'web' | 'other' | null;
+}
+
+/** 由结构化库外题录生成脚注、参考文献表与再次引用短格式；字段不足时回退到 source_citation。 */
+export function formatExternalCitations(
+  bib: ExternalBibliography | null | undefined,
+  fallbackCitation: string,
+  printedPage?: string | null,
+): Record<string, string> {
+  const fallback = fallbackCitation.trim();
+  const authors = (bib?.authors ?? []).map((a) => a.trim()).filter(Boolean);
+  const title = bib?.title?.trim() || '';
+  if (!title && !authors.length) {
+    return {
+      cssci_footnote: fallback,
+      ssci_footnote: fallback,
+      cssci_bibliography: fallback,
+      ssci_bibliography: fallback,
+      cssci_short: fallback,
+      ssci_short: fallback,
+      inline_author_year: fallback,
+    };
+  }
+
+  const lang = bib?.language === 'en' ? 'en' : 'zh';
+  const container = bib?.container_title?.trim() || '';
+  const year = bib?.year ?? null;
+  const pages = printedPage?.trim() || bib?.pages?.trim() || '';
+  const itemType = bib?.item_type ?? (container ? 'journal' : 'other');
+
+  if (lang === 'en') {
+    const authorStr = authors.length ? authors.join(', ') : 'Unknown Author';
+    const surnameOf = (name: string) => {
+      const trimmed = name.trim();
+      if (trimmed.includes(',')) return trimmed.split(',')[0]!.trim() || trimmed;
+      return trimmed.split(/\s+/).pop() ?? trimmed;
+    };
+    const firstSurname = authors[0] ? surnameOf(authors[0]) : 'Author';
+    const inlineAuthor = authors.length > 2 ? `${firstSurname} et al.` : authors.length === 2 ? `${firstSurname} and ${surnameOf(authors[1]!)}` : firstSurname;
+    const volPart = bib?.volume ? `, Vol. ${bib.volume}` : '';
+    const noPart = bib?.issue ? `, No. ${bib.issue}` : '';
+    const yearPart = year ? ` (${year})` : '';
+    const pagePart = pages ? `, p. ${pages}` : '';
+    const containerPart = container ? `, ${container}` : bib?.publisher ? `, ${bib.publisher}` : '';
+    const footnote = `${authorStr}, "${title || fallback},"${containerPart}${volPart}${noPart}${yearPart}${pagePart}.`;
+    const bibliography = `${authorStr}, "${title || fallback},"${containerPart}${volPart}${noPart}${yearPart}${bib?.pages ? `, pp. ${bib.pages}` : ''}.`;
+    return {
+      cssci_footnote: footnote,
+      ssci_footnote: footnote,
+      cssci_bibliography: bibliography,
+      ssci_bibliography: bibliography,
+      cssci_short: `${inlineAuthor}, "${title || fallback},"${pages ? ` p. ${pages}` : ''}.`,
+      ssci_short: `${inlineAuthor}, "${title || fallback},"${pages ? ` p. ${pages}` : ''}.`,
+      inline_author_year: `(${inlineAuthor} ${year ?? 'n.d.'}${pages ? `, ${pages}` : ''})`,
+    };
+  }
+
+  const authorZh = authors.length > 3 ? `${authors.slice(0, 3).join('、')}等` : authors.join('、') || '佚名';
+  const shortAuthor = authors[0] ?? '佚名';
+  const yrIssue = `${year ? `${year}年` : ''}${bib?.issue ? `第${bib.issue}期` : ''}`;
+  const pageZh = pages ? `第${pages}页` : '';
+  let locus = '';
+  if (itemType === 'book' || itemType === 'report') {
+    locus = `${bib?.place ? `${bib.place}：` : ''}${bib?.publisher ?? ''}${year ? `，${year}年` : ''}`;
+  } else if (container) {
+    locus = `载《${container}》${yrIssue}`;
+  } else if (bib?.url) {
+    locus = bib.url;
+  }
+  const footnote = `${authorZh}：《${title || fallback}》${locus ? `，${locus}` : ''}${pageZh ? `，${pageZh}` : ''}。`;
+  const bibliography = `${authorZh}：《${title || fallback}》${locus ? `，${locus}` : ''}${bib?.pages ? `，第${bib.pages}页` : ''}。`;
+  return {
+    cssci_footnote: footnote,
+    ssci_footnote: `${authorZh}, "${title || fallback}," ${container} ${year ?? ''}${pages ? `: ${pages}` : ''}.`.replace(/\s+/g, ' ').trim(),
+    cssci_bibliography: bibliography,
+    ssci_bibliography: `${authorZh}, "${title || fallback}," ${container} ${year ?? ''}${bib?.pages ? `: ${bib.pages}` : ''}.`.replace(/\s+/g, ' ').trim(),
+    cssci_short: `${shortAuthor}${authors.length > 1 ? '等' : ''}：《${title || fallback}》${pageZh ? `，${pageZh}` : ''}。`,
+    ssci_short: `${shortAuthor}${authors.length > 1 ? ' et al.' : ''}, "${title || fallback},"${pages ? ` p. ${pages}` : ''}.`,
+    inline_author_year: `（${shortAuthor}${authors.length > 1 ? '等' : ''}，${year ?? ''}${pages ? `：${pages}` : ''}）`,
   };
 }
 
@@ -799,6 +922,10 @@ export async function verifyCitation(db: D1Database, q: VerifyCitationQuery) {
         cssci_footnote: citations.cssci_footnote,
         ssci_footnote: citations.ssci_footnote,
         inline_author_year: citations.inline_author_year,
+        cssci_bibliography: citations.cssci_bibliography,
+        ssci_bibliography: citations.ssci_bibliography,
+        cssci_short: citations.cssci_short,
+        ssci_short: citations.ssci_short,
       },
       ...(warnings.length ? { warnings } : {}),
     };

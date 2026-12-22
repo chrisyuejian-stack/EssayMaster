@@ -72,8 +72,10 @@ import {
 } from '../db/projects';
 import {
   addEvidence,
+  assertAddEvidenceAllowed,
   createProjectAttachment,
   deleteEvidence,
+  deleteProjectAttachment,
   listEvidence,
   listProjectAttachments,
   readProjectAttachment,
@@ -1452,6 +1454,24 @@ export function buildServer(ctx: Ctx): McpServer {
         claim_or_summary: z.string().trim().min(2).max(5000).describe('该证据支撑的论断、观点转述或待补缺口说明'),
         excerpt: z.string().trim().max(10000).optional().describe('原文摘录（library_quote 必填且逐字核验）'),
         source_citation: z.string().trim().max(2000).optional().describe('库外来源的完整题录/数据口径/档案号/访谈编号'),
+        bibliography: z
+          .object({
+            authors: z.array(z.string().trim().min(1).max(100)).max(30).optional(),
+            title: z.string().trim().max(500).nullable().optional(),
+            container_title: z.string().trim().max(300).nullable().optional(),
+            year: z.number().int().min(1000).max(2100).nullable().optional(),
+            volume: z.string().trim().max(20).nullable().optional(),
+            issue: z.string().trim().max(20).nullable().optional(),
+            pages: z.string().trim().max(40).nullable().optional(),
+            publisher: z.string().trim().max(200).nullable().optional(),
+            place: z.string().trim().max(100).nullable().optional(),
+            doi: z.string().trim().max(200).nullable().optional(),
+            url: z.string().trim().max(500).nullable().optional(),
+            language: z.enum(['zh', 'en']).nullable().optional(),
+            item_type: z.enum(['journal', 'book', 'chapter', 'report', 'web', 'other']).nullable().optional(),
+          })
+          .optional()
+          .describe('库外文献结构化题录，供导出参考文献表与再次引用短格式'),
         attachment_id: z.string().trim().max(64).optional().describe('关联已有项目附件 ID'),
         attachment_filename: z.string().trim().max(200).optional().describe('可选：把 Jasmine 在对话中粘贴的 CSV/档案同步存为附件时的文件名'),
         attachment_text: z.string().max(500000).optional().describe('可选：与 attachment_filename 配合保存的原始文本/CSV 内容'),
@@ -1467,45 +1487,53 @@ export function buildServer(ctx: Ctx): McpServer {
         const p = await resolveProject(a.project_id);
         const actor = actorOf(ctx, a);
         let attachmentId = a.attachment_id?.trim() || undefined;
-        if (!attachmentId && a.attachment_text && a.attachment_text.trim()) {
-          const attKind = a.kind === 'data' ? 'data' : a.kind === 'archive' ? 'archive' : a.kind === 'external_literature' ? 'literature' : 'other';
-          const att = await createProjectAttachment(
-            ctx.env,
-            p.id,
-            {
-              filename: a.attachment_filename?.trim() || `${a.kind}_${Date.now()}.txt`,
-              kind: attKind,
-              description: a.slot_hint ?? a.claim_or_summary.slice(0, 120),
-              extracted_text: a.attachment_text,
-            },
-            actor,
+        const pendingText = !attachmentId && a.attachment_text && a.attachment_text.trim() ? a.attachment_text : null;
+        const payload = {
+          kind: a.kind,
+          section_key: a.section_key ?? null,
+          slot_hint: a.slot_hint ?? null,
+          paper_id: a.paper_id ?? null,
+          pdf_page: a.pdf_page ?? null,
+          claim_or_summary: a.claim_or_summary,
+          excerpt: a.excerpt ?? null,
+          source_citation: a.source_citation ?? null,
+          bibliography: a.bibliography ?? null,
+          attachment_id: attachmentId ?? null,
+          status: a.status,
+          note: a.note ?? null,
+          skip_gate_reason: a.skip_gate_reason ?? null,
+        };
+        await assertAddEvidenceAllowed(db, p.id, payload, actor, { pending_attachment: Boolean(pendingText) });
+        let createdAttachmentId: string | null = null;
+        try {
+          if (pendingText) {
+            const attKind = a.kind === 'data' ? 'data' : a.kind === 'archive' ? 'archive' : a.kind === 'external_literature' ? 'literature' : 'other';
+            const att = await createProjectAttachment(
+              ctx.env,
+              p.id,
+              {
+                filename: a.attachment_filename?.trim() || `${a.kind}_${Date.now()}.txt`,
+                kind: attKind,
+                description: a.slot_hint ?? a.claim_or_summary.slice(0, 120),
+                extracted_text: pendingText,
+              },
+              actor,
+            );
+            attachmentId = att.id;
+            createdAttachmentId = att.id;
+            payload.attachment_id = att.id;
+          }
+          const res = await addEvidence(db, p.id, payload, actor, a.session_id ?? null);
+          return ok(
+            res,
+            `已入账 ${res.item.placeholder}（${res.item.kind_label}｜${res.item.status_label}）。正文中请用 ${res.item.placeholder} 引用。`,
           );
-          attachmentId = att.id;
+        } catch (err) {
+          if (createdAttachmentId) {
+            await deleteProjectAttachment(ctx.env, p.id, createdAttachmentId, actor).catch(() => undefined);
+          }
+          throw err;
         }
-        const res = await addEvidence(
-          db,
-          p.id,
-          {
-            kind: a.kind,
-            section_key: a.section_key ?? null,
-            slot_hint: a.slot_hint ?? null,
-            paper_id: a.paper_id ?? null,
-            pdf_page: a.pdf_page ?? null,
-            claim_or_summary: a.claim_or_summary,
-            excerpt: a.excerpt ?? null,
-            source_citation: a.source_citation ?? null,
-            attachment_id: attachmentId ?? null,
-            status: a.status,
-            note: a.note ?? null,
-            skip_gate_reason: a.skip_gate_reason ?? null,
-          },
-          actor,
-          a.session_id ?? null,
-        );
-        return ok(
-          res,
-          `已入账 ${res.item.placeholder}（${res.item.kind_label}｜${res.item.status_label}）。正文中请用 ${res.item.placeholder} 引用。`,
-        );
       }),
   );
 
@@ -1562,6 +1590,24 @@ export function buildServer(ctx: Ctx): McpServer {
         claim_or_summary: z.string().trim().min(2).max(5000).optional(),
         excerpt: z.string().trim().max(10000).nullable().optional(),
         source_citation: z.string().trim().max(2000).nullable().optional(),
+        bibliography: z
+          .object({
+            authors: z.array(z.string().trim().min(1).max(100)).max(30).optional(),
+            title: z.string().trim().max(500).nullable().optional(),
+            container_title: z.string().trim().max(300).nullable().optional(),
+            year: z.number().int().min(1000).max(2100).nullable().optional(),
+            volume: z.string().trim().max(20).nullable().optional(),
+            issue: z.string().trim().max(20).nullable().optional(),
+            pages: z.string().trim().max(40).nullable().optional(),
+            publisher: z.string().trim().max(200).nullable().optional(),
+            place: z.string().trim().max(100).nullable().optional(),
+            doi: z.string().trim().max(200).nullable().optional(),
+            url: z.string().trim().max(500).nullable().optional(),
+            language: z.enum(['zh', 'en']).nullable().optional(),
+            item_type: z.enum(['journal', 'book', 'chapter', 'report', 'web', 'other']).nullable().optional(),
+          })
+          .nullable()
+          .optional(),
         attachment_id: z.string().trim().max(64).nullable().optional(),
         status: z.enum(EVIDENCE_STATUSES).optional(),
         note: z.string().trim().max(2000).nullable().optional(),
@@ -1585,6 +1631,7 @@ export function buildServer(ctx: Ctx): McpServer {
             claim_or_summary: a.claim_or_summary,
             excerpt: a.excerpt,
             source_citation: a.source_citation,
+            bibliography: a.bibliography,
             attachment_id: a.attachment_id,
             status: a.status,
             note: a.note,

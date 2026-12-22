@@ -69,6 +69,7 @@ import {
   createPaperSchema,
   evidencePayloadSchema,
   evidenceUpdateSchema,
+  projectFrontMatterSchema,
   journalPayloadSchema,
   journalProfilePayloadSchema,
   notePayloadSchema,
@@ -87,6 +88,7 @@ import {
 } from '../ai/deepseek';
 import {
   addEvidence,
+  attachmentDownloadHeaders,
   createProjectAttachment,
   deleteEvidence,
   deleteProjectAttachment,
@@ -694,7 +696,9 @@ api.get('/projects/:id', async (c) => {
 api.patch('/projects/:id', async (c) => {
   const body = await parseBody(
     c,
-    z.object({ title: z.string().trim().min(1).max(120).optional(), status: z.enum(PROJECT_STATUSES).optional() }),
+    z
+      .object({ title: z.string().trim().min(1).max(120).optional(), status: z.enum(PROJECT_STATUSES).optional() })
+      .merge(projectFrontMatterSchema),
   );
   if (body instanceof Response) return body;
   return c.json({ ok: true, project: await updateWritingProject(c.env.DB, c.req.param('id'), body, USER) });
@@ -826,11 +830,7 @@ api.get('/projects/:id/attachments/:attId/file', async (c) => {
   const obj = await c.env.PAPERS.get(detail.r2_key);
   if (!obj) return bad(c, 'not_found', 404);
   return new Response(obj.body, {
-    headers: {
-      'content-type': detail.mime_type || 'application/octet-stream',
-      'content-disposition': `inline; filename*=UTF-8''${encodeURIComponent(detail.filename)}`,
-      'cache-control': 'private, max-age=300',
-    },
+    headers: attachmentDownloadHeaders(detail.mime_type, detail.filename),
   });
 });
 

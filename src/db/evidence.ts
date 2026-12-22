@@ -1,12 +1,15 @@
 import type { Actor, Env } from '../env';
 import { normalizeForExcerptMatch, verifyExcerptOnPages } from '../domain/excerpt';
 import { clip, newId, nowIso, parseJson } from '../lib/util';
-import type { EvidencePayload, EvidenceUpdate } from '../schemas';
+import { extractEvidenceCodesFromMarkdown } from '../domain/draft-checks';
+import type { EvidencePayload, EvidenceUpdate, ExternalBibliographyInput } from '../schemas';
 import {
   ATTACHMENT_KIND_LABELS,
   EVIDENCE_KIND_LABELS,
   EVIDENCE_STATUS_LABELS,
+  INLINE_SAFE_ATTACHMENT_MIMES,
   MAX_ATTACHMENT_BYTES,
+  MAX_ATTACHMENT_SUMMARY_BYTES,
   PROJECT_STAGES,
   type AttachmentKind,
   type EvidenceKind,
@@ -18,7 +21,7 @@ import { getJournal } from './journals';
 import { getPaper, type PageRow, type PaperRow } from './papers';
 import { checkGate, getEffectiveArtifact, getWritingProject, type WritingProjectRow } from './projects';
 import { DomainValidationError } from './theory';
-import { formatAcademicCitations } from './writing';
+import { formatAcademicCitations, formatExternalCitations, type ExternalBibliography } from './writing';
 
 // ---------------------------------------------------------------------------
 // 类型
@@ -71,6 +74,7 @@ export interface EvidenceItemRow {
   excerpt: string | null;
   source_citation: string | null;
   formatted_citations: Record<string, string>;
+  bibliography: ExternalBibliography;
   attachment_id: string | null;
   status: EvidenceStatus;
   status_label: string;
@@ -86,22 +90,27 @@ export interface EvidenceItemRow {
 
 type RawEvidence = Omit<
   EvidenceItemRow,
-  'placeholder' | 'kind_label' | 'status_label' | 'exact_quote_verified' | 'formatted_citations' | 'warnings'
+  'placeholder' | 'kind_label' | 'status_label' | 'exact_quote_verified' | 'formatted_citations' | 'warnings' | 'bibliography'
 > & {
   exact_quote_verified: number;
   formatted_citations: string;
   warnings: string;
+  bib_json?: string | null;
 };
 
-const toEvidence = (r: RawEvidence): EvidenceItemRow => ({
-  ...r,
-  placeholder: `[[${r.code}]]`,
-  kind_label: EVIDENCE_KIND_LABELS[r.kind] ?? r.kind,
-  status_label: EVIDENCE_STATUS_LABELS[r.status] ?? r.status,
-  exact_quote_verified: Boolean(r.exact_quote_verified),
-  formatted_citations: parseJson<Record<string, string>>(r.formatted_citations, {}),
-  warnings: parseJson<string[]>(r.warnings, []),
-});
+const toEvidence = (r: RawEvidence): EvidenceItemRow => {
+  const { bib_json, ...rest } = r;
+  return {
+    ...rest,
+    placeholder: `[[${r.code}]]`,
+    kind_label: EVIDENCE_KIND_LABELS[r.kind] ?? r.kind,
+    status_label: EVIDENCE_STATUS_LABELS[r.status] ?? r.status,
+    exact_quote_verified: Boolean(r.exact_quote_verified),
+    formatted_citations: parseJson<Record<string, string>>(r.formatted_citations, {}),
+    bibliography: parseJson<ExternalBibliography>(bib_json ?? '{}', {}),
+    warnings: parseJson<string[]>(r.warnings, []),
+  };
+};
 
 export interface OutlineSectionSlot {
   section_key: string;
@@ -150,12 +159,38 @@ function parseDelimitedLine(line: string, delim: string): string[] {
   return out;
 }
 
+export function decodeAttachmentTextPrefix(
+  bytes: Uint8Array,
+  maxBytes = MAX_ATTACHMENT_SUMMARY_BYTES,
+): { text: string; source_truncated: boolean } {
+  const truncated = bytes.byteLength > maxBytes;
+  const view = truncated ? bytes.subarray(0, maxBytes) : bytes;
+  return {
+    text: new TextDecoder('utf-8', { fatal: false }).decode(view),
+    source_truncated: truncated,
+  };
+}
+
+export function clipAttachmentTextPrefix(rawText: string, maxChars = MAX_ATTACHMENT_SUMMARY_BYTES): { text: string; source_truncated: boolean } {
+  if (rawText.length <= maxChars) return { text: rawText, source_truncated: false };
+  return { text: rawText.slice(0, maxChars), source_truncated: true };
+}
+
+function dropIncompleteTrailingLine(text: string, sourceTruncated: boolean): string {
+  if (!sourceTruncated) return text;
+  const idx = text.lastIndexOf('\n');
+  return idx >= 0 ? text.slice(0, idx + 1) : text;
+}
+
 export function summarizeAttachmentText(
   filename: string,
   mimeType: string,
   rawText: string,
+  opts: { source_truncated?: boolean } = {},
 ): { extracted_text: string; meta: Record<string, unknown> } {
-  const clean = rawText.replace(/\r\n/g, '\n').replace(/\u0000/g, '');
+  const sourceTruncated = Boolean(opts.source_truncated);
+  const cleanFull = rawText.replace(/\r\n/g, '\n').replace(/\u0000/g, '');
+  const clean = dropIncompleteTrailingLine(cleanFull, sourceTruncated);
   const isTsv = /\.tsv$/i.test(filename) || mimeType.includes('tab-separated');
   const isCsv = isTsv || /\.csv$/i.test(filename) || mimeType.includes('csv');
 
@@ -173,7 +208,8 @@ export function summarizeAttachmentText(
         columns: columns.slice(0, 60),
         row_count: dataRows.length,
         sample_rows: sampleRows,
-        truncated: clean.length > MAX_EXTRACTED_TEXT_CHARS,
+        truncated: sourceTruncated || clean.length > MAX_EXTRACTED_TEXT_CHARS,
+        row_count_is_prefix: sourceTruncated,
       },
     };
   }
@@ -184,9 +220,50 @@ export function summarizeAttachmentText(
     meta: {
       char_count: clean.length,
       line_count: lineCount,
-      truncated: clean.length > MAX_EXTRACTED_TEXT_CHARS,
+      truncated: sourceTruncated || clean.length > MAX_EXTRACTED_TEXT_CHARS,
     },
   };
+}
+
+const INLINE_SAFE_MIME_SET = new Set<string>(INLINE_SAFE_ATTACHMENT_MIMES);
+const EXT_TO_SAFE_MIME: Record<string, string> = {
+  pdf: 'application/pdf',
+  txt: 'text/plain',
+  text: 'text/plain',
+  png: 'image/png',
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  webp: 'image/webp',
+};
+
+export function normalizeAttachmentMime(mime: string | null | undefined): string {
+  return (mime ?? '').split(';')[0]!.trim().toLowerCase();
+}
+
+export function attachmentDownloadHeaders(mimeType: string, filename: string): Record<string, string> {
+  const mime = normalizeAttachmentMime(mimeType);
+  const ext = filename.includes('.') ? filename.slice(filename.lastIndexOf('.') + 1).toLowerCase() : '';
+  let inlineMime: string | null = null;
+  if (INLINE_SAFE_MIME_SET.has(mime) || mime === 'image/jpg') {
+    inlineMime = mime === 'image/jpg' ? 'image/jpeg' : mime;
+  } else if ((!mime || mime === 'application/octet-stream') && EXT_TO_SAFE_MIME[ext]) {
+    inlineMime = EXT_TO_SAFE_MIME[ext]!;
+  }
+
+  const encoded = encodeURIComponent(filename);
+  const headers: Record<string, string> = {
+    'x-content-type-options': 'nosniff',
+    'content-security-policy': "default-src 'none'; sandbox",
+    'cache-control': 'private, max-age=300',
+  };
+  if (inlineMime) {
+    headers['content-type'] = inlineMime === 'text/plain' ? 'text/plain; charset=utf-8' : inlineMime;
+    headers['content-disposition'] = `inline; filename*=UTF-8''${encoded}`;
+  } else {
+    headers['content-type'] = 'application/octet-stream';
+    headers['content-disposition'] = `attachment; filename*=UTF-8''${encoded}`;
+  }
+  return headers;
 }
 
 async function sha256Hex(bytes: Uint8Array): Promise<string> {
@@ -229,50 +306,64 @@ export async function createProjectAttachment(
   const sha = bytes && bytes.byteLength > 0 ? await sha256Hex(bytes) : null;
   const id = newId('att');
   let r2Key: string | null = null;
-  if (bytes && bytes.byteLength > 0 && typeof env.PAPERS?.put === 'function') {
-    r2Key = attachmentR2Key(project.id, id, filename);
-    await env.PAPERS.put(r2Key, bytes, {
-      httpMetadata: { contentType: mime },
-      customMetadata: { project_id: project.id, filename: encodeURIComponent(filename).slice(0, 500) },
-    });
-  }
+  try {
+    if (bytes && bytes.byteLength > 0 && typeof env.PAPERS?.put === 'function') {
+      r2Key = attachmentR2Key(project.id, id, filename);
+      await env.PAPERS.put(r2Key, bytes, {
+        httpMetadata: { contentType: mime },
+        customMetadata: { project_id: project.id, filename: encodeURIComponent(filename).slice(0, 500) },
+      });
+    }
 
-  let rawText = input.extracted_text ?? '';
-  if (!rawText && bytes && (mime.startsWith('text/') || mime.includes('json') || mime.includes('csv') || TEXT_EXT_RE.test(filename))) {
-    rawText = new TextDecoder('utf-8', { fatal: false }).decode(bytes);
-  }
-  const { extracted_text, meta } = summarizeAttachmentText(filename, mime, rawText);
-  const now = nowIso();
+    let rawText = '';
+    let sourceTruncated = false;
+    if (input.extracted_text != null && input.extracted_text !== '') {
+      const clipped = clipAttachmentTextPrefix(input.extracted_text);
+      rawText = clipped.text;
+      sourceTruncated = clipped.source_truncated;
+    } else if (bytes && (mime.startsWith('text/') || mime.includes('json') || mime.includes('csv') || TEXT_EXT_RE.test(filename))) {
+      const decoded = decodeAttachmentTextPrefix(bytes);
+      rawText = decoded.text;
+      sourceTruncated = decoded.source_truncated;
+    }
+    const { extracted_text, meta } = summarizeAttachmentText(filename, mime, rawText, { source_truncated: sourceTruncated });
+    const now = nowIso();
 
-  await env.DB.batch([
-    env.DB.prepare(
-      `INSERT INTO project_attachments (id, project_id, filename, mime_type, file_size, sha256, r2_key, kind,
-                                        description, extracted_text, meta_json, created_by, client, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).bind(
-      id,
-      project.id,
-      filename,
-      mime,
-      fileSize,
-      sha,
-      r2Key,
-      kind,
-      input.description?.trim() || null,
-      extracted_text,
-      JSON.stringify(meta),
-      actor.actor,
-      actor.client,
-      now,
-    ),
-    env.DB.prepare('UPDATE writing_projects SET updated_at = ? WHERE id = ?').bind(now, project.id),
-    activityStmt(env.DB, actor, {
-      action: 'create',
-      entity_type: 'project_attachment',
-      entity_id: id,
-      summary: `${project.title}｜上传附件 ${filename}（${ATTACHMENT_KIND_LABELS[kind]}）`,
-    }),
-  ]);
+    await env.DB.batch([
+      env.DB.prepare(
+        `INSERT INTO project_attachments (id, project_id, filename, mime_type, file_size, sha256, r2_key, kind,
+                                          description, extracted_text, meta_json, created_by, client, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).bind(
+        id,
+        project.id,
+        filename,
+        mime,
+        fileSize,
+        sha,
+        r2Key,
+        kind,
+        input.description?.trim() || null,
+        extracted_text,
+        JSON.stringify(meta),
+        actor.actor,
+        actor.client,
+        now,
+      ),
+      env.DB.prepare('UPDATE writing_projects SET updated_at = ? WHERE id = ?').bind(now, project.id),
+      activityStmt(env.DB, actor, {
+        action: 'create',
+        entity_type: 'project_attachment',
+        entity_id: id,
+        summary: `${project.title}｜上传附件 ${filename}（${ATTACHMENT_KIND_LABELS[kind]}）`,
+      }),
+    ]);
+  } catch (err) {
+    if (r2Key && typeof env.PAPERS?.delete === 'function') {
+      await env.PAPERS.delete(r2Key).catch(() => undefined);
+    }
+    throw err;
+  }
 
   return (await getProjectAttachmentRow(env.DB, project.id, id))!;
 }
@@ -444,6 +535,10 @@ async function buildPaperCitations(
     cssci_footnote: formatted.cssci_footnote,
     ssci_footnote: formatted.ssci_footnote,
     inline_author_year: formatted.inline_author_year,
+    cssci_bibliography: formatted.cssci_bibliography,
+    ssci_bibliography: formatted.ssci_bibliography,
+    cssci_short: formatted.cssci_short,
+    ssci_short: formatted.ssci_short,
     ...(formatted.page_warning ? { page_warning: formatted.page_warning } : {}),
   };
   const defaultCitation = targetLang === 'en' ? formatted.ssci_footnote : formatted.cssci_footnote;
@@ -638,6 +733,113 @@ export async function getEvidence(db: D1Database, projectId: string, idOrCode: s
 
 const stageIdx = (s: ProjectStage) => PROJECT_STAGES.indexOf(s);
 
+function normalizeBibliography(input: ExternalBibliographyInput | ExternalBibliography | null | undefined): ExternalBibliography {
+  if (!input) return {};
+  const authors = Array.isArray(input.authors) ? input.authors.map((a) => String(a).trim()).filter(Boolean) : undefined;
+  return {
+    ...(authors?.length ? { authors } : {}),
+    title: input.title?.trim() || null,
+    container_title: input.container_title?.trim() || null,
+    year: input.year ?? null,
+    volume: input.volume?.trim() || null,
+    issue: input.issue?.trim() || null,
+    pages: input.pages?.trim() || null,
+    publisher: input.publisher?.trim() || null,
+    place: input.place?.trim() || null,
+    doi: input.doi?.trim() || null,
+    url: input.url?.trim() || null,
+    language: input.language ?? null,
+    item_type: input.item_type ?? null,
+  };
+}
+
+function bibliographyFilled(bib: ExternalBibliography): boolean {
+  return Boolean(bib.title || (bib.authors && bib.authors.length) || bib.container_title || bib.year);
+}
+
+async function findSectionDraftsCitingCode(
+  db: D1Database,
+  projectId: string,
+  code: string,
+): Promise<{ id: string; section_key: string | null; version: number; status: string }[]> {
+  const { results } = await db
+    .prepare(
+      `SELECT id, section_key, version, status, content_md, content_json
+       FROM project_artifacts
+       WHERE project_id = ? AND kind = 'section_draft' AND status IN ('draft', 'approved')`,
+    )
+    .bind(projectId)
+    .all<{ id: string; section_key: string | null; version: number; status: string; content_md: string; content_json: string }>();
+  const want = code.toUpperCase();
+  return results
+    .filter((r) => {
+      const mdCodes = extractEvidenceCodesFromMarkdown(r.content_md).map((c) => c.toUpperCase());
+      if (mdCodes.includes(want)) return true;
+      const json = parseJson<Record<string, unknown>>(r.content_json, {});
+      const declared = Array.isArray(json.evidence_codes_used) ? json.evidence_codes_used.map((c) => String(c).toUpperCase()) : [];
+      return declared.includes(want);
+    })
+    .map(({ id, section_key, version, status }) => ({ id, section_key, version, status }));
+}
+
+export async function assertAddEvidenceAllowed(
+  db: D1Database,
+  projectId: string,
+  input: EvidencePayload,
+  actor: Actor,
+  opts: { pending_attachment?: boolean } = {},
+): Promise<void> {
+  const project = await getWritingProject(db, projectId);
+  if (!project) throw new DomainValidationError('not_found', `写作项目 ${projectId} 不存在。`);
+
+  const gate = await checkGate(db, project.id, 'section_draft');
+  const skip = input.skip_gate_reason?.trim() || null;
+  if (!gate.open && actor.actor !== 'user' && !skip) {
+    throw new DomainValidationError(
+      'gate_locked',
+      `门禁未开：${gate.blocking_reason}后再建立证据台账。如 Jasmine 明确授权跳过，请以她的原话填写 skip_gate_reason 重新提交。`,
+    );
+  }
+
+  const sectionKey = input.section_key?.trim() || null;
+  const outline = await loadProjectOutlineSections(db, project.id);
+  if (sectionKey && outline && outline.sections.length > 0 && !outline.sections.some((s) => s.section_key === sectionKey)) {
+    throw new DomainValidationError(
+      'unknown_section_key',
+      `大纲中不存在 section_key="${sectionKey}"；可选值：${outline.sections.map((s) => s.section_key).join('、')}。`,
+    );
+  }
+
+  if (input.attachment_id) {
+    const attachment = await getProjectAttachmentRow(db, project.id, input.attachment_id.trim());
+    if (!attachment) {
+      throw new DomainValidationError('not_found', `附件 ${input.attachment_id} 不存在或不属于该项目。`);
+    }
+  }
+
+  const isLibrary = input.kind === 'library_quote' || input.kind === 'library_paraphrase';
+  if (isLibrary) {
+    if (!(input.status === 'needs_user' && !input.paper_id)) {
+      await verifyAndFormatLibraryEvidence(db, project, input.kind as 'library_quote' | 'library_paraphrase', {
+        paper_id: input.paper_id,
+        pdf_page: input.pdf_page,
+        excerpt: input.excerpt,
+        claim_or_summary: input.claim_or_summary,
+      });
+    }
+    return;
+  }
+
+  if (input.status === 'needs_user') return;
+  const sourceCitation = input.source_citation?.trim() || null;
+  if (!sourceCitation && !input.attachment_id && !opts.pending_attachment && !bibliographyFilled(normalizeBibliography(input.bibliography))) {
+    throw new DomainValidationError(
+      'invalid_evidence',
+      `外部证据（${EVIDENCE_KIND_LABELS[input.kind]}）入账必须填写 source_citation（完整题录/数据来源/档案号/访谈编号）、结构化 bibliography 或关联 attachment_id；若系待补缺口，请传 status="needs_user"。`,
+    );
+  }
+}
+
 export async function addEvidence(
   db: D1Database,
   projectId: string,
@@ -715,15 +917,25 @@ export async function addEvidence(
       if (!sourceCitation && attachment) {
         sourceCitation = `${attachment.filename}${attachment.description ? `（${attachment.description}）` : ''}`;
       }
+      const bib = normalizeBibliography(input.bibliography);
+      if (!sourceCitation && bibliographyFilled(bib)) {
+        sourceCitation = formatExternalCitations(bib, input.claim_or_summary).cssci_footnote ?? input.claim_or_summary;
+      }
       if (!sourceCitation) {
         throw new DomainValidationError(
           'invalid_evidence',
-          `外部证据（${EVIDENCE_KIND_LABELS[input.kind]}）入账必须填写 source_citation（完整题录/数据来源/档案号/访谈编号）或关联 attachment_id；若系待补缺口，请传 status="needs_user"。`,
+          `外部证据（${EVIDENCE_KIND_LABELS[input.kind]}）入账必须填写 source_citation（完整题录/数据来源/档案号/访谈编号）、结构化 bibliography 或关联 attachment_id；若系待补缺口，请传 status="needs_user"。`,
         );
       }
       status = 'unverified_external';
-      formattedCitations = { cssci_footnote: sourceCitation, ssci_footnote: sourceCitation };
+      formattedCitations = formatExternalCitations(bib, sourceCitation);
     }
+  }
+
+  const bibliography = isLibrary ? {} : normalizeBibliography(input.bibliography);
+  if (!isLibrary && status === 'unverified_external' && bibliographyFilled(bibliography) && !sourceCitation) {
+    sourceCitation = formatExternalCitations(bibliography, input.claim_or_summary).cssci_footnote ?? input.claim_or_summary;
+    formattedCitations = formatExternalCitations(bibliography, sourceCitation);
   }
 
   const id = newId('ev');
@@ -736,9 +948,9 @@ export async function addEvidence(
       .prepare(
         `INSERT INTO evidence_items (id, project_id, code, kind, section_key, slot_hint, paper_id, pdf_page, printed_page,
                                      matched_in, exact_quote_verified, claim_or_summary, excerpt, source_citation,
-                                     formatted_citations, attachment_id, status, warnings, note,
+                                     formatted_citations, bib_json, attachment_id, status, warnings, note,
                                      created_by, client, model, session_id, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .bind(
         id,
@@ -756,6 +968,7 @@ export async function addEvidence(
         input.excerpt?.trim() || null,
         sourceCitation,
         JSON.stringify(formattedCitations),
+        JSON.stringify(bibliography),
         attachment?.id ?? null,
         status,
         JSON.stringify(warnings),
@@ -819,22 +1032,40 @@ export async function updateEvidence(
   const pdfPageInput = patch.pdf_page !== undefined ? patch.pdf_page : cur.pdf_page;
 
   const isLibrary = mergedKind === 'library_quote' || mergedKind === 'library_paraphrase';
-  let paperId: string | null = null;
-  let pdfPage: number | null = null;
-  let printedPage: string | null = null;
-  let matchedIn: 'body' | 'footnote' | 'cross_page' | null = null;
-  let exactVerified = false;
+  let paperId: string | null = isLibrary ? cur.paper_id : null;
+  let pdfPage: number | null = isLibrary ? cur.pdf_page : null;
+  let printedPage: string | null = isLibrary ? cur.printed_page : null;
+  let matchedIn: 'body' | 'footnote' | 'cross_page' | null = isLibrary ? cur.matched_in : null;
+  let exactVerified = isLibrary ? cur.exact_quote_verified : false;
   let sourceCitation: string | null =
     patch.source_citation !== undefined ? (patch.source_citation?.trim() || null) : cur.source_citation;
   let formattedCitations: Record<string, string> = cur.formatted_citations;
+  let bibliography: ExternalBibliography =
+    patch.bibliography !== undefined ? normalizeBibliography(patch.bibliography) : cur.bibliography;
   let status: EvidenceStatus;
   const warnings: string[] = [];
 
+  const fillingLibraryGap =
+    patch.paper_id !== undefined || patch.excerpt !== undefined || patch.pdf_page !== undefined || patch.kind !== undefined;
+  const fillingExternalGap =
+    patch.source_citation !== undefined || patch.attachment_id !== undefined || patch.bibliography !== undefined;
+  const keepNeedsUser =
+    cur.status === 'needs_user' &&
+    patch.status !== 'verified' &&
+    patch.status !== 'unverified_external' &&
+    !(isLibrary ? fillingLibraryGap : fillingExternalGap);
+
   if (isLibrary) {
-    if (patch.status === 'needs_user' && !paperInput) {
+    if (patch.status === 'needs_user' || (keepNeedsUser && !paperInput)) {
       status = 'needs_user';
-      sourceCitation = null;
-      formattedCitations = {};
+      paperId = paperInput;
+      pdfPage = pdfPageInput;
+      if (patch.status === 'needs_user') {
+        sourceCitation = patch.source_citation !== undefined ? sourceCitation : cur.source_citation;
+        formattedCitations = patch.status === 'needs_user' && !paperInput ? cur.formatted_citations : formattedCitations;
+      }
+    } else if (keepNeedsUser) {
+      status = 'needs_user';
     } else {
       const lib = await verifyAndFormatLibraryEvidence(db, project, mergedKind, {
         paper_id: paperInput,
@@ -852,22 +1083,26 @@ export async function updateEvidence(
       status = lib.status;
       warnings.push(...lib.warnings);
     }
-  } else {
-    if (patch.status === 'needs_user') {
-      status = 'needs_user';
-    } else {
-      if (!sourceCitation && attachment) {
-        sourceCitation = `${attachment.filename}${attachment.description ? `（${attachment.description}）` : ''}`;
-      }
-      if (!sourceCitation) {
-        throw new DomainValidationError(
-          'invalid_evidence',
-          `将证据 [[${cur.code}]] 转为实证外部来源时必须提供 source_citation 或关联 attachment_id。`,
-        );
-      }
-      status = 'unverified_external';
-      formattedCitations = { cssci_footnote: sourceCitation, ssci_footnote: sourceCitation };
+  } else if (patch.status === 'needs_user' || keepNeedsUser) {
+    status = 'needs_user';
+    if (keepNeedsUser) {
+      formattedCitations = cur.formatted_citations;
     }
+  } else {
+    if (!sourceCitation && attachment) {
+      sourceCitation = `${attachment.filename}${attachment.description ? `（${attachment.description}）` : ''}`;
+    }
+    if (!sourceCitation && bibliographyFilled(bibliography)) {
+      sourceCitation = formatExternalCitations(bibliography, claim).cssci_footnote ?? claim;
+    }
+    if (!sourceCitation) {
+      throw new DomainValidationError(
+        'invalid_evidence',
+        `将证据 [[${cur.code}]] 转为实证外部来源时必须提供 source_citation、结构化 bibliography 或关联 attachment_id。`,
+      );
+    }
+    status = 'unverified_external';
+    formattedCitations = formatExternalCitations(bibliography, sourceCitation);
   }
 
   const now = nowIso();
@@ -877,7 +1112,7 @@ export async function updateEvidence(
         `UPDATE evidence_items
          SET kind = ?, section_key = ?, slot_hint = ?, paper_id = ?, pdf_page = ?, printed_page = ?,
              matched_in = ?, exact_quote_verified = ?, claim_or_summary = ?, excerpt = ?, source_citation = ?,
-             formatted_citations = ?, attachment_id = ?, status = ?, warnings = ?, note = ?,
+             formatted_citations = ?, bib_json = ?, attachment_id = ?, status = ?, warnings = ?, note = ?,
              client = ?, model = coalesce(?, model), session_id = coalesce(?, session_id), updated_at = ?
          WHERE id = ? AND project_id = ?`,
       )
@@ -894,6 +1129,7 @@ export async function updateEvidence(
         excerpt,
         sourceCitation,
         JSON.stringify(formattedCitations),
+        JSON.stringify(bibliography),
         attachment?.id ?? null,
         status,
         JSON.stringify(warnings),
@@ -920,6 +1156,17 @@ export async function updateEvidence(
 export async function deleteEvidence(db: D1Database, projectId: string, idOrCode: string, actor: Actor): Promise<boolean> {
   const cur = await getEvidence(db, projectId, idOrCode);
   if (!cur) return false;
+  const citing = await findSectionDraftsCitingCode(db, projectId, cur.code);
+  if (citing.length > 0) {
+    const where = citing
+      .slice(0, 8)
+      .map((d) => `${d.section_key ?? 'section'} v${d.version}（${d.status}）`)
+      .join('、');
+    throw new DomainValidationError(
+      'evidence_in_use',
+      `证据 [[${cur.code}]] 仍被分节草稿引用：${where}。请先从草稿或已认可稿中移除该编号后再删除。`,
+    );
+  }
   await db.batch([
     db.prepare('DELETE FROM evidence_items WHERE id = ? AND project_id = ?').bind(cur.id, projectId),
     activityStmt(db, actor, {
