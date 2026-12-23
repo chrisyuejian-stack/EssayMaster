@@ -619,9 +619,12 @@ const GENERIC_ATTRIBUTION_SUBJECTS = new Set([
   '国外学者',
 ]);
 
-const GENERIC_SUBJECT_TAIL_RE = /(?:主义|理论|学派|范式|路径|机制|逻辑|框架|视角|层次|层面|维度|学者|研究|文献|观点|作者|论者|学界|研究者|分析者|评论者|后来者|者)$/u;
+const GENERIC_SUBJECT_TAIL_RE =
+  /(?:主义|理论|学派|范式|路径|机制|逻辑|框架|视角|层次|层面|维度|学者|研究|文献|观点|作者|论者|学界|研究者|分析者|评论者|后来者|者|解释|分析|观察|经验|证据|材料|文件|数据|结果|结论|发现|统计|报告|评估|测算|判断|假说|命题|论述|讨论|比较|考察|梳理|归纳|推论|模型|传统|脉络)$/u;
 const GENERIC_SUBJECT_MODIFIER_RE =
   /^(?:有的|一些|部分|其他|其它|国内|国外|西方|东方|相关|不少|许多|很多|多数|少数|某些|有些|后来的?|既有|现有|已有|上述|这些|那些|有关|主流|传统|古典)/u;
+const KNOWN_SCHOLAR_OR_LEADER_RE =
+  /基辛格|米尔斯海默|摩根索|沃尔兹|华尔兹|基欧汉|温特|吉尔平|布热津斯基|亨廷顿|福山|奈伊|葛兰西|阿隆|布赞|杰维斯|谢林|斯奈德|施韦勒|罗斯诺|克拉斯纳|艾利森|秦亚青|阎学通|王缉思|时殷弘|唐世平|王逸舟|王毅|尼克松|里根|克林顿/gu;
 
 function isEnglishAcademicWord(word: string): boolean {
   return ENGLISH_SKELETON_STOPWORDS.has(word.toLowerCase());
@@ -666,6 +669,9 @@ function lookbehindHanName(text: string, end: number): string | null {
 
 function chineseNameHits(text: string): string[] {
   const hits: string[] = [];
+  for (const m of text.matchAll(KNOWN_SCHOLAR_OR_LEADER_RE)) {
+    hits.push(m[0]);
+  }
   for (const m of text.matchAll(/[\p{Script=Han}]{1,8}[·•][\p{Script=Han}]{1,12}/gu)) {
     hits.push(m[0].replace(TRAILING_ATTR_VERB_RE, ''));
   }
@@ -685,10 +691,9 @@ function chineseNameHits(text: string): string[] {
       if (name) hits.push(name);
     }
   }
-  for (const m of text.matchAll(/[「『“"]([\p{Script=Han}]{2,4}|[A-Z][A-Za-z]+(?:\s+[A-Z][A-Za-z]+)?)[」』”"]/gu)) {
-    const quoted = m[1]!;
-    if (isGenericAcademicSubject(quoted) || isEnglishAcademicWord(quoted)) continue;
-    hits.push(quoted);
+  for (const m of text.matchAll(/[「『“"]([A-Z][A-Za-z]+(?:\s+[A-Z][A-Za-z]+)?)[」』”"]/gu)) {
+    const parts = m[1]!.split(/\s+/);
+    if (parts.every((p) => !isEnglishAcademicWord(p))) hits.push(m[1]!);
   }
   return hits;
 }
