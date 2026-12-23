@@ -8,6 +8,7 @@ import {
   saveProjectArtifact,
 } from '../../src/db/projects';
 import {
+  createTrustedSource,
   deleteProjectExternalSource,
   evaluateUrlAgainstWhitelist,
   extractHostFromUrl,
@@ -76,6 +77,7 @@ describe('P4-D 红队审计回归：SSRF / 门禁 / 黑名单 / XSS / 污染', (
     expect(hasAiSearchTrackingParam('https://spacenews.com/a/?utm_source=%63hatgpt')).toBe(true);
     expect(hasAiSearchTrackingParam('https://spacenews.com/a/#utm_source=chatgpt')).toBe(true);
     expect(hasAiSearchTrackingParam('https://www.csis.org/analysis/space-threat-assessment-2025')).toBe(false);
+    expect(extractUrlsFromText('参见同上书，Op.cit., p. 45; Outer Space Treaty, Art.II, 1967; Waltz.Theory of International Politics.')).toEqual([]);
   });
 
   it('javascript: URL 不能写入外部扫描 schema，删除接口必须同时约束 project_id', async () => {
@@ -102,7 +104,7 @@ describe('P4-D 红队审计回归：SSRF / 门禁 / 黑名单 / XSS / 污染', (
     expect(await deleteProjectExternalSource(db, b.project.id, itemId, USER)).toBe(true);
   });
 
-  it('save_project_artifact(landscape) 不能绕过强制外部扫描；AI 不能改既有信源；重复扫描不无限增殖引源规则', async () => {
+  it('save_project_artifact(landscape) 不能绕过强制外部扫描；AI 不能改既有信源或注册黑名单子域名；重复扫描不无限增殖引源规则', async () => {
     const db = new MemoryD1() as unknown as D1Database;
     const wep = (await findJournalByName(db, '世界经济与政治'))!;
     const created = await createWritingProject(
@@ -125,6 +127,19 @@ describe('P4-D 红队审计回归：SSRF / 门禁 / 黑名单 / XSS / 污染', (
     ).rejects.toMatchObject({ code: 'external_scan_required' });
 
     await expect(updateTrustedSource(db, 'ts_051', { tier: 'tier3_media' }, AI)).rejects.toBeInstanceOf(DomainValidationError);
+    await expect(
+      createTrustedSource(
+        db,
+        {
+          name: '黑名单子域洗白尝试',
+          domain_pattern: 'research.spacexstock.com',
+          tier: 'tier2_scholarly_thinktank',
+          source_category: 'think_tank',
+          paywall_type: 'free',
+        },
+        AI,
+      ),
+    ).rejects.toMatchObject({ code: 'blocked_parent_domain' });
 
     const item = {
       title: 'Space Threat Assessment 2025',

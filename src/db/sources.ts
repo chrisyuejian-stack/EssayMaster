@@ -93,9 +93,23 @@ export function extractHostFromUrl(rawUrl: string | null | undefined): string | 
 }
 
 const HTTP_URL_RE = /https?:\/\/[^\s<>"'）\]}>"”'，。；]+/gi;
-const BARE_HOST_RE = /(?:^|[\s（《「『"'，。；、:：])((?:[a-z0-9-]+\.)+[a-z]{2,}\.?)(?:[/:?#][^\s<>"'）\]}>"”'，。；]*)?/gi;
+const BARE_HOST_RE = /(?:^|[\s（《「『"'，。；、:：])((?:[a-z0-9-]+\.)+[a-z]{2,}\.?)([/:?#][^\s<>"'）\]}>"”'，。；]*)?/gi;
+const KNOWN_BARE_TLD_RE =
+  /^(?:com|org|net|gov|edu|mil|int|io|co|ai|uk|cn|de|fr|jp|ru|eu|au|ca|ch|nl|se|no|fi|dk|it|es|kr|in|br|sg|hk|tw|us|me|tv|cc|info|biz|news|space|aero|xyz|top|site|online|tech|club|press|media|report|law|global|world|museum|coop|pro|app|dev|page|cloud)$/i;
+const CITATION_ABBREV_RE = /^(?:op\.cit|loc\.cit|et\.al|ib\.id|cf\.ibid)$/i;
 
-/** 从文本或题录串中提取 HTTP(S) URL，并回收无协议裸域名（如 spacexstock.com/foo）。 */
+function isLikelyBareDomain(host: string, pathSuffix: string): boolean {
+  const cleanHost = host.replace(/\.+$/, '');
+  if (!cleanHost || CITATION_ABBREV_RE.test(cleanHost)) return false;
+  const labels = cleanHost.split('.');
+  const tld = labels[labels.length - 1] ?? '';
+  if (!KNOWN_BARE_TLD_RE.test(tld)) return false;
+  const hasExplicitPath = pathSuffix.startsWith('/') || pathSuffix.startsWith('?');
+  if (!hasExplicitPath && tld !== tld.toLowerCase()) return false;
+  return true;
+}
+
+/** 从文本或题录串中提取 HTTP(S) URL，并回收无协议裸域名（如 spacexstock.com/foo），同时过滤 Op.cit./Art.II 等学术缩写误匹配。 */
 export function extractUrlsFromText(text: string | null | undefined): string[] {
   if (!text) return [];
   const found: string[] = [];
@@ -110,12 +124,12 @@ export function extractUrlsFromText(text: string | null | undefined): string[] {
   for (const m of text.matchAll(HTTP_URL_RE)) push(m[0]!);
   for (const m of text.matchAll(BARE_HOST_RE)) {
     const host = m[1]!;
+    const suffix = m[2] ?? '';
     if (/^https?:\/\//i.test(host)) continue;
+    if (!isLikelyBareDomain(host, suffix)) continue;
     const already = found.some((u) => extractHostFromUrl(u) === host.toLowerCase().replace(/\.+$/, '').replace(/^www\./, ''));
     if (already) continue;
-    const raw = m[0]!;
-    const start = raw.toLowerCase().indexOf(host.toLowerCase());
-    const token = `${host.replace(/\.+$/, '')}${raw.slice(start + host.length)}`;
+    const token = `${host.replace(/\.+$/, '')}${suffix}`;
     push(`https://${token}`);
   }
   return found;
@@ -264,6 +278,15 @@ export async function createTrustedSource(
   const dup = await db.prepare('SELECT id FROM trusted_sources WHERE domain_pattern = ?').bind(domain).first<{ id: string }>();
   if (dup) {
     throw new DomainValidationError('duplicate_domain', `域名“${domain}”已在信源白名单/黑名单中登记（${dup.id}），请直接编辑该条目。`);
+  }
+  if (actor.actor === 'ai' && input.tier !== 'blocked') {
+    const parentHit = matchTrustedSourceForHost(domain, await listTrustedSourcesForEnforcement(db));
+    if (parentHit?.tier === 'blocked') {
+      throw new DomainValidationError(
+        'blocked_parent_domain',
+        `子域名“${domain}”归属于既有禁引黑名单域名“${parentHit.domain_pattern}”（${parentHit.name}），AI 不得通过注册子域名绕过黑名单；如需例外，请由 Jasmine 在后台操作。`,
+      );
+    }
   }
   const id = newId('ts');
   const now = nowIso();
