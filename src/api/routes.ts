@@ -912,6 +912,7 @@ api.post('/projects/:id/sections/:sectionKey/revision', async (c) => {
       base_artifact_id: body.base_artifact_id ?? null,
       approve: body.approve === true,
       overwrite_approved: body.overwrite_approved === true,
+      confirmation_source: 'admin_session',
     },
     USER,
   );

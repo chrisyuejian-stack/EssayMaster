@@ -296,6 +296,260 @@ export function hasNestedQuantifier(pattern: string): boolean {
   return false;
 }
 
+interface QuantifierInfo {
+  next: number;
+  repeats: boolean;
+}
+
+function readQuantifier(src: string, i: number): QuantifierInfo {
+  const ch = src[i];
+  if (ch === '*' || ch === '+') {
+    let next = i + 1;
+    if (src[next] === '?' || src[next] === '+') next++;
+    return { next, repeats: true };
+  }
+  if (ch === '?') {
+    let next = i + 1;
+    if (src[next] === '?' || src[next] === '+') next++;
+    return { next, repeats: false };
+  }
+  if (ch === '{') {
+    const m = /^\{(\d+)(?:,(\d*))?\}/.exec(src.slice(i));
+    if (!m) return { next: i, repeats: false };
+    const lo = Number(m[1]);
+    const hi = m[2] === undefined ? lo : m[2] === '' ? Number.POSITIVE_INFINITY : Number(m[2]);
+    let next = i + m[0].length;
+    if (src[next] === '?' || src[next] === '+') next++;
+    return { next, repeats: hi > 1 || lo > 1 };
+  }
+  return { next: i, repeats: false };
+}
+
+function skipClass(src: string, i: number): number {
+  let j = i + 1;
+  if (src[j] === '^') j++;
+  if (src[j] === ']') j++;
+  while (j < src.length && src[j] !== ']') {
+    if (src[j] === '\\') j++;
+    j++;
+  }
+  return Math.min(src.length, j + 1);
+}
+
+function groupEnd(src: string, openIdx: number): number {
+  let depth = 0;
+  for (let i = openIdx; i < src.length; i++) {
+    const ch = src[i]!;
+    if (ch === '\\') {
+      i++;
+      continue;
+    }
+    if (ch === '[') {
+      i = skipClass(src, i) - 1;
+      continue;
+    }
+    if (ch === '(') depth++;
+    else if (ch === ')') {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+function groupBody(src: string, openIdx: number, closeIdx: number): string {
+  let body = src.slice(openIdx + 1, closeIdx);
+  if (body.startsWith('?:') || body.startsWith('?=') || body.startsWith('?!') || body.startsWith('?<!') || body.startsWith('?<=')) {
+    body = body.replace(/^\?(?:[:=!]|<[=!])/, '');
+  } else if (body.startsWith('?<')) {
+    const end = body.indexOf('>');
+    if (end >= 0) body = body.slice(end + 1);
+  }
+  return body;
+}
+
+function splitTopAlternatives(body: string): string[] {
+  const alts: string[] = [];
+  let buf = '';
+  let depth = 0;
+  for (let i = 0; i < body.length; i++) {
+    const ch = body[i]!;
+    if (ch === '\\') {
+      buf += ch + (body[i + 1] ?? '');
+      i++;
+      continue;
+    }
+    if (ch === '[') {
+      const end = skipClass(body, i);
+      buf += body.slice(i, end);
+      i = end - 1;
+      continue;
+    }
+    if (ch === '(') depth++;
+    if (ch === ')') depth = Math.max(0, depth - 1);
+    if (ch === '|' && depth === 0) {
+      alts.push(buf);
+      buf = '';
+      continue;
+    }
+    buf += ch;
+  }
+  alts.push(buf);
+  return alts;
+}
+
+function unwrapGroupAlt(alt: string): string | null {
+  if (!alt.startsWith('(')) return null;
+  const close = groupEnd(alt, 0);
+  if (close !== alt.length - 1) return null;
+  return groupBody(alt, 0, close);
+}
+
+function expandAlternatives(alts: string[]): string[] {
+  const out: string[] = [];
+  for (const alt of alts) {
+    const inner = unwrapGroupAlt(alt);
+    if (inner != null && splitTopAlternatives(inner).length > 1) out.push(...expandAlternatives(splitTopAlternatives(inner)));
+    else out.push(alt);
+  }
+  return out;
+}
+
+function decodeLiteralAlt(alt: string): string | null {
+  let out = '';
+  for (let i = 0; i < alt.length; i++) {
+    const ch = alt[i]!;
+    if (ch === '\\') {
+      const n = alt[i + 1];
+      if (!n || /[dDsSwWbBnkpPux0-9]/.test(n)) return null;
+      out += n;
+      i++;
+      continue;
+    }
+    if ('()[]{}.*+?|^$'.includes(ch)) return null;
+    out += ch;
+  }
+  return out;
+}
+
+function altCanMatchEmpty(alt: string): boolean {
+  if (!alt) return true;
+  const lit = decodeLiteralAlt(alt);
+  if (lit != null) return lit.length === 0;
+  if (/^[^|]*[*?]/.test(alt) || /\{\s*0\s*,/.test(alt)) return true;
+  const inner = unwrapGroupAlt(alt);
+  if (inner != null) return splitTopAlternatives(inner).some(altCanMatchEmpty);
+  return false;
+}
+
+function firstAtomCharset(alt: string): Set<string> | 'any' | null {
+  if (!alt) return null;
+  const ch = alt[0]!;
+  if (ch === '\\') {
+    const n = alt[1] ?? '';
+    if (n === 'd') return new Set('0123456789');
+    if (n === 'w') return 'any';
+    if (n === 's') return new Set([' ', '\t', '\n', '\r']);
+    if ('DWSB'.includes(n)) return 'any';
+    return new Set([n]);
+  }
+  if (ch === '.') return 'any';
+  if (ch === '[') {
+    const end = skipClass(alt, 0);
+    const body = alt.slice(1, end - 1);
+    if (body.startsWith('^')) return 'any';
+    const set = new Set<string>();
+    for (let i = 0; i < body.length; i++) {
+      if (body[i] === '\\') {
+        set.add(body[i + 1] ?? '');
+        i++;
+        continue;
+      }
+      if (body[i + 1] === '-' && body[i + 2] && body[i + 2] !== ']') {
+        const from = body.charCodeAt(i);
+        const to = body.charCodeAt(i + 2);
+        if (to - from > 64) return 'any';
+        for (let c = from; c <= to; c++) set.add(String.fromCharCode(c));
+        i += 2;
+        continue;
+      }
+      set.add(body[i]!);
+    }
+    return set;
+  }
+  if (ch === '(') {
+    const close = groupEnd(alt, 0);
+    if (close < 0) return 'any';
+    const innerAlts = splitTopAlternatives(groupBody(alt, 0, close));
+    const union = new Set<string>();
+    for (const inner of innerAlts) {
+      const cs = firstAtomCharset(inner);
+      if (cs === 'any' || cs == null) return 'any';
+      for (const c of cs) union.add(c);
+    }
+    return union;
+  }
+  if ('*+?|{}^$'.includes(ch)) return 'any';
+  return new Set([ch]);
+}
+
+function charsetOverlap(a: Set<string> | 'any' | null, b: Set<string> | 'any' | null): boolean {
+  if (a == null || b == null) return false;
+  if (a === 'any' || b === 'any') return true;
+  for (const c of a) if (b.has(c)) return true;
+  return false;
+}
+
+function alternativesAmbiguous(a: string, b: string, ignoreCase: boolean): boolean {
+  const la = decodeLiteralAlt(a);
+  const lb = decodeLiteralAlt(b);
+  if (la != null && lb != null) {
+    const xa = ignoreCase ? la.toLowerCase() : la;
+    const xb = ignoreCase ? lb.toLowerCase() : lb;
+    return xa === xb || xa.startsWith(xb) || xb.startsWith(xa);
+  }
+  if (altCanMatchEmpty(a) || altCanMatchEmpty(b)) return true;
+  return charsetOverlap(firstAtomCharset(a), firstAtomCharset(b));
+}
+
+function scanAmbiguousQuantifiedAlternation(src: string, ignoreCase: boolean): boolean {
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i]!;
+    if (ch === '\\') {
+      i++;
+      continue;
+    }
+    if (ch === '[') {
+      i = skipClass(src, i) - 1;
+      continue;
+    }
+    if (ch !== '(') continue;
+    const close = groupEnd(src, i);
+    if (close < 0) return false;
+    const q = readQuantifier(src, close + 1);
+    const body = groupBody(src, i, close);
+    if (q.repeats) {
+      const alts = expandAlternatives(splitTopAlternatives(body));
+      if (alts.length >= 2) {
+        if (alts.some(altCanMatchEmpty)) return true;
+        for (let x = 0; x < alts.length; x++) {
+          for (let y = x + 1; y < alts.length; y++) {
+            if (alternativesAmbiguous(alts[x]!, alts[y]!, ignoreCase)) return true;
+          }
+        }
+      }
+    }
+    if (scanAmbiguousQuantifiedAlternation(body, ignoreCase)) return true;
+    i = close;
+  }
+  return false;
+}
+
+/** 量化分组内存在可重叠或前缀歧义的分支，典型如 (a|aa)+ / (a|a)+。 */
+export function hasAmbiguousQuantifiedAlternation(pattern: string, flags?: string): boolean {
+  return scanAmbiguousQuantifiedAlternation(pattern, Boolean(flags?.includes('i')));
+}
+
 export function validateRegexDetector(pattern: string, flags?: string): string | null {
   if (!pattern || !pattern.trim()) return '正则模式不能为空。';
   if (pattern.length > MAX_REGEX_PATTERN_CHARS) return `正则模式不得超过 ${MAX_REGEX_PATTERN_CHARS} 个字符。`;
@@ -309,6 +563,7 @@ export function validateRegexDetector(pattern: string, flags?: string): string |
     if (lo > MAX_REGEX_QUANTIFIER || hi > MAX_REGEX_QUANTIFIER) return `正则重复次数不得超过 ${MAX_REGEX_QUANTIFIER}。`;
   }
   if (hasNestedQuantifier(pattern)) return '正则不得使用嵌套量词（如 (a+)+）。';
+  if (hasAmbiguousQuantifiedAlternation(pattern, flags)) return '正则不得在量词下使用可重叠或前缀歧义的分支（如 (a|aa)+）。';
   try {
     new RegExp(pattern, flags ?? '');
   } catch {

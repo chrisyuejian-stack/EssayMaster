@@ -125,7 +125,7 @@ async function seed(db: D1Database) {
 describe('P5 红队审计回归：v0.9.1 边界加固', () => {
   it('SERVER_VERSION 升至 0.9.1，且 MCP 登记亲手改写必须附原话', () => {
     const src = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '../../src/mcp/server.ts'), 'utf8');
-    expect(src).toContain("export const SERVER_VERSION = '0.9.1'");
+    expect(src).toContain("export const SERVER_VERSION = '0.9.2'");
     expect(src).toContain('不得由 AI 自行伪造 user 署名');
     expect(src).toContain('overwrite_approved: a.overwrite_approved');
   });

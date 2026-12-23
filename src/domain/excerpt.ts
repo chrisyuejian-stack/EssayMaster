@@ -254,8 +254,448 @@ const GENERIC_CASE_WORDS = new Set([
 const COMMON_PROPER_NOUN_RE =
   /(?:美国|中国|俄罗斯|苏联|日本|德国|英国|法国|印度|朝鲜|韩国|越南|菲律宾|印度尼西亚|印尼|马来西亚|新加坡|泰国|缅甸|澳大利亚|加拿大|巴西|伊朗|以色列|沙特|土耳其|乌克兰|欧盟|东盟|北约|联合国|世贸组织|世界银行|国际货币基金组织|亚投行|一带一路|门罗主义|冷战|二战|一战|特朗普|拜登|奥巴马|普京)(?![^\[]*\])/g;
 
+/** 英文句法骨架里常见的句首/功能词，避免把普通大写词一律当成人名。 */
+const ENGLISH_SKELETON_STOPWORDS = new Set(
+  [
+    'The',
+    'This',
+    'That',
+    'These',
+    'Those',
+    'There',
+    'Here',
+    'Then',
+    'Than',
+    'Thus',
+    'Hence',
+    'However',
+    'Although',
+    'Though',
+    'Because',
+    'Since',
+    'While',
+    'When',
+    'Where',
+    'After',
+    'Before',
+    'Until',
+    'Unless',
+    'Whether',
+    'Instead',
+    'Rather',
+    'Meanwhile',
+    'Moreover',
+    'Furthermore',
+    'Nevertheless',
+    'Nonetheless',
+    'Therefore',
+    'Indeed',
+    'Still',
+    'Yet',
+    'Also',
+    'Even',
+    'Only',
+    'Just',
+    'Both',
+    'Each',
+    'Some',
+    'Many',
+    'Most',
+    'Such',
+    'Same',
+    'Other',
+    'Another',
+    'Their',
+    'What',
+    'Which',
+    'Who',
+    'Whom',
+    'Whose',
+    'With',
+    'From',
+    'Into',
+    'Over',
+    'Under',
+    'About',
+    'Against',
+    'Between',
+    'Among',
+    'Through',
+    'During',
+    'Without',
+    'Within',
+    'Across',
+    'Upon',
+    'Once',
+    'First',
+    'Second',
+    'Third',
+    'Finally',
+    'Overall',
+    'Importantly',
+    'Notably',
+    'A',
+    'An',
+    'For',
+    'Nor',
+    'But',
+    'And',
+    'Or',
+    'If',
+    'As',
+    'By',
+    'On',
+    'In',
+    'At',
+    'To',
+    'Of',
+    'International',
+    'Domestic',
+    'Foreign',
+    'Global',
+    'Regional',
+    'National',
+    'Bilateral',
+    'Multilateral',
+    'States',
+    'State',
+    'Power',
+    'Powers',
+    'Interest',
+    'Interests',
+    'Security',
+    'Dilemma',
+    'Scholars',
+    'Scholar',
+    'English',
+    'School',
+    'Schools',
+    'Liberal',
+    'Liberalism',
+    'Constructivist',
+    'Constructivism',
+    'Realist',
+    'Realism',
+    'Institutional',
+    'Institutionalism',
+    'Institution',
+    'Institutions',
+    'Research',
+    'Studies',
+    'Study',
+    'Recent',
+    'Current',
+    'Existing',
+    'Previous',
+    'Prior',
+    'Earlier',
+    'Later',
+    'Subsequent',
+    'Related',
+    'Relevant',
+    'Major',
+    'Main',
+    'Central',
+    'Core',
+    'Key',
+    'Primary',
+    'Secondary',
+    'General',
+    'Specific',
+    'Particular',
+    'Certain',
+    'Various',
+    'Several',
+    'Numerous',
+    'Different',
+    'Similar',
+    'Common',
+    'Traditional',
+    'Classical',
+    'Modern',
+    'Contemporary',
+    'Critical',
+    'Normative',
+    'Empirical',
+    'Theoretical',
+    'Analytical',
+    'Comparative',
+    'Historical',
+    'Structural',
+    'Systemic',
+    'Domestic',
+    'Behavior',
+    'Behaviour',
+    'Theory',
+    'Theories',
+    'Approach',
+    'Approaches',
+    'Account',
+    'Accounts',
+    'Argument',
+    'Arguments',
+    'Claim',
+    'Claims',
+    'Finding',
+    'Findings',
+    'Evidence',
+    'Analysis',
+    'Debate',
+    'Literature',
+    'Framework',
+    'Mechanism',
+    'Mechanisms',
+    'Process',
+    'Processes',
+    'Outcome',
+    'Outcomes',
+    'Constraint',
+    'Constraints',
+    'Condition',
+    'Conditions',
+    'Factor',
+    'Factors',
+    'Norm',
+    'Norms',
+    'Rule',
+    'Rules',
+    'Order',
+    'System',
+    'Systems',
+    'Alliance',
+    'Alliances',
+    'Conflict',
+    'Conflicts',
+    'Cooperation',
+    'Competition',
+    'Bargaining',
+    'Deterrence',
+    'Hegemony',
+    'Balance',
+    'Polarity',
+    'Anarchy',
+    'Sovereignty',
+    'Legitimacy',
+    'Identity',
+    'Culture',
+    'Perception',
+    'Perceptions',
+    'Strategy',
+    'Strategies',
+    'Policy',
+    'Policies',
+    'Decision',
+    'Decisions',
+    'Leaders',
+    'Leadership',
+    'Actors',
+    'Actor',
+    'Agents',
+    'Agent',
+    'Units',
+    'Level',
+    'Levels',
+    'Layer',
+    'Layers',
+    'Dimension',
+    'Dimensions',
+    'Perspective',
+    'Perspectives',
+    'Puzzle',
+    'Question',
+    'Problem',
+    'Issue',
+    'Issues',
+    'Case',
+    'Cases',
+    'Data',
+    'Method',
+    'Methods',
+    'Design',
+    'Model',
+    'Models',
+    'Hypothesis',
+    'Variable',
+    'Variables',
+    'Result',
+    'Results',
+    'Effect',
+    'Effects',
+    'Impact',
+    'Impacts',
+    'Role',
+    'Roles',
+    'Path',
+    'Paths',
+    'Way',
+    'Ways',
+    'Form',
+    'Forms',
+    'Type',
+    'Types',
+    'Kind',
+    'Kinds',
+    'Part',
+    'Parts',
+    'Section',
+    'Chapter',
+    'Article',
+    'Paper',
+    'Book',
+    'Author',
+    'Authors',
+    'Writer',
+    'Writers',
+    'Reader',
+    'Readers',
+    'Analyst',
+    'Analysts',
+    'Observer',
+    'Observers',
+    'Critic',
+    'Critics',
+    'Advocate',
+    'Advocates',
+    'Opponent',
+    'Opponents',
+    'Proponent',
+    'Proponents',
+  ].map((w) => w.toLowerCase()),
+);
+
+/** 归因动词前的通用学术主语，避免把「本文认为」「既有研究指出」误判为人名。 */
+const GENERIC_ATTRIBUTION_SUBJECTS = new Set([
+  '本文',
+  '本章',
+  '本节',
+  '作者',
+  '笔者',
+  '学者',
+  '有学者',
+  '研究',
+  '文章',
+  '我们',
+  '他们',
+  '她们',
+  '有人',
+  '论者',
+  '学界',
+  '前人',
+  '双方',
+  '各方',
+  '对方',
+  '决策者',
+  '行为体',
+  '国家',
+  '政府',
+  '批评者',
+  '支持者',
+  '反对者',
+  '既有研究',
+  '现有研究',
+  '已有研究',
+  '相关文献',
+  '主流观点',
+  '上述研究',
+  '这些研究',
+  '该项研究',
+  '此项研究',
+  '既有文献',
+  '现有文献',
+  '现实主义',
+  '理想主义',
+  '建构主义',
+  '自由主义',
+  '制度主义',
+  '马克思主义',
+  '新现实主义',
+  '新古典现实主义',
+  '后来者',
+  '研究者',
+  '分析者',
+  '评论者',
+  '西方学者',
+  '国内学者',
+  '国外学者',
+]);
+
+const GENERIC_SUBJECT_TAIL_RE = /(?:主义|理论|学派|范式|路径|机制|逻辑|框架|视角|层次|层面|维度|学者|研究|文献|观点|作者|论者|学界|研究者|分析者|评论者|后来者|者)$/u;
+const GENERIC_SUBJECT_MODIFIER_RE =
+  /^(?:有的|一些|部分|其他|其它|国内|国外|西方|东方|相关|不少|许多|很多|多数|少数|某些|有些|后来的?|既有|现有|已有|上述|这些|那些|有关|主流|传统|古典)/u;
+
+function isEnglishAcademicWord(word: string): boolean {
+  return ENGLISH_SKELETON_STOPWORDS.has(word.toLowerCase());
+}
+
+function latinNameHits(text: string): string[] {
+  const hits: string[] = [];
+  for (const m of text.matchAll(/\b[A-Z][a-z]+(?:\s+[A-Z][a-z]+)+\b/g)) {
+    const parts = m[0].split(/\s+/);
+    if (parts.every((p) => !isEnglishAcademicWord(p))) hits.push(m[0]);
+  }
+  for (const m of text.matchAll(/\b[A-Z][a-z]{2,}\b/g)) {
+    if (!isEnglishAcademicWord(m[0])) hits.push(m[0]);
+  }
+  return hits;
+}
+
+const STRONG_ATTRIBUTION_VERB_RE = /认为|指出|强调|写道|主张|批评|论证|坦言|声称/gu;
+const WEAK_ATTRIBUTION_VERB_RE = /提出|表示/gu;
+const TRAILING_ATTR_VERB_RE = /(?:认为|指出|强调|写道|提出|主张|批评|论证|坦言|表示|声称)$/u;
+const GENERIC_SUBJECT_PREFIX_RE = /^(?:本文|本章|本节|作者|笔者|我们|他们|她们|有人|学界)/u;
+
+function isGenericAcademicSubject(han: string): boolean {
+  if (!han || han.length < 2) return false;
+  return (
+    GENERIC_ATTRIBUTION_SUBJECTS.has(han) ||
+    GENERIC_SUBJECT_TAIL_RE.test(han) ||
+    GENERIC_SUBJECT_PREFIX_RE.test(han) ||
+    GENERIC_SUBJECT_MODIFIER_RE.test(han)
+  );
+}
+
+function lookbehindHanName(text: string, end: number): string | null {
+  const before = text.slice(Math.max(0, end - 8), end);
+  const han = before.match(/[\p{Script=Han}]+$/u)?.[0] ?? '';
+  if (han.length < 2) return null;
+  if (isGenericAcademicSubject(han)) return null;
+  const cand = han.length <= 4 ? han : han.slice(-4);
+  if (isGenericAcademicSubject(cand)) return null;
+  return cand;
+}
+
+function chineseNameHits(text: string): string[] {
+  const hits: string[] = [];
+  for (const m of text.matchAll(/[\p{Script=Han}]{1,8}[·•][\p{Script=Han}]{1,12}/gu)) {
+    hits.push(m[0].replace(TRAILING_ATTR_VERB_RE, ''));
+  }
+  for (const m of text.matchAll(/([\p{Script=Han}]{2,4})(?:教授|先生|女士|博士)/gu)) {
+    const name = lookbehindHanName(text, (m.index ?? 0) + m[1]!.length) ?? m[1]!;
+    if (!isGenericAcademicSubject(name)) hits.push(name);
+  }
+  for (const m of text.matchAll(STRONG_ATTRIBUTION_VERB_RE)) {
+    const name = lookbehindHanName(text, m.index ?? 0);
+    if (name) hits.push(name);
+  }
+  for (const m of text.matchAll(WEAK_ATTRIBUTION_VERB_RE)) {
+    const before = text.slice(Math.max(0, (m.index ?? 0) - 4), m.index ?? 0);
+    const han = before.match(/[\p{Script=Han}]+$/u)?.[0] ?? '';
+    if (han.length >= 2 && han.length <= 3) {
+      const name = lookbehindHanName(text, m.index ?? 0);
+      if (name) hits.push(name);
+    }
+  }
+  for (const m of text.matchAll(/[「『“"]([\p{Script=Han}]{2,4}|[A-Z][A-Za-z]+(?:\s+[A-Z][A-Za-z]+)?)[」』”"]/gu)) {
+    const quoted = m[1]!;
+    if (isGenericAcademicSubject(quoted) || isEnglishAcademicWord(quoted)) continue;
+    hits.push(quoted);
+  }
+  return hits;
+}
+
 /**
- * 检测去事实化骨架中残留的具体事实（年份、缩写、驼峰机构名、百分比/金额、常见国名/人名/书名）。
+ * 检测去事实化骨架中残留的具体事实（年份、缩写、驼峰机构名、百分比/金额、常见国名/人名/书名，
+ * 以及非常见拉丁人名、音译间隔号人名、归因动词前的姓名与带称谓的人名）。
  * 供文法卡 warnings 与跨项目正反例硬校验共用。
  */
 export function detectSkeletonFactLeaks(raw: string): string[] {
@@ -276,6 +716,8 @@ export function detectSkeletonFactLeaks(raw: string): string[] {
   push('百分比或金额', [...withoutPlaceholders.matchAll(/\d+(?:\.\d+)?\s*[%％]|\d+(?:\.\d+)?\s*(?:亿美元|万美元|美元|亿元|万元|人民币)/g)].map((m) => m[0]));
   push('书名篇名', [...withoutPlaceholders.matchAll(/《[^》]+》/g)].map((m) => m[0]));
   push('国名机构或人名', [...withoutPlaceholders.matchAll(COMMON_PROPER_NOUN_RE)].map((m) => m[0]));
+  push('拉丁专名', latinNameHits(withoutPlaceholders));
+  push('音译或归因人名', chineseNameHits(withoutPlaceholders));
   return leaks;
 }
 

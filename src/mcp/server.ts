@@ -109,6 +109,8 @@ import {
   recordStyleAdjudication,
   resolveStylePack,
   reviewStyleRule,
+  styleExemplarForMcpRevision,
+  styleExemplarWithoutRawText,
   styleFeedbackPrompt,
   styleMemoryDigest,
   suggestRewrites,
@@ -166,7 +168,7 @@ import {
 import type { PaperStatus } from '../shared/constants';
 import { GUIDE_STAGES, GUIDES } from './guides';
 
-export const SERVER_VERSION = '0.9.1';
+export const SERVER_VERSION = '0.9.2';
 
 const INSTRUCTIONS = `EssayMaster：管理员兼研究者 Jasmine 的国际关系（中文 CSSCI / 英文 SSCI）论文资料库、深度解构与协同写作引擎。
 【自然语言指令路由】用户（Jasmine）只用简短日常自然语言下达指令（如“开始精读新上传的论文”“精读《某刊》一次10篇”“归纳《世界经济与政治》风格档案”“帮我按《外交评论》风格写一段文献综述”），无需用户输入工具名或流程细节。你必须自动识别意图，并在进入任一环节前主动调用 get_reading_guide(stage) 拉取内部质量标准严格执行：
@@ -2284,14 +2286,24 @@ export function buildServer(ctx: Ctx): McpServer {
             approve: a.approve,
             overwrite_approved: a.overwrite_approved,
             session_id: a.session_id ?? null,
+            user_confirmation: a.user_confirmation,
+            confirmation_source: 'client_relayed',
           },
           { actor: 'user', client: `${actorOf(ctx, a).client}（转录 Jasmine 改写）`, model: null },
         );
         const pairs = await listStyleExemplars(db, { project_id: p.id, limit: 12 });
-        const fresh = pairs.filter((x) => x.after_artifact_id === res.artifact.id);
+        const fresh = pairs.filter((x) => x.after_artifact_id === res.artifact.id).map((x) => styleExemplarForMcpRevision(x));
+        const confirmation = res.artifact.content_json.user_revision_confirmation ?? null;
         return ok(
-          { artifact_id: res.artifact.id, version: res.artifact.version, status: res.artifact.status, warnings: res.artifact.warnings, revision_pairs: fresh },
-          `已登记为 v${res.artifact.version}（${res.artifact.status}），差分出 ${fresh.length} 组改写对。请逐组归纳她改动的病因，能概括为规则的调用 propose_style_rule(origin="user_edit")，并用 curate_style_exemplar 补去事实化骨架。`,
+          {
+            artifact_id: res.artifact.id,
+            version: res.artifact.version,
+            status: res.artifact.status,
+            warnings: res.artifact.warnings,
+            revision_pairs: fresh,
+            confirmation,
+          },
+          `已登记为 v${res.artifact.version}（${res.artifact.status}），差分出 ${fresh.length} 组改写对。确认串由客户端转述，服务器不能证明 Jasmine 说过这句话。请逐组归纳她改动的病因，能概括为规则的调用 propose_style_rule(origin="user_edit")，并用 curate_style_exemplar 补去事实化骨架。`,
         );
       }),
   );
@@ -2318,7 +2330,11 @@ export function buildServer(ctx: Ctx): McpServer {
       },
       annotations: { readOnlyHint: false, destructiveHint: false },
     },
-    async (a) => domainGuard(async () => ok(await curateStyleExemplar(db, actorOf(ctx, a), a, { session_id: a.session_id }))),
+    async (a) =>
+      domainGuard(async () => {
+        const res = await curateStyleExemplar(db, actorOf(ctx, a), a, { session_id: a.session_id });
+        return ok({ exemplar: res.exemplar ? styleExemplarWithoutRawText(res.exemplar as Record<string, unknown>) : null });
+      }),
   );
 
   server.registerTool(
