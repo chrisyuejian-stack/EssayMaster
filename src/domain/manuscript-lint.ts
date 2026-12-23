@@ -999,6 +999,7 @@ export function runDeterministicManuscriptLint(input: RunManuscriptLintInput): M
                 warnings: e.warnings,
                 hints: e.hints,
                 triggered_rule_ids: e.triggered_rule_ids,
+                disclosed_overrides: e.hints.filter((h) => h.includes('已声明豁免')),
               };
             }),
         }

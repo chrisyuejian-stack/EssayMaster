@@ -293,12 +293,18 @@ function StagesTab({
       setReviewErr('改写内容与当前底稿完全相同。');
       return;
     }
+    let overwrite = false;
+    if (approve && art.status === 'approved') {
+      if (!confirm('本节已有「已认可」版本。保存并认可将取代当前认可稿，是否继续？')) return;
+      overwrite = true;
+    }
     setBusy(true);
     try {
       const res = await styleApi.saveSectionRevision(projectId, art.section_key, {
         content_md: draftText,
         base_artifact_id: art.id,
         approve,
+        overwrite_approved: overwrite || undefined,
       });
       const pairs = res.style_learning?.revision_pairs ?? 0;
       const statusLabel = ARTIFACT_STATUS_LABELS[res.artifact.status as keyof typeof ARTIFACT_STATUS_LABELS] ?? res.artifact.status;
@@ -311,7 +317,32 @@ function StagesTab({
       onSelectArtifact(res.artifact.id);
       await onReload();
     } catch (e) {
-      setReviewErr(e instanceof Error ? e.message : String(e));
+      const message = e instanceof Error ? e.message : String(e);
+      if (approve && message.includes('overwrite_approved') && confirm(`${message}\n\n是否确认取代当前已认可版本？`)) {
+        try {
+          const res = await styleApi.saveSectionRevision(projectId, art.section_key, {
+            content_md: draftText,
+            base_artifact_id: art.id,
+            approve,
+            overwrite_approved: true,
+          });
+          const pairs = res.style_learning?.revision_pairs ?? 0;
+          const statusLabel = ARTIFACT_STATUS_LABELS[res.artifact.status as keyof typeof ARTIFACT_STATUS_LABELS] ?? res.artifact.status;
+          setRevisionMsg(
+            `已保存为你署名的 v${res.artifact.version}（${statusLabel}）${
+              pairs > 0 ? `，自动差分提取 ${pairs} 组改写对并升级为范例` : ''
+            }。`,
+          );
+          setEditingDraft(false);
+          onSelectArtifact(res.artifact.id);
+          await onReload();
+          return;
+        } catch (e2) {
+          setReviewErr(e2 instanceof Error ? e2.message : String(e2));
+        }
+      } else {
+        setReviewErr(message);
+      }
     } finally {
       setBusy(false);
     }
@@ -590,8 +621,8 @@ function StagesTab({
 function StyleCheckBlock({ check }: { check: StyleCheckSnapshot }) {
   const warnings = check.warnings ?? [];
   const hints = check.hints ?? [];
-  const overrides = check.overridden_rule_ids ?? [];
-  const clean = warnings.length === 0 && hints.length === 0;
+  const overrides = check.overridden ?? (check.overridden_rule_ids ?? []).map((id) => ({ rule_id: id, reason: null as string | null, statement: id }));
+  const clean = warnings.length === 0 && hints.length === 0 && overrides.length === 0;
   return (
     <div class="case-item small" style={{ marginBottom: '10px', background: '#fafaf7' }}>
       <div class="row between" style={{ marginBottom: '4px' }}>
@@ -616,11 +647,29 @@ function StyleCheckBlock({ check }: { check: StyleCheckSnapshot }) {
           同刊同章节语料基线：{check.baseline}
         </div>
       )}
+      {warnings.length > 0 && (
+        <ul style={{ margin: '4px 0 0 18px', padding: 0 }}>
+          {warnings.map((w, i) => (
+            <li key={`w${i}`}>{w}</li>
+          ))}
+        </ul>
+      )}
       {hints.length > 0 && (
         <ul style={{ margin: '4px 0 0 18px', padding: 0 }}>
           {hints.map((h, i) => (
             <li key={i} class="muted">
               {h}
+            </li>
+          ))}
+        </ul>
+      )}
+      {overrides.length > 0 && (
+        <ul style={{ margin: '4px 0 0 18px', padding: 0 }}>
+          {overrides.map((o, i) => (
+            <li key={`o${i}`} class="muted">
+              已声明豁免 {o.rule_id}
+              {o.statement && o.statement !== o.rule_id ? `（${o.statement}）` : ''}
+              {o.reason ? `：${o.reason}` : ''}
             </li>
           ))}
         </ul>

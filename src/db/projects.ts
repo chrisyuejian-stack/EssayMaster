@@ -481,6 +481,8 @@ export interface SaveArtifactInput {
   overwrite_approved?: boolean;
   /** 用户写入时的状态（默认 approved；后台在线编辑分节稿“仅保存”时为 draft） */
   user_status?: 'draft' | 'approved';
+  /** 句级差分所依据的底稿；缺省取同节上一版本 */
+  base_artifact_id?: string | null;
 }
 
 const TEMPLATE_PHRASES = ['值得注意的是', '总而言之', '综上所述', '不难发现', '众所周知', '毋庸置疑', '在当今世界'];
@@ -720,6 +722,26 @@ async function validateArtifactContent(
       ctx: { journal_id: primaryJid, section_type: secType, language: 'zh', project_id: project.id },
       style_overrides: (content.style_overrides as { rule_id: string; reason: string }[] | undefined) ?? [],
     });
+    const declaredOverrides = (content.style_overrides as { rule_id: string; reason: string }[] | undefined) ?? [];
+    if (declaredOverrides.length) {
+      const firm = styleEval.items.filter((it) => it.overridden_reason && it.suppression_level >= 2);
+      if (firm.length > 1) {
+        throw new DomainValidationError('invalid_override', '不得一次性批量豁免多条抑制等级 2 的行文规则。');
+      }
+      for (const o of declaredOverrides) {
+        const hit = styleEval.items.find((it) => it.rule_id === o.rule_id);
+        if (hit && !hit.overridden_reason) {
+          throw new DomainValidationError(
+            'invalid_override',
+            `style_overrides 未能生效：${o.rule_id} 理由过短/流于形式，或抑制等级 2 的规则须写明更充分的实质理由。`,
+          );
+        }
+        if (!hit) {
+          const rule = await db.prepare('SELECT id FROM style_rules WHERE id = ?').bind(o.rule_id).first();
+          if (!rule) throw new DomainValidationError('invalid_override', `style_overrides 引用了不存在的规则 ${o.rule_id}。`);
+        }
+      }
+    }
     warnings.push(...styleEval.warnings);
     content.style_check = {
       warnings: styleEval.warnings,
@@ -727,6 +749,7 @@ async function validateArtifactContent(
       triggered_rule_ids: styleEval.triggered_rule_ids,
       warned_rule_ids: styleEval.warned_rule_ids,
       overridden_rule_ids: styleEval.overridden_rule_ids,
+      overridden: styleEval.items.filter((it) => it.overridden_reason).map((it) => ({ rule_id: it.rule_id, reason: it.overridden_reason, statement: it.statement })),
       metrics: styleEval.metrics,
       baseline: styleEval.baseline_summary,
       checked_at: nowIso(),
@@ -912,7 +935,13 @@ export async function saveProjectArtifact(db: D1Database, input: SaveArtifactInp
     const mined = await mineRevisionPairs(
       db,
       actor,
-      { project_id: project.id, after_artifact_id: id, section_type: secType, journal_id: project.target_journal_ids[0] ?? null },
+      {
+        project_id: project.id,
+        after_artifact_id: id,
+        before_artifact_id: input.base_artifact_id ?? null,
+        section_type: secType,
+        journal_id: project.target_journal_ids[0] ?? null,
+      },
       { session_id: input.session_id ?? null },
     );
     styleLearning = { revision_pairs: mined.pairs, before_artifact_id: mined.before_artifact_id };
@@ -931,6 +960,8 @@ export interface UserRevisionInput {
   base_artifact_id?: string | null;
   /** 同时认可该版本（后台“保存并认可”或 Jasmine 在对话中明确表态） */
   approve?: boolean;
+  /** 取代当前已认可版本时须显式授权 */
+  overwrite_approved?: boolean;
   session_id?: string | null;
 }
 
@@ -971,7 +1002,8 @@ export async function saveUserSectionRevision(db: D1Database, input: UserRevisio
       content_json: json,
       session_id: input.session_id ?? null,
       user_status: input.approve ? 'approved' : 'draft',
-      overwrite_approved: Boolean(input.approve),
+      overwrite_approved: Boolean(input.overwrite_approved),
+      base_artifact_id: base.id,
     },
     userActor,
   );

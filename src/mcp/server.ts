@@ -166,7 +166,7 @@ import {
 import type { PaperStatus } from '../shared/constants';
 import { GUIDE_STAGES, GUIDES } from './guides';
 
-export const SERVER_VERSION = '0.9.0';
+export const SERVER_VERSION = '0.9.1';
 
 const INSTRUCTIONS = `EssayMaster：管理员兼研究者 Jasmine 的国际关系（中文 CSSCI / 英文 SSCI）论文资料库、深度解构与协同写作引擎。
 【自然语言指令路由】用户（Jasmine）只用简短日常自然语言下达指令（如“开始精读新上传的论文”“精读《某刊》一次10篇”“归纳《世界经济与政治》风格档案”“帮我按《外交评论》风格写一段文献综述”），无需用户输入工具名或流程细节。你必须自动识别意图，并在进入任一环节前主动调用 get_reading_guide(stage) 拉取内部质量标准严格执行：
@@ -2041,7 +2041,7 @@ export function buildServer(ctx: Ctx): McpServer {
   const detectorSchema = z
     .union([
       z.object({ type: z.literal('builtin'), id: z.enum(BUILTIN_DETECTOR_IDS), params: z.record(z.string(), z.unknown()).optional() }),
-      z.object({ type: z.literal('regex'), pattern: z.string().min(1).max(400), flags: z.string().max(4).optional(), label: z.string().max(60).optional() }),
+      z.object({ type: z.literal('regex'), pattern: z.string().min(1).max(200), flags: z.string().max(4).regex(/^[imsu]*$/).optional(), label: z.string().max(60).optional() }),
     ])
     .describe(
       '可选检测器：内置 {type:"builtin", id} —— cliche_phrases / shouxian_qici / numbered_enumeration / repeated_paragraph_opener / meta_narration（本文将/旨在/本研究等施工步骤句）/ abstract_parallel（抽象名词三项以上并列）/ dense_enumeration（顿号三项以上并列）/ method_paragraph_in_intro（引言交代方法、资料与时段）；或正则 {type:"regex", pattern}',
@@ -2263,18 +2263,28 @@ export function buildServer(ctx: Ctx): McpServer {
         content_md: z.string().min(20).max(120000).describe('她改写后的完整本节正文（[[E..]] 标记须保留）'),
         base_artifact_id: z.string().trim().max(64).optional(),
         approve: z.boolean().default(false),
-        user_confirmation: z.string().trim().max(2000).optional().describe('approve=true 时必填她的原话'),
+        overwrite_approved: z.boolean().default(false).describe('本节已有认可版本且 approve=true 时，须 Jasmine 明确授权取代旧版'),
+        user_confirmation: z.string().trim().max(2000).optional().describe('登记亲手改写须附她的原话；approve=true 时必填'),
         ...writeMeta,
       },
       annotations: { readOnlyHint: false, destructiveHint: false },
     },
     async (a) =>
       domainGuard(async () => {
+        if (!a.user_confirmation?.trim()) return fail('登记 Jasmine 亲手改写须附她的原话（user_confirmation），不得由 AI 自行伪造 user 署名。');
         if (a.approve && !a.user_confirmation) return fail('approve=true 时须附 Jasmine 的原话（user_confirmation）。');
         const p = await resolveProject(a.project_id);
         const res = await saveUserSectionRevision(
           db,
-          { project_id: p.id, section_key: a.section_key, content_md: a.content_md, base_artifact_id: a.base_artifact_id ?? null, approve: a.approve, session_id: a.session_id ?? null },
+          {
+            project_id: p.id,
+            section_key: a.section_key,
+            content_md: a.content_md,
+            base_artifact_id: a.base_artifact_id ?? null,
+            approve: a.approve,
+            overwrite_approved: a.overwrite_approved,
+            session_id: a.session_id ?? null,
+          },
           { actor: 'user', client: `${actorOf(ctx, a).client}（转录 Jasmine 改写）`, model: null },
         );
         const pairs = await listStyleExemplars(db, { project_id: p.id, limit: 12 });

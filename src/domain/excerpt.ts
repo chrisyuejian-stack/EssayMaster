@@ -254,6 +254,31 @@ const GENERIC_CASE_WORDS = new Set([
 const COMMON_PROPER_NOUN_RE =
   /(?:美国|中国|俄罗斯|苏联|日本|德国|英国|法国|印度|朝鲜|韩国|越南|菲律宾|印度尼西亚|印尼|马来西亚|新加坡|泰国|缅甸|澳大利亚|加拿大|巴西|伊朗|以色列|沙特|土耳其|乌克兰|欧盟|东盟|北约|联合国|世贸组织|世界银行|国际货币基金组织|亚投行|一带一路|门罗主义|冷战|二战|一战|特朗普|拜登|奥巴马|普京)(?![^\[]*\])/g;
 
+/**
+ * 检测去事实化骨架中残留的具体事实（年份、缩写、驼峰机构名、百分比/金额、常见国名/人名/书名）。
+ * 供文法卡 warnings 与跨项目正反例硬校验共用。
+ */
+export function detectSkeletonFactLeaks(raw: string): string[] {
+  const withoutPlaceholders = raw
+    .replace(/\[[^\[\]\n]{1,40}\]/g, '')
+    .replace(/【[^【】\n]{1,40}】/g, '')
+    .replace(/［[^［］\n]{1,40}］/g, '')
+    .replace(/……/g, '');
+  const leaks: string[] = [];
+  const push = (label: string, hits: string[]) => {
+    const uniq = [...new Set(hits.map((h) => h.trim()).filter(Boolean))];
+    if (uniq.length) leaks.push(`${label}（${uniq.slice(0, 4).join('、')}）`);
+  };
+  push('具体年份', [...withoutPlaceholders.matchAll(/(?:18|19|20)\d{2}\s*(?:年|年代)?/g)].map((m) => m[0]));
+  push('中文年份', [...withoutPlaceholders.matchAll(/[〇零一二三四五六七八九十]{2,4}年/g)].map((m) => m[0]));
+  push('机构缩写', [...withoutPlaceholders.matchAll(/[A-Z]{2,}/g)].map((m) => m[0]));
+  push('驼峰专名', [...withoutPlaceholders.matchAll(/[A-Z][a-z]+[A-Z][A-Za-z]*/g)].map((m) => m[0]));
+  push('百分比或金额', [...withoutPlaceholders.matchAll(/\d+(?:\.\d+)?\s*[%％]|\d+(?:\.\d+)?\s*(?:亿美元|万美元|美元|亿元|万元|人民币)/g)].map((m) => m[0]));
+  push('书名篇名', [...withoutPlaceholders.matchAll(/《[^》]+》/g)].map((m) => m[0]));
+  push('国名机构或人名', [...withoutPlaceholders.matchAll(COMMON_PROPER_NOUN_RE)].map((m) => m[0]));
+  return leaks;
+}
+
 function extractCaseProperTerms(empiricalCases: string[]): string[] {
   const out = new Set<string>();
   for (const raw of empiricalCases) {
