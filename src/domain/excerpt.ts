@@ -56,6 +56,7 @@ export function verifyExcerptOnPages(
   }
 
   const normExcerpt = normalizeForExcerptMatch(excerpt);
+  const normCleanedExcerpt = normalizeForExcerptMatch(cleanExcerptText(excerpt));
   const hasCjk = /\p{Script=Han}/u.test(normExcerpt);
   const minLen = hasCjk ? 8 : 20;
   if (normExcerpt.length < minLen) {
@@ -66,20 +67,26 @@ export function verifyExcerptOnPages(
     };
   }
 
-  const byPage = new Map<number, { body: string; fn: string }>();
+  const byPage = new Map<number, { body: string; fn: string; cleanBody: string; cleanFn: string }>();
   for (const p of pages) {
     byPage.set(p.pdf_page, {
       body: normalizeForExcerptMatch(p.body_text ?? ''),
       fn: normalizeForExcerptMatch(p.footnote_text ?? ''),
+      cleanBody: normalizeForExcerptMatch(cleanExcerptText(p.body_text ?? '')),
+      cleanFn: normalizeForExcerptMatch(cleanExcerptText(p.footnote_text ?? '')),
     });
   }
+
+  const matchesHay = (hay: string, cleanHay: string): boolean =>
+    hay.includes(normExcerpt) ||
+    (normCleanedExcerpt.length >= minLen && (hay.includes(normCleanedExcerpt) || cleanHay.includes(normCleanedExcerpt)));
 
   const checkSingle = (n: number): 'body' | 'footnote' | null => {
     const pg = byPage.get(n);
     if (!pg) return null;
-    if (pg.body.includes(normExcerpt)) return 'body';
-    if (pg.fn.includes(normExcerpt)) return 'footnote';
-    if ((pg.body + pg.fn).includes(normExcerpt)) return 'body';
+    if (matchesHay(pg.body, pg.cleanBody)) return 'body';
+    if (matchesHay(pg.fn, pg.cleanFn)) return 'footnote';
+    if (matchesHay(pg.body + pg.fn, pg.cleanBody + pg.cleanFn)) return 'body';
     return null;
   };
 
@@ -328,4 +335,41 @@ export function validateSkeleton(rawSkeleton: string, empiricalCases: string[] =
     placeholders,
     warnings,
   };
+}
+
+/**
+ * 清理摘录原句中因 PDF 跨页/换行混入的孤立页码行与中文断行换行符。
+ */
+export function cleanExcerptText(raw: string): string {
+  return raw
+    .trim()
+    .replace(/\r\n?/g, '\n')
+    .replace(/([^\n])\n\s*[·—\-|]?\s*\d{1,4}\s*[·—\-|]?\s*\n([^\n])/g, '$1$2')
+    .replace(/([\p{Script=Han}，。；：？！、“”‘’（）《》])\s*\n+\s*([\p{Script=Han}，。；：？！、“”‘’（）《》])/gu, '$1$2')
+    .replace(/\s*\n+\s*/g, ' ')
+    .trim();
+}
+
+/**
+ * 规范化关联词搭配 connectors：
+ * 若客户端误将含 [语义占位符] 的句法骨架整句放入 connectors，自动将占位符折叠为“……”，保持纯句式连接框架。
+ */
+export function normalizeConnectors(rawConnectors: string[] | undefined): string[] {
+  if (!rawConnectors || rawConnectors.length === 0) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of rawConnectors) {
+    const cleaned = item
+      .trim()
+      .replace(/\[[^\[\]\n]{1,40}\]|【[^【】\n]{1,40}】|［[^［］\n]{1,40}］/g, '……')
+      .replace(/(?:……[\s、，/／]*){2,}/g, '……')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!cleaned || cleaned === '……' || cleaned === '……。') continue;
+    if (!seen.has(cleaned)) {
+      seen.add(cleaned);
+      out.push(cleaned);
+    }
+  }
+  return out;
 }

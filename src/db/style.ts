@@ -1,4 +1,11 @@
-import { normalizeForExcerptMatch, validateSkeleton, verifyExcerptOnPages, type PageExcerptSource } from '../domain/excerpt';
+import {
+  cleanExcerptText,
+  normalizeConnectors,
+  normalizeForExcerptMatch,
+  validateSkeleton,
+  verifyExcerptOnPages,
+  type PageExcerptSource,
+} from '../domain/excerpt';
 import type { Actor } from '../env';
 import { newId, nowIso, parseJson } from '../lib/util';
 import type { StyleCardPayload } from '../schemas';
@@ -288,6 +295,8 @@ export async function saveStyleCardsBatch(
       const id = existing?.id ?? newId('sc');
       const matchedPage = excerptCheck.matched_pdf_page;
       const lang = card.language ?? paper.language ?? 'zh';
+      const cleanedExcerpt = cleanExcerptText(card.original_excerpt);
+      const cleanedConnectors = normalizeConnectors(card.connectors);
       // 若存在专有名词残留警告，强制保持 draft 以便用户人工核对（除非用户本人在后台保存）
       const review: ReviewStatus = actor.actor === 'user' ? 'approved' : 'draft';
 
@@ -308,9 +317,9 @@ export async function saveStyleCardsBatch(
               card.section_type,
               moveTerm?.id ?? null,
               skelCheck.normalized_skeleton,
-              card.original_excerpt.trim(),
+              cleanedExcerpt,
               matchedPage,
-              JSON.stringify(card.connectors ?? []),
+              JSON.stringify(cleanedConnectors),
               card.usage_notes ?? null,
               actor.actor,
               actor.client,
@@ -340,9 +349,9 @@ export async function saveStyleCardsBatch(
               card.section_type,
               moveTerm?.id ?? null,
               skelCheck.normalized_skeleton,
-              card.original_excerpt.trim(),
+              cleanedExcerpt,
               matchedPage,
-              JSON.stringify(card.connectors ?? []),
+              JSON.stringify(cleanedConnectors),
               card.usage_notes ?? null,
               actor.actor,
               actor.client,
@@ -354,7 +363,7 @@ export async function saveStyleCardsBatch(
               review === 'approved' ? now : null,
             ),
         );
-        existingByExcerpt.set(normalizeForExcerptMatch(card.original_excerpt), id);
+        existingByExcerpt.set(normalizeForExcerptMatch(cleanedExcerpt), id);
       }
 
       savedCount++;

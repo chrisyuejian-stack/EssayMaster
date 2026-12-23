@@ -14,7 +14,7 @@ export class DomainValidationError extends Error {
   }
 }
 
-/** 解析并校验受控词表引用（必须属于指定 facet 且状态为 active）。 */
+/** 解析并校验受控词表引用（必须属于指定 facet 且状态非 deprecated；active 与 proposed 均可直接绑定）。 */
 export async function resolveActiveFacetTerm(
   db: D1Database,
   facet: Facet,
@@ -33,14 +33,14 @@ export async function resolveActiveFacetTerm(
     if (!term) {
       throw new DomainValidationError(
         'term_not_found',
-        `词表（facet=${facet}）中不存在“${termName.trim()}”。请先调用 get_taxonomy 查看现用词条，或调用 propose_term 提议新词条并请用户审核启用。`,
+        `词表（facet=${facet}）中不存在“${termName.trim()}”。请先调用 get_taxonomy 查看现用与待审词条，或调用 propose_term 创建候选词条后立即绑定（严禁因词表暂缺而留空）。`,
       );
     }
   }
 
   if (!term) {
     if (opts.required) {
-      throw new DomainValidationError('term_required', `必须指定有效的 ${facet} 词条（active 状态）。`);
+      throw new DomainValidationError('term_required', `必须指定有效的 ${facet} 词条（active 或 proposed 状态）。`);
     }
     return null;
   }
@@ -48,10 +48,10 @@ export async function resolveActiveFacetTerm(
   if (term.facet !== facet) {
     throw new DomainValidationError('term_wrong_facet', `词条“${term.name}”（${term.id}）属于 ${term.facet}，而非 ${facet}。`);
   }
-  if (term.status !== 'active') {
+  if (term.status === 'deprecated') {
     throw new DomainValidationError(
-      'term_not_active',
-      `词条“${term.name}”当前状态为 ${term.status}，尚不可直接引用；请提示用户在后台「词表」页审核启用后再写入。`,
+      'term_deprecated',
+      `词条“${term.name}”已停用（deprecated），不可直接引用；请改用有效词条。`,
     );
   }
   return term;

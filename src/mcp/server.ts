@@ -111,21 +111,23 @@ import {
 import type { PaperStatus } from '../shared/constants';
 import { GUIDE_STAGES, GUIDES } from './guides';
 
-export const SERVER_VERSION = '0.6.0';
+export const SERVER_VERSION = '0.7.0';
 
 const INSTRUCTIONS = `EssayMaster：管理员兼研究者 Jasmine 的国际关系（中文 CSSCI / 英文 SSCI）论文资料库、深度解构与协同写作引擎。
-【自然语言指令路由】用户（Jasmine）只会用简短日常自然语言下达指令（如“开始精读新上传的论文”“归纳《世界经济与政治》风格档案”“对比《世界经济与政治》和《外交评论》”“帮我按《外交评论》风格写一段文献综述”“核查这段引文页码”），无需用户输入工具名或流程细节。你必须自动识别意图，并在进入任一环节前主动调用 get_reading_guide(stage) 拉取内部规范执行：
-- 首次开始工作 / 盘点待处理论文 / “开始精读新上传的论文” → 先调 get_reading_guide("overview")，再调 start_session（复述上次 open_questions）与 corpus_overview / list_papers；
-- 阶段 1 分拣 → 必先调 get_reading_guide("triage")，分批 read_paper_pages（每次 ≤${MAX_PAGES_PER_READ} 页，含页下注），征询确认后 save_triage + tag_paper；
-- 阶段 2 理论与因果机制 → 必先调 get_reading_guide("theory")，定稿写入 save_theory_model 前必须先向用户展示 X→M→Y 因果链与竞争性解释排他逻辑征得同意；
-- 阶段 3 去事实化文法卡片 → 必先调 get_reading_guide("style")，跨模块精选 12–20 张卡片（original_excerpt 须与原文连续逐字一致，abstract_skeleton 须剥离专名/年份并使用 [语义占位符]），调用 save_style_cards 并修正任何失败或 warnings 项；
-- 阶段 4 期刊风格归纳与跨刊对比 → 必先调 get_reading_guide("journal_profile")，配合 get_journal_profile / compare_journals，先向用户展示草稿征得同意后再调 update_journal_profile；
-- 阶段 5 协同写作与去 AI 润色 → 必先调 get_reading_guide("writing")，组合 query_theory_matrix + get_journal_profile + fetch_style_cards（只学句法骨架、严禁照搬原句史实）+ verify_citation（逐处核查原文与印刷页码并生成合规页下注）；
+【自然语言指令路由】用户（Jasmine）只用简短日常自然语言下达指令（如“开始精读新上传的论文”“精读《某刊》一次10篇”“归纳《世界经济与政治》风格档案”“帮我按《外交评论》风格写一段文献综述”），无需用户输入工具名或流程细节。你必须自动识别意图，并在进入任一环节前主动调用 get_reading_guide(stage) 拉取内部质量标准严格执行：
+- 首次开始工作 / 盘点待处理论文 / “开始精读……” → 先调 get_reading_guide("overview")，再调 start_session（复述上次 open_questions）与 corpus_overview / list_papers；
+- 【精读直连入库与四件套质量标准】精读单篇或批量论文时默认流线化直连入库（无需逐篇停顿等用户确认，除非期刊无法识别、PDF 严重乱码或未经授权需覆盖 approved 记录）。每篇完整精读必须交付以下“四件套”：
+  1. 阶段 1 分拣与全维度标签 → 调 get_reading_guide("triage")，分批 read_paper_pages（每次 ≤${MAX_PAGES_PER_READ} 页，含页下注），复核初筛草稿偏差与页码 offset 后 save_triage + tag_paper（标签须配齐 subfield + methodology + topic，以及适用时的 paradigm 与 region；词表暂缺时立即调 propose_term 创建后当场绑定，严禁因词条处于 proposed 待审状态而留空！）；
+  2. 阶段 2 理论与因果机制 → 调 get_reading_guide("theory")，保存高保真对称结构的 save_theory_model（有理论流派依托或对话时必须绑定 active 或 proposed 的 paradigm，严禁因待审留空；competing_explanations 尽量补全代表学者；scope_conditions 统一拆分为【作者明示边界】与【识别与证据边界】两层）；
+  3. 阶段 3 高迁移度去事实化文法卡片 → 调 get_reading_guide("style")，跨模块（含 footnote_debate 页下注商榷/界定卡）精选 12–20 张卡片调 save_style_cards（original_excerpt 须连续逐字匹配，abstract_skeleton 忠实保留期刊句法结构且零专名/年份残留，connectors 必须独立提炼“……”纯关联词骨架、严禁原样复制 abstract_skeleton，usage_notes 聚焦写作修辞场景与审稿防御）；
+  4. 阶段 4 法医级深度审读长笔记（必交！）→ 每篇精读收尾必须调用 add_note(target_type="paper", author="ai", kind="insight") 写入一篇 1200–2000 字结构化审读报告，固定涵盖：① 核心理论增量与初筛复核、② 概念操作化与编码独立性审计、③ 案例时序/计量识别对账、④ 可转化为新选题的理论靶点、⑤ 一手源与引证安全待核清单；
+- 期刊风格归纳与跨刊对比 → 必先调 get_reading_guide("journal_profile")，配合 get_journal_profile / compare_journals，先向用户展示六维草稿征得同意后再调 update_journal_profile；
+- 协同写作与去 AI 润色 → 必先调 get_reading_guide("writing")，组合 query_theory_matrix + get_journal_profile + fetch_style_cards（只学句法骨架、严禁照搬原句史实）+ verify_citation（逐处核查原文与印刷页码并生成合规页下注）；
 - 论文产线 S0–S4（“我想写一篇关于……投《某刊》”“帮我想几个选题”）→ 必先调 get_reading_guide("project")，create_writing_project 生成立项卡 → 确认后 get_reading_guide("project_topic") + build_topic_landscape → 候选选题逐个 check_topic_novelty → save_project_artifact(topic_candidates)，由 Jasmine 选题；之后 get_reading_guide("project_argument") 搭论证框架、get_reading_guide("project_outline") 出期刊化结构；
 - 论文产线 S5–S6（“准备证据台账 / 看看缺什么材料”“这节我补一份材料”“开始写第一节 / 写《……》这一节”）→ 必先调 get_reading_guide("project_drafting")；先用 verify_citation + add_evidence 建立证据台账（库内缺口以 status="needs_user" 登记请 Jasmine 补充，她补材料后用 add_evidence / update_evidence 入账），再逐节调 get_section_brief(section_key) 起草（正文每处引注必须挂 [[E..]] 编号，只学句法骨架不抄原句）→ save_project_artifact(kind="section_draft", section_key=...) → 展示给 Jasmine 审读；
-- 论文产线 S7–S8（“统稿检查一下 / 模拟审稿”“把摘要和关键词补上”“导出成稿 / 出 Word”）→ 必先调 get_reading_guide("project_review")；先调 lint_manuscript 做全稿体检并修复任何硬性阻断 blocker，配合 update_project_metadata 补齐中英文标题/摘要/关键词/作者/基金注，再以主投期刊匿名外审视角生成 save_project_artifact(kind="review_report") 向 Jasmine 汇报；经她明确确认后调 assemble_manuscript 拼装全文并生成 Markdown (.md) 与带原生页下注的 Word (.docx) 成稿快照供后台下载。严格门禁：每阶段及每一节均须经 Jasmine 明确认可（review_project_artifact，附她原话）才能推进；
+- 论文产线 S7–S8（“统稿检查一下 / 模拟审稿”“把摘要和关键词补上”“导出成稿 / 出 Word”）→ 必先调 get_reading_guide("project_review")；先调 lint_manuscript 做全稿体检并修复任何硬性阻断 blocker，配合 update_project_metadata 补齐中英文标题/摘要/关键词/作者/基金注，再以主投期刊匿名外审视角生成 save_project_artifact(kind="review_report") 向 Jasmine 汇报；经她明确确认后调 assemble_manuscript 拼装全文并生成 Markdown (.md) 与带原生页下注的 Word (.docx) 成稿快照供后台下载。严格门禁：产线每阶段及每一节均须经 Jasmine 明确认可（review_project_artifact，附她原话）才能推进；
 - “继续写那篇……” → list_writing_projects 定位 → get_project_state，按 next_step 接续；Jasmine 粘贴 CNKI 导出题录 → import_external_radar（只作雷达，不入正式文库）；
-- 随时用 add_note(author="user") 原话记录 Jasmine 的学术判断与偏好（项目相关的传 project_id）；所有写入均填真实 client、model 与 session_id；绝不擅自覆盖 approved 内容；收工时调用 end_session。`;
+- 随时用 add_note(author="user") 原话记录 Jasmine 的学术判断与偏好（项目相关的传 project_id）；所有写入均填真实 client、model 与 session_id；未经授权绝不覆盖 approved 内容；收工时调用 end_session。`;
 
 interface Ctx {
   env: Env;
@@ -202,10 +204,10 @@ async function listNotesForPaperBundle(db: D1Database, paperId: string): Promise
 
 const NEXT_STEP: Record<PaperStatus, string> = {
   uploaded: '文本尚未入库，需用户在 Web 后台重新上传或提取文本。',
-  text_ready: '下一步：分拣。调用 get_reading_guide("triage") 阅读规范后进行分拣。',
-  triaged: '下一步：理论与因果机制解构。调用 get_reading_guide("theory")，精读后向用户展示因果链与竞争性解释并调用 save_theory_model。',
-  theory_done: '下一步：去事实化学术文法与修辞卡片抽取。调用 get_reading_guide("style")，跨模块精选 12–20 张卡片调用 save_style_cards。',
-  style_done: '分拣、理论模型与文法卡片均已入库（含草稿项），等待用户在 Web 后台审核认可。',
+  text_ready: '下一步：分拣与全维打标。调用 get_reading_guide("triage") 复核题录/偏移并调用 save_triage + tag_paper（缺词条时即提即用 propose_term，勿留空）。',
+  triaged: '下一步：理论与因果机制解构。调用 get_reading_guide("theory")，精读后直接调用 save_theory_model（绑定 paradigm 与双层 scope_conditions）并补齐多维标签。',
+  theory_done: '下一步：去事实化文法卡片与深度审读长笔记。调用 get_reading_guide("style") 抽取 12–20 张卡片调用 save_style_cards，并在 paper 层写入 1200–2000 字五模块深度审读笔记（add_note）。',
+  style_done: '分拣、理论模型与文法卡片均已入库（请确认 paper 层已留存 1200–2000 字深度审读笔记），可在 Web 后台抽检审核。',
   reviewed: '已全部审核完成。',
 };
 
@@ -536,10 +538,11 @@ export function buildServer(ctx: Ctx): McpServer {
     'get_taxonomy',
     {
       title: '受控词表',
-      description: '返回受控词表（子领域、理论流派、研究方法、修辞动作、区域国别、议题），含别名与使用次数。引用或打标签只能使用 active 词条。',
+      description:
+        '返回受控词表（子领域、理论流派、研究方法、修辞动作、区域国别、议题），默认同时包含 active（已启用）与 proposed（待批准）词条、别名及使用次数。active 与 proposed 词条均可直接用于打标签（tag_paper）与绑定理论流派（save_theory_model），仅 deprecated 词条不可用。',
       inputSchema: {
         facet: z.enum(FACETS).optional(),
-        include_proposed: z.boolean().default(false).describe('是否包含待用户批准的提议词条'),
+        include_proposed: z.boolean().default(true).describe('是否包含待批准的提议词条（默认 true，请优先复用已有待审词条）'),
       },
       annotations: { readOnlyHint: true },
     },
@@ -567,12 +570,13 @@ export function buildServer(ctx: Ctx): McpServer {
   server.registerTool(
     'propose_term',
     {
-      title: '提议新词条',
-      description: '向受控词表提议新词条（状态为 proposed，须用户在后台批准后才能用于打标签或引用）。提议前务必先征得用户同意。',
+      title: '提议新词条（即提即用）',
+      description:
+        '向受控词表新增具有跨文献复用价值的候选词条（状态为 proposed）。创建后无需等待人工审批，可立即用于 tag_paper 与 save_theory_model，严禁因词表暂缺或处于 proposed 状态而将理论流派（paradigm）或标签留空。',
       inputSchema: {
         facet: z.enum(FACETS),
         name: z.string().trim().min(1).max(60),
-        description: z.string().trim().min(1).max(2000).describe('一句话定义'),
+        description: z.string().trim().min(1).max(2000).describe('一句话学术定义'),
         aliases: z.array(z.string().trim().min(1).max(60)).max(20).optional(),
         reason: z.string().trim().max(2000).optional().describe('为何需要该词条（例如哪篇论文用到）'),
         ...writeMeta,
@@ -581,7 +585,14 @@ export function buildServer(ctx: Ctx): McpServer {
     },
     async (a) => {
       const existing = await findTerm(db, a.facet, a.name);
-      if (existing) return ok({ existing }, `词表中已有该词条（状态：${existing.status}），无需重复提议。`);
+      if (existing) {
+        return ok(
+          { existing },
+          existing.status === 'deprecated'
+            ? `词表中同名词条已停用（deprecated），请改用其他有效词条。`
+            : `词表中已有该词条（状态：${existing.status}），可直接用于 tag_paper 或 save_theory_model。`,
+        );
+      }
       const actor = actorOf(ctx, a);
       const id = await createTerm(
         db,
@@ -592,7 +603,7 @@ export function buildServer(ctx: Ctx): McpServer {
       if (a.reason) {
         await addNote(db, { target_type: 'term', target_id: id, author: 'ai', kind: 'opinion', content: a.reason, session_id: a.session_id }, actor);
       }
-      return ok({ id, status: 'proposed' }, '已提交提议，等待用户在 Web 后台「词表」页批准。');
+      return ok({ id, status: 'proposed' }, '已创建候选词条（proposed），现在可立即用于 tag_paper 或 save_theory_model。');
     },
   );
 
@@ -603,7 +614,7 @@ export function buildServer(ctx: Ctx): McpServer {
     {
       title: '保存分拣结果',
       description:
-        '写入或更新一篇论文的分拣结果：题录修正、期刊归属、页码 offset、研究问题、核心论点、研究设计、贡献、局限、章节大纲。只传需要写入的字段（未传字段保持原值）。成功后状态推进到 triaged。写入前必须已向用户展示并征询。',
+        '写入或更新一篇论文的分拣结果：题录修正、期刊归属、页码 offset、研究问题、核心论点、研究设计、贡献、局限、章节大纲。只传需要写入的字段（未传字段保持原值）。成功后状态推进到 triaged。默认直连入库为草稿（仅当期刊名无法匹配或需覆盖 approved 记录时须请示用户）。',
       inputSchema: {
         paper_id: z.string().max(64),
         journal_name: z.string().max(200).optional().describe('期刊中文名或英文名；必须匹配已登记期刊'),
@@ -697,7 +708,7 @@ export function buildServer(ctx: Ctx): McpServer {
     {
       title: '保存理论与因果机制模型',
       description:
-        '新建或更新（传 id 时更新）论文的理论与因果机制模型（X → M1 → M2 → Y、适用边界条件、竞争性解释排他逻辑与经验案例）。写入前必须先调用 get_reading_guide("theory") 并向用户展示因果链与竞争性解释摘要征得同意。成功后状态推进到 theory_done。',
+        '新建或更新（传 id 时更新）论文的理论与因果机制模型（X → M1 → M2 → Y、双层适用边界条件【作者明示边界】+【识别与证据边界】、竞争性解释排他逻辑与经验案例）。写入前须已调用 get_reading_guide("theory")；若论文有理论流派依托或对话，必须绑定 active 或 proposed 的 paradigm（缺词条时先调 propose_term 即提即用，严禁因待审留空）。默认直连入库，成功后状态推进到 theory_done。',
       inputSchema: {
         paper_id: z.string().max(64),
         id: z.string().max(64).optional().describe('更新既有模型时传入其 ID；新建模型时省略'),
@@ -746,7 +757,7 @@ export function buildServer(ctx: Ctx): McpServer {
             paper_status: curStatus,
             theory_model: res.model,
           },
-          `已${res.created ? '创建' : '更新'}理论模型（草稿，待用户审核）。下一步可调用 get_reading_guide("style") 抽取去事实化文法卡片。`,
+          `已${res.created ? '创建' : '更新'}理论模型（草稿）。下一步请调用 get_reading_guide("style") 抽取去事实化文法卡片，并在 paper 层补齐 1200–2000 字五模块深度审读笔记。`,
         );
       } catch (e) {
         if (e instanceof DomainValidationError) return fail(e.message, { code: e.code });
@@ -783,7 +794,7 @@ export function buildServer(ctx: Ctx): McpServer {
     {
       title: '批量保存去事实化文法与修辞卡片',
       description:
-        '批量校验并保存（1..30 张）去事实化学术文法与修辞卡片。服务端会对每张卡片逐条执行：① original_excerpt 在 excerpt_pdf_page（或相邻页）正文/页下注中连续逐字匹配（禁止用省略号删节中间词句）；② abstract_skeleton 至少含一个 [语义占位符] 且检查是否残留案例专有名词；③ rhetorical_move 须为 active 词条。校验通过的卡片直接入库，失败项在 results 中逐条返回原因（含正确页码或目标页邻近片段提示）以便修正重提。≥1 张入库后论文状态推进到 style_done。',
+        '批量校验并保存（1..30 张）去事实化学术文法与修辞卡片。服务端逐条执行：① original_excerpt 在 excerpt_pdf_page（或相邻页）正文/页下注中连续逐字匹配（禁止用省略号删节中间词句）；② abstract_skeleton 忠实保留原句句法骨架、至少含一个 [语义占位符] 且检查专名/年份残留；③ connectors 须独立提炼“……”句式连接词（服务端会自动将误混入的 [占位符] 规范化为“……”）；④ rhetorical_move 须为 active 或 proposed 词条。≥1 张入库后论文状态推进到 style_done，随后务必在 paper 层调用 add_note 写入 1200–2000 字五模块深度审读笔记。',
       inputSchema: {
         paper_id: z.string().max(64),
         cards: z.array(styleCardPayloadSchema).min(1).max(30),
@@ -819,7 +830,7 @@ export function buildServer(ctx: Ctx): McpServer {
             ...batchRes,
           });
         }
-        const notes: string[] = [`成功保存 ${batchRes.saved_count} 张文法卡片（草稿，待用户审核）。`];
+        const notes: string[] = [`成功保存 ${batchRes.saved_count} 张文法卡片（草稿）。请确保已在 paper 层调用 add_note(target_type="paper", kind="insight") 写入本篇 1200–2000 字五模块深度审读笔记。`];
         if (batchRes.failed_count > 0) {
           notes.push(`另有 ${batchRes.failed_count} 张未通过校验（见 results 中 ok=false 的条目），请参照提示核对原文或补全占位符后补交。`);
         }
@@ -860,9 +871,9 @@ export function buildServer(ctx: Ctx): McpServer {
   server.registerTool(
     'tag_paper',
     {
-      title: '打标签',
+      title: '打标签（支持 active 与 proposed 词条）',
       description:
-        '为论文添加受控标签（只能使用 active 词条；可用名称或别名）。词表中没有的标签会被列出，请先征询用户再用 propose_term 提议。',
+        '为论文添加多维受控标签（active 与 proposed 词条均可直接使用，可用名称或别名；推荐配齐 subfield + methodology + topic，及适用时的 paradigm 与 region）。词表中不存在的词条请先调 propose_term 创建后立即打标，严禁因词表暂缺而漏打标签。',
       inputSchema: {
         paper_id: z.string().max(64),
         tags: z
@@ -879,8 +890,8 @@ export function buildServer(ctx: Ctx): McpServer {
       const problems: { facet: string; name: string; reason: string }[] = [];
       for (const t of a.tags) {
         const term = await findTerm(db, t.facet, t.name);
-        if (!term) problems.push({ ...t, reason: '词表中不存在' });
-        else if (term.status !== 'active') problems.push({ ...t, reason: `词条状态为 ${term.status}，尚不可用` });
+        if (!term) problems.push({ ...t, reason: '词表中不存在（请调用 propose_term 创建后立即打标）' });
+        else if (term.status === 'deprecated') problems.push({ ...t, reason: '词条已停用（deprecated），不可用' });
         else resolved.push(term.id);
       }
       const actor = actorOf(ctx, a);
@@ -888,7 +899,7 @@ export function buildServer(ctx: Ctx): McpServer {
       await touchSession(db, a.session_id, a.paper_id);
       return ok(
         { added: resolved.length, problems, current_tags: await listPaperTags(db, a.paper_id) },
-        problems.length ? '部分标签未添加，见 problems。如确需新词条，请先征询用户再 propose_term。' : '标签已添加（草稿，待用户审核）。',
+        problems.length ? '部分标签未添加，见 problems。若词表暂缺，请调用 propose_term 创建后立即重新 tag_paper，切勿留空。' : '标签已添加（草稿，待用户审核）。',
       );
     },
   );

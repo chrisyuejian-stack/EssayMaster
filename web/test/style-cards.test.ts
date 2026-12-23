@@ -167,4 +167,89 @@ describe('style_cards 警告持久化、去重与批量认可守卫', () => {
     expect(res.results[0]?.found_pdf_page).toBe(3);
     expect(res.results[0]?.found_in).toBe('body');
   });
+
+  it('允许直接绑定 proposed 待审词条（拒绝 deprecated），并自动规范化 connectors 与跨行孤立页码', async () => {
+    const { createTerm, updateTerm } = await import('../../src/db/taxonomy');
+    const { saveTheoryModel } = await import('../../src/db/theory');
+    const db = new MemoryD1();
+    const paper = seed(db);
+    await replacePages(
+      db.asD1(),
+      paper.id,
+      [
+        {
+          pdf_page: 1,
+          body_text: '表3的经济效应模型显示，双重差分变量的回归系数在95%的置信区间内并不显著。',
+          footnote_text: '',
+          text_source: 'pdfjs',
+          quality: 'ok',
+        },
+      ],
+      null,
+      actor,
+    );
+    paper.page_count = 1;
+
+    const aiActor = { actor: 'ai' as const, client: 'antigravity', model: 'gemini-3.1-pro' };
+    const proposedParadigmId = await createTerm(
+      db.asD1(),
+      { facet: 'paradigm', name: '国际等级制理论', description: '研究国际体系权威与从属关系的中层理论' },
+      'proposed',
+      aiActor,
+    );
+    const proposedMoveId = await createTerm(
+      db.asD1(),
+      { facet: 'rhetorical_move', name: '计量边界限定', description: '对统计不显著结果的严谨表述' },
+      'proposed',
+      aiActor,
+    );
+
+    const tmRes = await saveTheoryModel(
+      db.asD1(),
+      paper,
+      {
+        label: '权威交换—等级弱化模型',
+        paradigm: '国际等级制理论',
+        mechanism_chain: [{ step: 'M1', description: '专属资产受损触发议程', evidence_pages: [1] }],
+      },
+      aiActor,
+    );
+    expect(tmRes.model.paradigm_term_id).toBe(proposedParadigmId);
+
+    const scRes = await saveStyleCardsBatch(
+      db.asD1(),
+      paper,
+      [
+        {
+          section_type: 'quantitative_discussion',
+          rhetorical_move: '计量边界限定',
+          abstract_skeleton: '[计量模型]显示，[核心交互项]的回归系数在[置信区间]内并不显著。',
+          original_excerpt: '表3的经济效应模型显示，双重\n1\n差分变量的回归系数在95%的置信区间内并不显著。',
+          excerpt_pdf_page: 1,
+          connectors: ['[计量模型]显示，[核心交互项]的回归系数在[置信区间]内并不显著。'],
+        },
+      ],
+      aiActor,
+      { require_move: true },
+    );
+    expect(scRes.saved_count).toBe(1);
+    const savedCard = await getStyleCard(db.asD1(), scRes.results[0]!.id!);
+    expect(savedCard?.move_term_id).toBe(proposedMoveId);
+    expect(savedCard?.original_excerpt).toBe('表3的经济效应模型显示，双重差分变量的回归系数在95%的置信区间内并不显著。');
+    expect(savedCard?.connectors).toEqual(['……显示，……的回归系数在……内并不显著。']);
+
+    await updateTerm(db.asD1(), proposedParadigmId, { status: 'deprecated' }, actor);
+    await expect(
+      saveTheoryModel(
+        db.asD1(),
+        paper,
+        {
+          label: '停用词条测试',
+          paradigm: '国际等级制理论',
+          mechanism_chain: [{ step: 'M1', description: '测试', evidence_pages: [1] }],
+        },
+        aiActor,
+      ),
+    ).rejects.toThrow(/已停用/);
+  });
 });

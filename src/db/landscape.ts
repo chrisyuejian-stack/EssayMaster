@@ -337,7 +337,7 @@ export async function buildTopicLandscape(db: D1Database, input: LandscapeInput)
 
   // G4 案例/区域缺口
   const { results: regionTerms } = await db
-    .prepare("SELECT name FROM taxonomy_terms WHERE facet = 'region' AND status = 'active'")
+    .prepare("SELECT name FROM taxonomy_terms WHERE facet = 'region' AND status IN ('active', 'proposed')")
     .all<{ name: string }>();
   const coveredRegions = new Set(tagRows.filter((t) => t.facet === 'region').map((t) => t.name));
   const caseFreq = new Map<string, number>();

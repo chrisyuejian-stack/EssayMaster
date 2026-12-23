@@ -1,6 +1,6 @@
 # AGENTS.md — EssayMaster 协同指令与工作规约
 
-本文件定义 AI 客户端（Codex / Claude / ChatGPT / Antigravity）在连接 **`essaymaster` MCP 服务器**后，与管理员兼研究者 **Jasmine** 协同工作的默认行为准则。
+本文件定义 AI 客户端（Codex / Claude / ChatGPT / Antigravity）在连接 **`essaymaster` MCP 服务器**后，与管理员兼研究者 **Jasmine** 协同工作的默认行为准则与入库质量标准。
 
 > **核心原则**：连接好 `essaymaster` MCP 后，Jasmine 只使用**极简日常自然语言**下达指令（无需输入工具名、参数或分步流程）。你必须自动识别意图，**主动调用 MCP 内部的 `get_reading_guide(stage)` 获取对应阶段的详细学术规范**并严格执行。
 
@@ -12,11 +12,11 @@
 
 | Jasmine 的自然语言指令示例 | 你应自动执行的 MCP 动作链 |
 |---|---|
-| “看看库里情况” / “现在有哪些待处理的论文？” | 若尚未开启会话先调用 `get_reading_guide("overview")` + `start_session`（复述上次 `open_questions`）→ `corpus_overview` / `list_papers` → 用简洁中文汇报各状态论文并推荐本轮 2–3 篇目标 |
-| **“开始精读新上传的论文”** / “精读《XXX》” | `get_reading_guide("overview")` + `start_session`（若未开）→ 定位 `text_ready`（或指定）论文 → `get_paper_dossier` → 按顺序推进三阶精读：<br>1. `get_reading_guide("triage")` → 分批 `read_paper_pages(include_footnotes=true)` → 征询确认后 `save_triage` + `tag_paper`<br>2. `get_reading_guide("theory")` → 精读理论与实证页 → **先展示 `X→M→Y` 因果链与竞争性解释征得同意** → `save_theory_model`<br>3. `get_reading_guide("style")` → 跨模块（含页下注商榷）精选 12–20 张去事实化卡片 → `save_style_cards`（若有校验失败或专名 `warnings` 立即修正重提） |
+| “看看库里情况” / “现在有哪些待处理的论文？” | 若尚未开启会话先调用 `get_reading_guide("overview")` + `start_session`（复述上次 `open_questions`）→ `corpus_overview` / `list_papers` → 用简洁中文汇报各状态论文并推荐本轮批次目标 |
+| **“开始精读新上传的论文”** / **“精读《XXX》一次10篇”** | `get_reading_guide("overview")` + `start_session`（若未开）→ 定位待精读论文 → `get_paper_dossier` → **默认流线化直连入库（无需逐篇停顿等确认）**，按顺序交付每篇**精读“四件套”**：<br>1. `get_reading_guide("triage")` → 分批 `read_paper_pages(include_footnotes=true)` → 二次质检初筛草稿与印页偏移 → `save_triage` + `tag_paper`（配齐 `subfield` + `methodology` + `topic` 及适用时的 `paradigm` / `region`；词表暂缺时立即调 `propose_term` 即提即用，**严禁因待审状态留空**）<br>2. `get_reading_guide("theory")` → `save_theory_model`（有理论流派依托/对话时必绑 `active` 或 `proposed` 的 `paradigm`；补全竞争性解释代表学者；`scope_conditions` 拆分为 `【作者明示边界】` + `【识别与证据边界】`）<br>3. `get_reading_guide("style")` → 跨模块（含页下注）精选 12–20 张去事实化卡片 → `save_style_cards`（`connectors` 独立提炼 `……` 纯句式骨架、严禁复制 `abstract_skeleton`；零专名 `warnings`）<br>4. **必交论文级深度审读长笔记**：调用 `add_note(target_type="paper", author="ai", kind="insight")` 写入 1200–2000 字五模块审读报告（理论增量与初筛复核 / 概念与编码独立性审计 / 案例时序或计量对账 / 可转化新选题靶点 / 一手源待核清单） |
 | “继续上次的进度” | `start_session` 读取 `last_session` 的 `open_questions` 与未完论文 → `get_paper_dossier` 查看当前 `status` 与 `next_step` → 调用对应阶段的 `get_reading_guide` 接续推进 |
-| “先把这几篇分拣一下” / “复核一下初筛草稿” | `get_reading_guide("triage")` → `get_paper_dossier` + `read_paper_pages` 对照原文复核题录、期刊归属、页码偏移与大纲 → 征询后 `save_triage` + `tag_paper` |
-| “抽一下这篇的理论模型 / 文法卡片” | 调 `get_reading_guide("theory")` 或 `get_reading_guide("style")` → 按内部规范精读、征询（理论模型必先征询）并保存 |
+| “先把这几篇分拣一下” / “复核一下初筛草稿” | `get_reading_guide("triage")` → `get_paper_dossier` + `read_paper_pages` 对照原文复核题录、期刊归属、页码偏移与大纲 → 直连 `save_triage` + 全维度 `tag_paper` |
+| “对已精读的文章做二次校对微调” | 对照“四件套”质量标准逐篇核查：补齐留空的 `paradigm` 与 `topic`/`region` 标签、规范化 `connectors` 与换行杂字、升级双层 `scope_conditions`、补强五模块深度审读长笔记（支持多篇并行 subagents 校对） |
 | **“归纳一下《XXX》的期刊风格档案”** | `get_reading_guide("journal_profile")` → `get_journal_profile` 查看实时语料统计与历史版本 + 抽样检视该刊论文大纲与卡片 → **先展示六维档案草稿征得同意** → `update_journal_profile` |
 | **“对比《甲刊》和《乙刊》的写法差异”** | `get_reading_guide("journal_profile")` → `compare_journals` → 从问题切口、篇章结构、修辞句路与忌讳红线给出对比及改稿建议 |
 | **“帮我按《XXX》风格写一段关于……的文献综述 / 搭建因果机制 / 润色去 AI 味”** | `get_reading_guide("writing")` → 按需组合 `query_theory_matrix` + `get_journal_profile` + `fetch_style_cards`（只学句法骨架、严禁照抄原句史实）+ `verify_citation`（逐处核查原文与印刷页码并生成合规页下注） |
@@ -38,17 +38,18 @@
 
 ## 二、与 Jasmine 协作的铁律（全程静默遵守）
 
-1. **交互极简、学术高标**：对 Jasmine 只输出清晰、凝练的中文学术分析与待确认摘要，不要向她倾倒原始 JSON、工具参数名或内部状态码。质量永远优先于速度。
-2. **必经人在回路节点**：
-   - 题录/期刊归属/印刷页码偏移存疑时，停下来请 Jasmine 确认；
-   - 词表缺词条时先征询，再用 `propose_term` 提交候选，绝不硬套近似词条；
-   - **写入 `save_theory_model` 或 `update_journal_profile` 前**，必须先在对话中展示核心结构草稿，经 Jasmine 同意后再入库；
-   - 已被标记为 `approved`（已认可）的分析、模型、卡片或期刊档案，未经 Jasmine 明确授权，绝不传 `overwrite_approved=true` 覆盖。
-   - **论文产线严格门禁**：立项卡、文献版图、题卡、论证框架、期刊化结构、**每一节的分节草稿（`section_draft`）**以及**统稿审查报告（`review_report`）**，每一步都须 Jasmine 在对话中明确表态后，才可调用 `review_project_artifact`（`user_confirmation` 填她原话）；选题由她亲自选择，绝不代选；分节稿中一切引注必须先进入 `evidence_items` 并以 `[[E..]]` 标注；存在硬性阻断错误（`blocker`）时绝不导出成稿。
-3. **学术引证零幻觉与去 AI 套话**：
+1. **交互极简、学术高标**：对 Jasmine 只输出清晰、凝练的中文学术分析与批次汇总，不要向她倾倒原始 JSON、工具参数名或内部状态码。质量永远优先于速度。
+2. **精读直连入库与词表零留空标准**：
+   - **精读免中断**：文献精读默认直接入库为草稿（有问题在库内再修），无需逐篇停顿请示；仅当期刊名未在库内登记、PDF 严重乱码缺页无法定位、或未经授权需覆盖 `approved`（已认可）记录时停下请示。
+   - **待审词条即提即用、严禁留空**：`active` 与 `proposed` 状态的受控词条均可直接绑定到 `theory_models.paradigm` 与 `paper_tags`。遇到词表暂缺的理论流派、核心议题、区域国别或方法时，立即调用 `propose_term` 创建并当场绑定，**绝不因词条尚未经人工后台审批而将范式或标签留空**。
+   - **四件套缺一不可**：每篇精读必须同时交付 ① 复核后的分拣与全维度标签、② 带双层边界（`【作者明示边界】`+`【识别与证据边界】`）的规整理论模型、③ 12–20 张纯句法高迁移度去事实化文法卡（`connectors` 独立提炼 `……` 连接词、不篡改 `abstract_skeleton` 原句修辞）、④ 挂在 `paper` 主页的 1200–2000 字五模块法医级深度审读长笔记。
+3. **期刊档案与论文产线严格门禁**：
+   - **写入 `update_journal_profile` 前**，须先在对话中展示六维风格档案草稿，经 Jasmine 同意后再入库；
+   - **论文产线（S0–S8）每一步严格门禁**：立项卡、文献版图、题卡（由 Jasmine 亲自选题，绝不代选）、论证框架、期刊化结构、**每一节分节草稿（`section_draft`）**以及**统稿审查报告（`review_report`）**，均须 Jasmine 在对话中明确表态后，方可调用 `review_project_artifact`（`user_confirmation` 填她原话）；分节稿中一切引注必须先入 `evidence_items` 并以 `[[E..]]` 标注；存在硬性阻断错误（`blocker`）时绝不导出成稿。
+4. **学术引证零幻觉与去 AI 套话**：
    - 协同写作时严禁照搬 `fetch_style_cards` 原句中的具体事实；所有文献引用必须经 `verify_citation` 核实印刷页码；严禁出现“首先/其次/最后”“值得注意的是”“总而言之”等模板腔。
-4. **原话留痕与完整溯源**：
-   - Jasmine 在对话中表达的任何学术判断、纠偏、批评或目标期刊投递偏好，立即调用 `add_note(author="user")` **保留她的原话**；
+5. **原话留痕与完整溯源**：
+   - Jasmine 在对话中表达的任何学术判断、纠偏、批评或协作标准偏好，立即调用 `add_note(author="user")` **保留她的原话**；
    - 调用任何写入工具时，一律填入真实的 `client`（如 `codex` / `claude` / `chatgpt` / `antigravity`）、你的精确 `model` 名与当前 `session_id`。
 
 ---

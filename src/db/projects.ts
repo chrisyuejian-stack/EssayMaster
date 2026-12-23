@@ -531,7 +531,7 @@ async function validateArtifactContent(
     const sum = sections.reduce((a, s) => a + s.word_budget, 0);
     if (Math.abs(sum - total) / total > 0.15) warnings.push(`各节字数合计 ${sum} 与总篇幅 ${total} 偏差超过 15%。`);
     const { results: moveTerms } = await db
-      .prepare("SELECT name, aliases FROM taxonomy_terms WHERE facet = 'rhetorical_move' AND status = 'active'")
+      .prepare("SELECT name, aliases FROM taxonomy_terms WHERE facet = 'rhetorical_move' AND status IN ('active', 'proposed')")
       .all<{ name: string; aliases: string }>();
     const known = new Set<string>();
     for (const t of moveTerms) {

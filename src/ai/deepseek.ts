@@ -795,16 +795,6 @@ ${vocabBlock}`;
 
   const matchedTermIds: string[] = [];
   const appliedTags: { facet: string; name: string }[] = [];
-  for (const tg of data.tags) {
-    const found = await findTerm(env.DB, tg.facet, tg.name);
-    if (found && found.status === 'active' && !matchedTermIds.includes(found.id)) {
-      matchedTermIds.push(found.id);
-      appliedTags.push({ facet: found.facet, name: found.name });
-    }
-  }
-  if (matchedTermIds.length) {
-    await addPaperTags(env.DB, paperId, matchedTermIds, actor);
-  }
 
   const createdProposals: { id: string; facet: string; name: string }[] = [];
   for (const pt of data.proposed_terms) {
@@ -822,7 +812,23 @@ ${vocabBlock}`;
         actor,
       );
       createdProposals.push({ id, facet: pt.facet, name: pt.name });
+      matchedTermIds.push(id);
+      appliedTags.push({ facet: pt.facet, name: pt.name });
+    } else if (exists.status !== 'deprecated' && !matchedTermIds.includes(exists.id)) {
+      matchedTermIds.push(exists.id);
+      appliedTags.push({ facet: exists.facet, name: exists.name });
     }
+  }
+
+  for (const tg of data.tags) {
+    const found = await findTerm(env.DB, tg.facet, tg.name);
+    if (found && found.status !== 'deprecated' && !matchedTermIds.includes(found.id)) {
+      matchedTermIds.push(found.id);
+      appliedTags.push({ facet: found.facet, name: found.name });
+    }
+  }
+  if (matchedTermIds.length) {
+    await addPaperTags(env.DB, paperId, matchedTermIds, actor);
   }
 
   return {
