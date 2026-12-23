@@ -81,40 +81,112 @@ export function extractHostFromUrl(rawUrl: string | null | undefined): string | 
   if (!rawUrl || !rawUrl.trim()) return null;
   const trimmed = rawUrl.trim();
   try {
+    const hasScheme = /^[a-z][a-z0-9+.-]*:/i.test(trimmed);
+    if (hasScheme && !/^https?:\/\//i.test(trimmed)) return null;
     const u = new URL(/^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`);
-    return u.hostname.toLowerCase().replace(/^www\./, '');
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+    return u.hostname.toLowerCase().replace(/^www\./, '').replace(/\.+$/, '');
   } catch {
-    const m = trimmed.match(/(?:https?:\/\/)?([a-z0-9.-]+\.[a-z]{2,})(?:[/:?#]|$)/i);
-    return m?.[1] ? m[1].toLowerCase().replace(/^www\./, '') : null;
+    const m = trimmed.match(/(?:https?:\/\/)?([a-z0-9.-]+\.[a-z]{2,})\.?((?:[/:?#]|$).*)/i);
+    return m?.[1] ? m[1].toLowerCase().replace(/^www\./, '').replace(/\.+$/, '') : null;
   }
 }
 
-/** 从文本或题录串中提取所有 HTTP(S) URL。 */
+const HTTP_URL_RE = /https?:\/\/[^\s<>"'）\]}>"”'，。；]+/gi;
+const BARE_HOST_RE = /(?:^|[\s（《「『"'，。；、:：])((?:[a-z0-9-]+\.)+[a-z]{2,}\.?)(?:[/:?#][^\s<>"'）\]}>"”'，。；]*)?/gi;
+
+/** 从文本或题录串中提取 HTTP(S) URL，并回收无协议裸域名（如 spacexstock.com/foo）。 */
 export function extractUrlsFromText(text: string | null | undefined): string[] {
   if (!text) return [];
-  const matches = text.match(/https?:\/\/[^\s)）\]}>"”'，。；]+/gi) ?? [];
-  return [...new Set(matches.map((u) => u.replace(/[.,;:]+$/, '')))];
+  const found: string[] = [];
+  const seen = new Set<string>();
+  const push = (raw: string) => {
+    const cleaned = raw.replace(/[.,;:]+$/, '');
+    const key = cleaned.toLowerCase();
+    if (!cleaned || seen.has(key)) return;
+    seen.add(key);
+    found.push(cleaned);
+  };
+  for (const m of text.matchAll(HTTP_URL_RE)) push(m[0]!);
+  for (const m of text.matchAll(BARE_HOST_RE)) {
+    const host = m[1]!;
+    if (/^https?:\/\//i.test(host)) continue;
+    const already = found.some((u) => extractHostFromUrl(u) === host.toLowerCase().replace(/\.+$/, '').replace(/^www\./, ''));
+    if (already) continue;
+    const raw = m[0]!;
+    const start = raw.toLowerCase().indexOf(host.toLowerCase());
+    const token = `${host.replace(/\.+$/, '')}${raw.slice(start + host.length)}`;
+    push(`https://${token}`);
+  }
+  return found;
 }
 
-const AI_TRACKING_PARAM_RE = /[?&](?:utm_source|ref|source)=(?:chatgpt(?:\.com)?|openai|perplexity|claude|kimi|gemini|copilot|yuanbao|doubao)\b/i;
+const AI_TRACKING_VALUE_RE = /^(?:chatgpt(?:\.com)?|openai|perplexity|claude|kimi|gemini|copilot|yuanbao|doubao)$/i;
+const AI_TRACKING_KEY_RE = /^(?:utm_source|utm_medium|utm_campaign|utm_content|utm_term|ref|source|referrer)$/i;
+
+function decodeRepeated(raw: string): string {
+  let cur = raw;
+  for (let i = 0; i < 3; i++) {
+    try {
+      const next = decodeURIComponent(cur.replace(/\+/g, '%20'));
+      if (next === cur) break;
+      cur = next;
+    } catch {
+      break;
+    }
+  }
+  return cur;
+}
+
+function trackingHitInSearch(search: string): boolean {
+  const q = search.startsWith('?') || search.startsWith('#') ? search.slice(1) : search;
+  const params = new URLSearchParams(q.startsWith('?') ? q.slice(1) : q);
+  for (const [k, v] of params.entries()) {
+    if (AI_TRACKING_KEY_RE.test(k) && AI_TRACKING_VALUE_RE.test(v.trim())) return true;
+  }
+  return /(?:^|[?&#])(?:utm_source|utm_medium|utm_campaign|utm_content|utm_term|ref|source|referrer)=(?:chatgpt(?:\.com)?|openai|perplexity|claude|kimi|gemini|copilot|yuanbao|doubao)\b/i.test(
+    search,
+  );
+}
 
 export function hasAiSearchTrackingParam(urlOrText: string | null | undefined): boolean {
   if (!urlOrText) return false;
-  return AI_TRACKING_PARAM_RE.test(urlOrText);
+  const decoded = decodeRepeated(urlOrText);
+  if (trackingHitInSearch(decoded)) return true;
+  try {
+    const u = new URL(/^https?:\/\//i.test(decoded) ? decoded : `https://${decoded}`);
+    if (trackingHitInSearch(u.search) || trackingHitInSearch(u.hash)) return true;
+  } catch {
+    // fall through to decoded string scan
+  }
+  return /(?:^|[?&#])(?:utm_source|utm_medium|utm_campaign|utm_content|utm_term|ref|source|referrer)=(?:chatgpt(?:\.com)?|openai|perplexity|claude|kimi|gemini|copilot|yuanbao|doubao)\b/i.test(
+    decoded,
+  );
 }
 
-/** 按最长后缀优先匹配受控信源（例如 baike.baidu.com 优先于 baidu.com；docs.fcc.gov 命中 fcc.gov）。 */
+export function assertHttpCitationUrl(raw: string): void {
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw new DomainValidationError('invalid_url', `链接格式不合法：“${raw}”。仅接受 http/https URL。`);
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new DomainValidationError('invalid_url', `禁止使用非 http(s) 链接：“${raw}”。`);
+  }
+}
+
+/** 按最长后缀优先匹配受控信源（例如 baike.baidu.com 优先于 baidu.com；docs.fcc.gov 命中 fcc.gov）。禁引规则即使停用仍生效。 */
 export function matchTrustedSourceForHost(
   host: string | null,
   sources: TrustedSourceRow[],
 ): TrustedSourceRow | null {
   if (!host) return null;
-  const h = host.toLowerCase().replace(/^www\./, '');
-  const enabled = sources
-    .filter((s) => s.enabled)
-    .sort((a, b) => b.domain_pattern.length - a.domain_pattern.length);
-  for (const s of enabled) {
-    const pat = s.domain_pattern.toLowerCase();
+  const h = host.toLowerCase().replace(/^www\./, '').replace(/\.+$/, '');
+  const ranked = [...sources].sort((a, b) => b.domain_pattern.length - a.domain_pattern.length);
+  for (const s of ranked) {
+    if (s.tier !== 'blocked' && !s.enabled) continue;
+    const pat = s.domain_pattern.toLowerCase().replace(/\.+$/, '');
     if (h === pat || h.endsWith(`.${pat}`)) return s;
   }
   return null;
@@ -138,6 +210,11 @@ export function evaluateUrlAgainstWhitelist(url: string, sources: TrustedSourceR
     matched_source: matched,
     effective_tier: matched ? matched.tier : 'unlisted',
   };
+}
+
+/** 执法路径加载全部规则：停用的 blocked 条目仍参与禁引匹配。 */
+export async function listTrustedSourcesForEnforcement(db: D1Database): Promise<TrustedSourceRow[]> {
+  return listTrustedSources(db, { enabled_only: false });
 }
 
 export async function listTrustedSources(
@@ -232,6 +309,12 @@ export async function updateTrustedSource(
 ): Promise<TrustedSourceRow | null> {
   const existing = await getTrustedSource(db, id);
   if (!existing) return null;
+  if (actor.actor === 'ai') {
+    throw new DomainValidationError(
+      'ai_cannot_update_trusted_source',
+      `既有信源规则“${existing.domain_pattern}”仅允许 Jasmine 在后台更新或调级；AI 只能新增尚未登记的域名，不得覆盖、降级或停用已有白名单/黑名单。`,
+    );
+  }
   const sets: string[] = [];
   const params: unknown[] = [];
   if (patch.name !== undefined) (sets.push('name = ?'), params.push(patch.name.trim()));
@@ -401,7 +484,7 @@ export async function saveProjectExternalScanBatch(
   warnings: string[];
   items: ProjectExternalSourceRow[];
 }> {
-  const whitelist = await listTrustedSources(db, { enabled_only: true });
+  const whitelist = await listTrustedSourcesForEnforcement(db);
   const existing = await listProjectExternalSources(db, projectId);
   const existingUrls = new Set(existing.map((e) => (e.url ? e.url.trim().toLowerCase() : '')).filter(Boolean));
   const existingTitles = new Set(existing.map((e) => e.title.trim().toLowerCase()));
@@ -415,6 +498,7 @@ export async function saveProjectExternalScanBatch(
 
   for (const item of items) {
     const cleanUrl = item.url?.trim() || null;
+    if (cleanUrl) assertHttpCitationUrl(cleanUrl);
     if (cleanUrl && hasAiSearchTrackingParam(cleanUrl)) {
       throw new DomainValidationError(
         'ai_tracking_url',
@@ -495,6 +579,7 @@ export async function saveProjectExternalScanBatch(
 
     // 自动从外部权威报告/文章的上游引用中沉淀引源偏好
     if (opts.auto_learn_citations !== false && upstream.length > 0) {
+      const learnedKeys = new Set<string>();
       const grouped = new Map<CitedChannelType, UpstreamCitationItem[]>();
       for (const u of upstream) {
         const ch: CitedChannelType = u.channel_type ?? 'government_policy';
@@ -503,6 +588,19 @@ export async function saveProjectExternalScanBatch(
         grouped.set(ch, arr);
       }
       for (const [ch, list] of grouped.entries()) {
+        const originName = `${item.authors_or_org ? `${item.authors_or_org}：` : ''}${clip(item.title, 60)}`;
+        const learnKey = `${ch}::${originName}`;
+        if (learnedKeys.has(learnKey)) continue;
+        const dup = await db
+          .prepare(
+            `SELECT id FROM citation_source_patterns
+             WHERE origin_type = 'external_report' AND cited_channel_type = ? AND external_origin_name = ?
+             LIMIT 1`,
+          )
+          .bind(ch, originName)
+          .first<{ id: string }>();
+        if (dup) continue;
+        learnedKeys.add(learnKey);
         const outlets = [...new Set(list.map((x) => x.outlet_or_org || extractHostFromUrl(x.url) || x.title).filter(Boolean))].slice(0, 8);
         const howUsed = list.map((x) => x.how_used).filter(Boolean).join('；') || `外部权威来源《${clip(item.title, 40)}》引用的核心上游一手源。`;
         const sample = list[0]?.url ? `${list[0].title} (${list[0].url})` : list[0]?.title ?? null;
@@ -519,7 +617,7 @@ export async function saveProjectExternalScanBatch(
             )
             .bind(
               cpId,
-              `${item.authors_or_org ? `${item.authors_or_org}：` : ''}${clip(item.title, 60)}`,
+              originName,
               ch,
               JSON.stringify(outlets),
               howUsed,
@@ -561,14 +659,19 @@ export async function saveProjectExternalScanBatch(
   };
 }
 
-export async function deleteProjectExternalSource(db: D1Database, id: string, actor: Actor): Promise<boolean> {
+export async function deleteProjectExternalSource(
+  db: D1Database,
+  projectId: string,
+  id: string,
+  actor: Actor,
+): Promise<boolean> {
   const cur = await db
-    .prepare('SELECT id, project_id, title FROM project_external_sources WHERE id = ?')
-    .bind(id)
+    .prepare('SELECT id, project_id, title FROM project_external_sources WHERE id = ? AND project_id = ?')
+    .bind(id, projectId)
     .first<{ id: string; project_id: string; title: string }>();
   if (!cur) return false;
   await db.batch([
-    db.prepare('DELETE FROM project_external_sources WHERE id = ?').bind(id),
+    db.prepare('DELETE FROM project_external_sources WHERE id = ? AND project_id = ?').bind(id, projectId),
     activityStmt(db, actor, {
       action: 'delete',
       entity_type: 'writing_project',
@@ -1011,7 +1114,7 @@ export async function analyzeEmpiricalCitations(
   db: D1Database,
   opts: { journal_id?: string; paper_id?: string },
 ): Promise<EmpiricalCitationProfile> {
-  const whitelist = await listTrustedSources(db, { enabled_only: true });
+  const whitelist = await listTrustedSourcesForEnforcement(db);
   let rows: { paper_id: string; footnote_text: string }[] = [];
   if (opts.paper_id) {
     const res = await db

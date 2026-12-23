@@ -98,12 +98,20 @@ import {
   hasAiSearchTrackingParam,
   listCitationPatterns,
   listTrustedSources,
+  listTrustedSourcesForEnforcement,
   normalizeDomainPattern,
   saveCitationPatternsBatch,
   saveProjectExternalScanBatch,
   summarizeProjectExternalScan,
   updateTrustedSource,
 } from '../db/sources';
+import {
+  EXTERNAL_FETCH_TIMEOUT_MS,
+  fetchPublicHttpUrl,
+  isAllowedFetchContentType,
+  parsePublicHttpUrl,
+  readCappedResponseText,
+} from '../lib/safe-fetch';
 import { RADAR_FORMATS } from '../domain/radar';
 import {
   ARTIFACT_KIND_LABELS,
@@ -1335,6 +1343,7 @@ export function buildServer(ctx: Ctx): McpServer {
             content_md: renderLandscapeMd(land, p.title),
             content_json: land as unknown as Record<string, unknown>,
             skip_gate_reason: a.skip_gate_reason,
+            skip_external_scan_reason: a.skip_external_scan_reason,
             session_id: a.session_id,
           },
           actorOf(ctx, a),
@@ -1409,6 +1418,12 @@ export function buildServer(ctx: Ctx): McpServer {
         content_json: z.record(z.string(), z.unknown()).describe('结构化内容（按 kind 校验）'),
         artifact_id: z.string().trim().max(64).optional().describe('原地修订该草稿（仅限 draft）'),
         skip_gate_reason: z.string().trim().max(2000).optional().describe('仅当 Jasmine 明确授权跳过门禁时，填写她的原话'),
+        skip_external_scan_reason: z
+          .string()
+          .trim()
+          .max(2000)
+          .optional()
+          .describe('仅当 kind="landscape" 且 Jasmine 明确授权跳过近 3–5 年外部权威检索时，填写她的原话'),
         ...writeMeta,
       },
       annotations: { readOnlyHint: false, destructiveHint: false },
@@ -1426,6 +1441,7 @@ export function buildServer(ctx: Ctx): McpServer {
             content_json: a.content_json,
             artifact_id: a.artifact_id,
             skip_gate_reason: a.skip_gate_reason,
+            skip_external_scan_reason: a.skip_external_scan_reason,
             session_id: a.session_id,
           },
           actorOf(ctx, a),
@@ -1985,20 +2001,6 @@ export function buildServer(ctx: Ctx): McpServer {
 
   // ----- P4-D：三级权威信源白名单、立项近 3–5 年外部扫描与引源偏好学习 ---------
 
-  function isPrivateOrLocalHost(hostname: string): boolean {
-    const h = hostname.toLowerCase().replace(/^\[|\]$/g, '');
-    if (!h || h === 'localhost' || h === '0.0.0.0' || h === '::1' || h.endsWith('.local') || h.endsWith('.internal')) {
-      return true;
-    }
-    if (/^(?:127\.|10\.|192\.168\.|169\.254\.)/.test(h)) return true;
-    const m172 = h.match(/^172\.(\d{1,3})\./);
-    if (m172 && Number(m172[1]) >= 16 && Number(m172[1]) <= 31) return true;
-    const m100 = h.match(/^100\.(\d{1,3})\./);
-    if (m100 && Number(m100[1]) >= 64 && Number(m100[1]) <= 127) return true;
-    if (/^(?:fc|fd|fe80)/i.test(h) && h.includes(':')) return true;
-    return false;
-  }
-
   server.registerTool(
     'list_trusted_sources',
     {
@@ -2106,44 +2108,42 @@ export function buildServer(ctx: Ctx): McpServer {
         }
         let parsed: URL;
         try {
-          parsed = new URL(rawUrl);
-        } catch {
-          return fail(`URL 格式不合法：${rawUrl}`);
-        }
-        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-          return fail('仅支持 http/https 协议。');
-        }
-        if (isPrivateOrLocalHost(parsed.hostname)) {
-          return fail('安全拦截：禁止访问本地或内网地址。');
+          parsed = parsePublicHttpUrl(rawUrl);
+        } catch (err) {
+          return fail(err instanceof Error ? err.message : `URL 格式不合法：${rawUrl}`);
         }
 
-        const whitelist = await listTrustedSources(db, { enabled_only: true });
-        const evaluated = evaluateUrlAgainstWhitelist(rawUrl, whitelist);
-        if (evaluated.effective_tier === 'blocked') {
-          return fail(
-            `命中禁引黑名单域名“${evaluated.matched_source!.domain_pattern}”（${evaluated.matched_source!.name}）：${evaluated.matched_source!.usage_rule ?? '严禁作为学术信源抓取或引用。'}`,
-          );
+        const whitelist = await listTrustedSourcesForEnforcement(db);
+        const assertHopAllowed = (hop: URL) => {
+          if (hasAiSearchTrackingParam(hop.toString())) {
+            throw new Error(`重定向目标含有 AI 搜索追踪参数（${hop.toString()}），已拦截。`);
+          }
+          const hopEval = evaluateUrlAgainstWhitelist(hop.toString(), whitelist);
+          if (hopEval.effective_tier === 'blocked') {
+            throw new Error(
+              `命中禁引黑名单域名“${hopEval.matched_source!.domain_pattern}”（${hopEval.matched_source!.name}）：${hopEval.matched_source!.usage_rule ?? '严禁作为学术信源抓取或引用。'}`,
+            );
+          }
+        };
+        try {
+          assertHopAllowed(parsed);
+        } catch (err) {
+          return fail(err instanceof Error ? err.message : String(err));
         }
 
         try {
-          const resp = await fetch(parsed.toString(), {
+          const hopped = await fetchPublicHttpUrl(parsed.toString(), {
             method: 'GET',
-            redirect: 'follow',
-            signal: AbortSignal.timeout(12000),
+            signal: AbortSignal.timeout(EXTERNAL_FETCH_TIMEOUT_MS),
             headers: {
               'user-agent': 'EssayMasterAcademicVerifier/0.8 (+https://essaymaster.chrisyuejian.workers.dev)',
               accept: 'text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.5',
             },
+            assertHop: assertHopAllowed,
           });
-          const finalUrl = resp.url || parsed.toString();
-          try {
-            const finalParsed = new URL(finalUrl);
-            if (isPrivateOrLocalHost(finalParsed.hostname)) {
-              return fail('安全拦截：重定向目标指向内网地址。');
-            }
-          } catch {
-            // ignore
-          }
+          const resp = hopped.response;
+          const finalUrl = hopped.url;
+          const evaluated = evaluateUrlAgainstWhitelist(finalUrl, whitelist);
 
           const ct = (resp.headers.get('content-type') ?? '').toLowerCase();
           if (resp.status === 401 || resp.status === 402 || resp.status === 403) {
@@ -2160,7 +2160,14 @@ export function buildServer(ctx: Ctx): McpServer {
             );
           }
 
-          const rawBody = await resp.text();
+          if (!isAllowedFetchContentType(ct)) {
+            await resp.body?.cancel();
+            return fail(
+              `目标返回不受支持的内容类型“${ct || 'unknown'}”。仅抓取 HTML/纯文本/XML/JSON；PDF 或二进制请改登记为付费墙/题录边界并请 Jasmine 上传全文。`,
+            );
+          }
+
+          const rawBody = await readCappedResponseText(resp);
           const titleMatch = rawBody.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
           const pageTitle = titleMatch?.[1]?.replace(/\s+/g, ' ').trim() ?? null;
 

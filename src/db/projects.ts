@@ -472,6 +472,8 @@ export interface SaveArtifactInput {
   artifact_id?: string | null;
   /** Jasmine 明确授权跳过门禁时的原话 */
   skip_gate_reason?: string | null;
+  /** Jasmine 明确授权跳过近 3–5 年外部权威检索时的原话（仅 landscape 使用） */
+  skip_external_scan_reason?: string | null;
   session_id?: string | null;
   extra_warnings?: string[];
   /** 用户直接写入已认可新版本并取代当前 approved 时须显式授权 */
@@ -743,6 +745,17 @@ async function validateArtifactContent(
   return { content, warnings };
 }
 
+async function assertLandscapeExternalScan(db: D1Database, projectId: string, input: SaveArtifactInput): Promise<void> {
+  const scan = await summarizeProjectExternalScan(db, projectId);
+  const skipScan = input.skip_external_scan_reason?.trim() || input.skip_gate_reason?.trim() || null;
+  if (!scan.completed && !skipScan) {
+    throw new DomainValidationError(
+      'external_scan_required',
+      '立项外部权威检索尚未执行（当前 project_external_sources 为 0 条）：写入文献版图前必须先调用 save_project_external_scan 登记近 3–5 年外部权威检索。如 Jasmine 明确授权跳过，请以她的原话填写 skip_external_scan_reason。',
+    );
+  }
+}
+
 export async function saveProjectArtifact(db: D1Database, input: SaveArtifactInput, actor: Actor) {
   const project = await getWritingProject(db, input.project_id);
   if (!project) throw new DomainValidationError('not_found', `写作项目 ${input.project_id} 不存在。`);
@@ -770,6 +783,9 @@ export async function saveProjectArtifact(db: D1Database, input: SaveArtifactInp
         `产物 ${cur.id} 状态为「${cur.status}」，不可原地修改；请不传 artifact_id 以提交新版本。`,
       );
     }
+    if (input.kind === 'landscape') {
+      await assertLandscapeExternalScan(db, project.id, input);
+    }
     await db.batch([
       db
         .prepare(
@@ -795,6 +811,9 @@ export async function saveProjectArtifact(db: D1Database, input: SaveArtifactInp
       'gate_locked',
       `门禁未开：${gate.blocking_reason}。如 Jasmine 明确授权跳过，请以她的原话填写 skip_gate_reason 重新提交。`,
     );
+  }
+  if (input.kind === 'landscape') {
+    await assertLandscapeExternalScan(db, project.id, input);
   }
 
   const next = await db

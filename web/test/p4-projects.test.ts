@@ -140,7 +140,13 @@ describe('P4-A 论文产线：项目、门禁、版图与查新', () => {
     expect(r1.project_stage).toBe('landscape');
     const l1 = await saveProjectArtifact(
       db,
-      { project_id: project.id, kind: 'landscape', content_md: renderLandscapeMd(land), content_json: land as never },
+      {
+        project_id: project.id,
+        kind: 'landscape',
+        content_md: renderLandscapeMd(land),
+        content_json: land as never,
+        skip_external_scan_reason: '单元测试跳过外部检索以专注门禁链路',
+      },
       AI,
     );
     expect(l1.artifact.version).toBe(1);

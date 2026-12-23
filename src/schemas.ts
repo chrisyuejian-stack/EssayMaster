@@ -21,6 +21,24 @@ import {
 const shortText = z.string().trim().max(500);
 const longText = z.string().trim().max(20000);
 
+function httpCitationUrlSchema(max: number) {
+  return z
+    .string()
+    .trim()
+    .max(max)
+    .refine(
+      (s) => {
+        try {
+          const u = new URL(s);
+          return u.protocol === 'http:' || u.protocol === 'https:';
+        } catch {
+          return false;
+        }
+      },
+      { message: '链接必须是 http 或 https URL' },
+    );
+}
+
 export const authorSchema = z.object({
   name: z.string().trim().min(1).max(100),
   affiliation: z.string().trim().max(300).optional().nullable(),
@@ -427,7 +445,7 @@ export const externalBibliographySchema = z
     publisher: z.string().trim().max(200).nullable().optional(),
     place: z.string().trim().max(100).nullable().optional(),
     doi: z.string().trim().max(200).nullable().optional(),
-    url: z.string().trim().max(500).nullable().optional(),
+    url: httpCitationUrlSchema(500).nullable().optional(),
     language: z.enum(['zh', 'en']).nullable().optional(),
     item_type: z.enum(['journal', 'book', 'chapter', 'report', 'web', 'other']).nullable().optional(),
   })
@@ -559,7 +577,7 @@ export const upstreamCitationItemSchema = z
     title: z.string().trim().min(1).max(500).describe('该报告/文章所援引的上游原始文献、法案或数据名称'),
     outlet_or_org: z.string().trim().max(200).nullable().optional().describe('上游出处机构、期刊或平台（如 FCC、International Security）'),
     channel_type: z.enum(CITED_CHANNEL_TYPES).nullable().optional().describe('上游引源渠道类别'),
-    url: z.string().trim().max(1000).nullable().optional().describe('上游一手链接（若公开可得）'),
+    url: httpCitationUrlSchema(1000).nullable().optional().describe('上游一手链接（若公开可得）'),
     how_used: z.string().trim().max(1000).nullable().optional().describe('原报告/文章用该上游来源论证了什么'),
   })
   .loose();
@@ -567,7 +585,7 @@ export const upstreamCitationItemSchema = z
 export const projectExternalSourceItemSchema = z
   .object({
     title: z.string().trim().min(1).max(500).describe('外部权威报告、政策公报、核心论文或权威报道标题'),
-    url: z.string().trim().max(1000).nullable().optional().describe('原始权威链接（严禁带 ?utm_source=chatgpt 等 AI 搜索追踪参数）'),
+    url: httpCitationUrlSchema(1000).nullable().optional().describe('原始权威 http(s) 链接（严禁 javascript:/data: 与 ?utm_source=chatgpt 等 AI 搜索追踪参数）'),
     authors_or_org: z.string().trim().max(300).nullable().optional().describe('作者或发布机构（如 CSIS、国务院新闻办公室、SpaceNews）'),
     pub_year: z.number().int().min(1900).max(2100).nullable().optional().describe('发布年份（立项强制重点覆盖近 3–5 年）'),
     pub_date: z.string().trim().max(50).nullable().optional().describe('精确发布日期（如 2025-11-14）'),

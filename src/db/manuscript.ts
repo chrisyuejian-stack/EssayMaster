@@ -302,7 +302,7 @@ async function loadManuscriptContext(
     : `SELECT id, original_excerpt FROM style_cards WHERE review_status != 'rejected' LIMIT 80`;
   const [{ results: poolCards }, trustedSources] = await Promise.all([
     db.prepare(poolSql).bind(...(primaryJid ? [primaryJid] : [])).all<{ id: string; original_excerpt: string }>(),
-    listTrustedSources(db, { enabled_only: true }),
+    listTrustedSources(db, { enabled_only: false }),
   ]);
   for (const c of poolCards) cardMap.set(c.id, c);
 

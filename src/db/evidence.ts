@@ -21,10 +21,11 @@ import { getJournal } from './journals';
 import { getPaper, type PageRow, type PaperRow } from './papers';
 import { checkGate, getEffectiveArtifact, getWritingProject, type WritingProjectRow } from './projects';
 import {
+  assertHttpCitationUrl,
   evaluateUrlAgainstWhitelist,
   extractUrlsFromText,
   hasAiSearchTrackingParam,
-  listTrustedSources,
+  listTrustedSourcesForEnforcement,
 } from './sources';
 import { DomainValidationError } from './theory';
 import { formatAcademicCitations, formatExternalCitations, type ExternalBibliography } from './writing';
@@ -796,9 +797,10 @@ async function checkExternalEvidenceUrls(
 ): Promise<string[]> {
   const urls = [...new Set([...extractUrlsFromText(sourceCitation), ...(bibUrl?.trim() ? [bibUrl.trim()] : [])])];
   if (urls.length === 0) return [];
-  const whitelist = await listTrustedSources(db, { enabled_only: true });
+  const whitelist = await listTrustedSourcesForEnforcement(db);
   const warnings: string[] = [];
   for (const url of urls) {
+    assertHttpCitationUrl(/^https?:\/\//i.test(url) ? url : `https://${url}`);
     if (hasAiSearchTrackingParam(url)) {
       throw new DomainValidationError(
         'ai_tracking_url',
