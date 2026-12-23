@@ -22,6 +22,7 @@ import {
 import { activityStmt } from './activity';
 import { getJournal, getJournalProfileBundle } from './journals';
 import { lintManuscript } from './manuscript';
+import { listCitationPatterns, listTrustedSources, summarizeProjectExternalScan } from './sources';
 import { DomainValidationError } from './theory';
 
 // ---------------------------------------------------------------------------
@@ -182,6 +183,40 @@ export async function createWritingProject(db: D1Database, input: CreateProjectI
     if (!j) throw new DomainValidationError('journal_not_found', `期刊 ${jid} 不存在。`);
     journals.push(j);
   }
+  const [whitelist, primaryPatterns] = await Promise.all([
+    listTrustedSources(db, { enabled_only: true }),
+    journals[0] ? listCitationPatterns(db, { journal_id: journals[0].id, limit: 8 }) : Promise.resolve([]),
+  ]);
+  const curYear = new Date().getUTCFullYear();
+  const externalMandate = {
+    required_before_landscape: true,
+    year_window: [curYear - 4, curYear],
+    required_channels: [
+      '近 3–5 年政府/立法/军方/监管/国际组织一手政策公报与行政令（一级信源）',
+      '近 3–5 年权威智库研究报告、学术期刊核心文献与权威统计数据库（二级信源）',
+      '近 3–5 年官方媒体与行业权威媒体对关键事件的时序报道与官员原话（三级信源）',
+    ],
+    whitelist_counts: {
+      tier1_official: whitelist.filter((s) => s.tier === 'tier1_official').length,
+      tier2_scholarly_thinktank: whitelist.filter((s) => s.tier === 'tier2_scholarly_thinktank').length,
+      tier3_media: whitelist.filter((s) => s.tier === 'tier3_media').length,
+      blocked: whitelist.filter((s) => s.tier === 'blocked').length,
+    },
+    paywall_boundary_sources: whitelist
+      .filter((s) => s.tier !== 'blocked' && s.paywall_type === 'paywall')
+      .map((s) => `${s.name}（${s.domain_pattern}）`),
+    paywall_instruction:
+      '凡命中付费墙边界（如 CNKI 知网、Elsevier ScienceDirect、JSTOR、Taylor & Francis、FT 等）仅能获取题录与摘要的文献，必须以 access_status="abstract_only_paywall" 或 "metadata_only_paywall" 如实登记至 save_project_external_scan，并单独列出《付费墙边界待补材料清单》明确提醒 Jasmine 提供全文 PDF 入库核验，严禁仅凭摘要伪造页码引证。',
+    primary_journal_citation_habits: primaryPatterns
+      .filter((p) => p.review_status !== 'rejected')
+      .slice(0, 5)
+      .map((p) => ({
+        channel: p.cited_channel_label,
+        preferred_outlets: p.preferred_outlets.slice(0, 5),
+        role: p.citation_role,
+      })),
+  };
+
   const id = newId('wp');
   const now = nowIso();
   const title = (input.title?.trim() || clip(input.direction, 60)).trim();
@@ -191,6 +226,7 @@ export async function createWritingProject(db: D1Database, input: CreateProjectI
     target_journals: journals.map((j) => j.name_zh),
     preferences: prefs,
     ...(input.user_quote ? { user_quote: input.user_quote } : {}),
+    external_research_mandate: externalMandate,
   };
   const briefMd = renderBriefMd(title, briefJson);
   const briefId = newId('pa');
@@ -228,7 +264,11 @@ export async function createWritingProject(db: D1Database, input: CreateProjectI
   if (input.session_id) {
     await db.prepare('UPDATE reading_sessions SET project_id = coalesce(project_id, ?) WHERE id = ?').bind(id, input.session_id).run();
   }
-  return { project: (await getWritingProject(db, id))!, brief: (await getArtifact(db, briefId))! };
+  return {
+    project: (await getWritingProject(db, id))!,
+    brief: (await getArtifact(db, briefId))!,
+    external_research_mandate: externalMandate,
+  };
 }
 
 export async function updateWritingProject(
@@ -1033,6 +1073,7 @@ function nextStepText(
   byKind: Map<ArtifactKind, ArtifactHeader[]>,
   outlineSecs: OutlineSecLite[],
   ev: EvidenceSummaryCounts,
+  extScan?: { completed: boolean; total: number; paywall_needed_count: number },
 ): string {
   const has = (k: ArtifactKind, s?: ArtifactStatus) => (byKind.get(k) ?? []).some((a) => (s ? a.status === s : a.status === 'draft' || a.status === 'approved'));
   const approved = (k: ArtifactKind) => has(k, 'approved');
@@ -1064,16 +1105,26 @@ function nextStepText(
   }
   if (furthest >= 1 && !approved('brief')) {
     // 版图已认可但立项卡未认可（跳过）——继续按选题推进
-  } else if (!approved('brief')) return '向 Jasmine 复述立项卡（方向、目标期刊、偏好），她明确确认后调用 review_project_artifact(approve) 并附她的原话。';
+  } else if (!approved('brief')) return '向 Jasmine 复述立项卡（方向、目标期刊、偏好与立项强制外部权威检索计划），她明确确认后调用 review_project_artifact(approve) 并附她的原话。';
   if (has('topic_candidates') || draft('topic_card')) {
     if (draft('topic_card')) return withNote('向 Jasmine 展示选定题卡全文，她确认后 review_project_artifact(approve)。');
     return withNote('等待 Jasmine 从候选中选择（可合并/改写）；选定后整理为 topic_card 并 save_project_artifact(kind="topic_card")。');
   }
-  if (!has('landscape'))
+  if (!has('landscape')) {
+    if (extScan && !extScan.completed) {
+      return '立项强制动作：调用 get_reading_guide("project_topic") 与 list_trusted_sources，先围绕选题方向检索近 3–5 年外部权威政府政策/公报、顶级智库报告、核心期刊与官方/主流媒体报道，调用 save_project_external_scan 登记入账（顺藤摸瓜提取上游引用并标记付费墙边界文献提醒 Jasmine 补全文 PDF），再调用 build_topic_landscape(save_as_artifact=true)。';
+    }
     return '调用 get_reading_guide("project_topic")，从方向中抽取 3–8 个检索关键词后调用 build_topic_landscape(save_as_artifact=true)。';
-  if (!approved('landscape')) return '向 Jasmine 汇报文献版图要点（覆盖度、缺口信号、建议补读的未精读论文），她认可后 review_project_artifact(approve)。';
+  }
+  if (!approved('landscape')) {
+    const pwTip =
+      extScan && extScan.paywall_needed_count > 0
+        ? `（含 ${extScan.paywall_needed_count} 条付费墙边界文献，务必明确提醒 Jasmine 是否补充全文 PDF 入库）`
+        : '';
+    return `向 Jasmine 汇报文献版图要点（库内覆盖度、近 3–5 年外部权威检索摸底${pwTip}、缺口信号、建议补读的未精读论文），她认可后 review_project_artifact(approve)。`;
+  }
   if (!has('topic_candidates'))
-    return '依据版图缺口信号生成 5–8 个候选选题，逐个调用 check_topic_novelty 查新，再 save_project_artifact(kind="topic_candidates") 并请 Jasmine 选择。';
+    return '依据版图缺口信号与近 3–5 年外部权威经验动态生成 5–8 个候选选题，逐个调用 check_topic_novelty 查新，再 save_project_artifact(kind="topic_candidates") 并请 Jasmine 选择。';
   if (draft('topic_card') && !approved('topic_card')) return '向 Jasmine 展示选定题卡全文，她确认后 review_project_artifact(approve)。';
   if (!approved('topic_card')) return '等待 Jasmine 从候选中选择（可合并/改写）；选定后整理为 topic_card 并 save_project_artifact(kind="topic_card")。';
   if (!has('argument')) return '调用 get_reading_guide("project_argument")，搭建论证框架（机制可观察推论、2–4 个竞争性解释及排他检验、边界条件、案例选择逻辑）。';
@@ -1108,6 +1159,7 @@ export async function getProjectState(db: D1Database, projectId: string) {
       paper_count: b.journal.paper_count ?? 0,
       card_count: b.journal.card_count ?? 0,
       profile: p ? { version: p.version, review_status: p.review_status, summary: p.summary ? clip(p.summary, 400) : null } : null,
+      citation_pattern_count: b.citation_patterns.length,
       warning: !p ? '该刊尚无风格档案，期刊化结构将缺少依据，建议先归纳期刊风格档案。' : p.review_status !== 'approved' ? '该刊风格档案尚未认可。' : null,
     });
   }
@@ -1137,22 +1189,27 @@ export async function getProjectState(db: D1Database, projectId: string) {
     };
   });
 
-  const outlineSecs = (await readOutlineSectionsLite(db, projectId)) ?? [];
-  const [notesRes, sessRes, radarRes, evRes, attRes, msRes] = await db.batch([
-    db.prepare('SELECT id, author, kind, content, created_at FROM notes WHERE project_id = ? ORDER BY created_at DESC LIMIT 50').bind(projectId),
-    db
-      .prepare('SELECT id, client, goal, started_at, ended_at, summary, decisions, open_questions FROM reading_sessions WHERE project_id = ? ORDER BY started_at DESC LIMIT 5')
-      .bind(projectId),
-    db.prepare('SELECT count(*) AS n FROM external_radar_items WHERE project_id = ? OR project_id IS NULL').bind(projectId),
-    db.prepare('SELECT section_key, status, count(*) AS n FROM evidence_items WHERE project_id = ? GROUP BY section_key, status').bind(projectId),
-    db.prepare('SELECT count(*) AS n FROM project_attachments WHERE project_id = ?').bind(projectId),
-    db
-      .prepare(
-        `SELECT id, version, status, warnings, content_json, created_at, reviewed_at
-         FROM project_artifacts WHERE project_id = ? AND kind = 'manuscript' ORDER BY version DESC LIMIT 20`,
-      )
-      .bind(projectId),
+  const [outlineSecsRaw, externalScan, batchRes] = await Promise.all([
+    readOutlineSectionsLite(db, projectId),
+    summarizeProjectExternalScan(db, projectId),
+    db.batch([
+      db.prepare('SELECT id, author, kind, content, created_at FROM notes WHERE project_id = ? ORDER BY created_at DESC LIMIT 50').bind(projectId),
+      db
+        .prepare('SELECT id, client, goal, started_at, ended_at, summary, decisions, open_questions FROM reading_sessions WHERE project_id = ? ORDER BY started_at DESC LIMIT 5')
+        .bind(projectId),
+      db.prepare('SELECT count(*) AS n FROM external_radar_items WHERE project_id = ? OR project_id IS NULL').bind(projectId),
+      db.prepare('SELECT section_key, status, count(*) AS n FROM evidence_items WHERE project_id = ? GROUP BY section_key, status').bind(projectId),
+      db.prepare('SELECT count(*) AS n FROM project_attachments WHERE project_id = ?').bind(projectId),
+      db
+        .prepare(
+          `SELECT id, version, status, warnings, content_json, created_at, reviewed_at
+           FROM project_artifacts WHERE project_id = ? AND kind = 'manuscript' ORDER BY version DESC LIMIT 20`,
+        )
+        .bind(projectId),
+    ]),
   ]);
+  const outlineSecs = outlineSecsRaw ?? [];
+  const [notesRes, sessRes, radarRes, evRes, attRes, msRes] = batchRes;
 
   const evRows = (evRes?.results ?? []) as { section_key: string | null; status: string; n: number }[];
   let evVerified = 0;
@@ -1275,10 +1332,11 @@ export async function getProjectState(db: D1Database, projectId: string) {
     target_journals: targetJournals,
     gates,
     artifacts,
+    external_scan: externalScan,
     evidence_summary: evidenceSummary,
     section_progress: sectionProgress,
     manuscript_exports: manuscriptExports,
-    next_step: nextStepText(byKind, outlineSecs, evidenceSummary),
+    next_step: nextStepText(byKind, outlineSecs, evidenceSummary, externalScan),
     project_notes: notesRes?.results ?? [],
     recent_sessions: sessRes?.results ?? [],
     radar_item_count: ((radarRes?.results?.[0] ?? {}) as { n?: number }).n ?? 0,
@@ -1291,7 +1349,18 @@ export async function getProjectState(db: D1Database, projectId: string) {
 
 export function renderBriefMd(
   title: string,
-  b: { direction: string; target_journals: string[]; preferences?: ProjectPreferences; user_quote?: string },
+  b: {
+    direction: string;
+    target_journals: string[];
+    preferences?: ProjectPreferences;
+    user_quote?: string;
+    external_research_mandate?: {
+      year_window: number[];
+      required_channels: string[];
+      paywall_boundary_sources: string[];
+      paywall_instruction: string;
+    };
+  },
 ): string {
   const p = b.preferences ?? {};
   const lines = [
@@ -1308,5 +1377,17 @@ export function renderBriefMd(
   if (p.avoid) lines.push(`- **明确不做**：${p.avoid}`);
   if (p.user_materials) lines.push(`- **可提供材料**：${p.user_materials}`);
   if (b.user_quote) lines.push('', `> Jasmine 原话：${b.user_quote}`);
+  if (b.external_research_mandate) {
+    const m = b.external_research_mandate;
+    lines.push(
+      '',
+      `## 立项强制任务：近 3—5 年（${m.year_window[0]}—${m.year_window[1]}）外部权威检索与付费墙边界提醒`,
+      ...m.required_channels.map((ch) => `- ${ch}`),
+      `- **付费墙边界提醒**：${m.paywall_instruction}`,
+    );
+    if (m.paywall_boundary_sources.length > 0) {
+      lines.push(`- **受控白名单付费墙信源**：${m.paywall_boundary_sources.join('、')}`);
+    }
+  }
   return lines.join('\n');
 }

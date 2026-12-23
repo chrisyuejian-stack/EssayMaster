@@ -20,6 +20,12 @@ import { activityStmt } from './activity';
 import { getJournal } from './journals';
 import { getPaper, type PageRow, type PaperRow } from './papers';
 import { checkGate, getEffectiveArtifact, getWritingProject, type WritingProjectRow } from './projects';
+import {
+  evaluateUrlAgainstWhitelist,
+  extractUrlsFromText,
+  hasAiSearchTrackingParam,
+  listTrustedSources,
+} from './sources';
 import { DomainValidationError } from './theory';
 import { formatAcademicCitations, formatExternalCitations, type ExternalBibliography } from './writing';
 
@@ -782,6 +788,48 @@ async function findSectionDraftsCitingCode(
     .map(({ id, section_key, version, status }) => ({ id, section_key, version, status }));
 }
 
+async function checkExternalEvidenceUrls(
+  db: D1Database,
+  sourceCitation: string | null | undefined,
+  bibUrl: string | null | undefined,
+  hasAttachment: boolean,
+): Promise<string[]> {
+  const urls = [...new Set([...extractUrlsFromText(sourceCitation), ...(bibUrl?.trim() ? [bibUrl.trim()] : [])])];
+  if (urls.length === 0) return [];
+  const whitelist = await listTrustedSources(db, { enabled_only: true });
+  const warnings: string[] = [];
+  for (const url of urls) {
+    if (hasAiSearchTrackingParam(url)) {
+      throw new DomainValidationError(
+        'ai_tracking_url',
+        `证据引注链接含有 AI 搜索追踪参数（${url}）。请去除追踪参数并直接核验原始权威页面后再入账。`,
+      );
+    }
+    const ev = evaluateUrlAgainstWhitelist(url, whitelist);
+    if (ev.effective_tier === 'blocked') {
+      throw new DomainValidationError(
+        'blocked_source',
+        `证据引注链接命中禁引黑名单域名“${ev.matched_source!.domain_pattern}”（${ev.matched_source!.name}）：${ev.matched_source!.usage_rule ?? '严禁作为学术研究证据入账。'}`,
+      );
+    }
+    if (ev.effective_tier === 'unlisted' && ev.host) {
+      warnings.push(
+        `外部域名“${ev.host}”尚未登记在三级权威信源白名单中，请核查其机构权威性或通过后台「信源与引源」补充登记。`,
+      );
+    } else if (ev.effective_tier === 'tier3_media') {
+      warnings.push(
+        `引用了三级媒体信源（${ev.matched_source?.name ?? ev.host}）：媒体报道宜仅用于锚定事件发生时点或官员表态原话，核心政策与统计论断建议回溯一级官方公报或二级期刊/智库一手源。`,
+      );
+    }
+    if (ev.matched_source?.paywall_type === 'paywall' && !hasAttachment) {
+      warnings.push(
+        `来源“${ev.matched_source.name}”属于付费墙边界信源且当前未关联全文附件；请确认已核对原文页码，或提醒 Jasmine 上传全文 PDF 入库核验。`,
+      );
+    }
+  }
+  return warnings;
+}
+
 export async function assertAddEvidenceAllowed(
   db: D1Database,
   projectId: string,
@@ -832,12 +880,14 @@ export async function assertAddEvidenceAllowed(
 
   if (input.status === 'needs_user') return;
   const sourceCitation = input.source_citation?.trim() || null;
-  if (!sourceCitation && !input.attachment_id && !opts.pending_attachment && !bibliographyFilled(normalizeBibliography(input.bibliography))) {
+  const normBib = normalizeBibliography(input.bibliography);
+  if (!sourceCitation && !input.attachment_id && !opts.pending_attachment && !bibliographyFilled(normBib)) {
     throw new DomainValidationError(
       'invalid_evidence',
       `外部证据（${EVIDENCE_KIND_LABELS[input.kind]}）入账必须填写 source_citation（完整题录/数据来源/档案号/访谈编号）、结构化 bibliography 或关联 attachment_id；若系待补缺口，请传 status="needs_user"。`,
     );
   }
+  await checkExternalEvidenceUrls(db, sourceCitation, normBib.url, Boolean(input.attachment_id || opts.pending_attachment));
 }
 
 export async function addEvidence(
@@ -927,6 +977,7 @@ export async function addEvidence(
           `外部证据（${EVIDENCE_KIND_LABELS[input.kind]}）入账必须填写 source_citation（完整题录/数据来源/档案号/访谈编号）、结构化 bibliography 或关联 attachment_id；若系待补缺口，请传 status="needs_user"。`,
         );
       }
+      warnings.push(...(await checkExternalEvidenceUrls(db, sourceCitation, bib.url, Boolean(attachment))));
       status = 'unverified_external';
       formattedCitations = formatExternalCitations(bib, sourceCitation);
     }
@@ -1101,6 +1152,7 @@ export async function updateEvidence(
         `将证据 [[${cur.code}]] 转为实证外部来源时必须提供 source_citation、结构化 bibliography 或关联 attachment_id。`,
       );
     }
+    warnings.push(...(await checkExternalEvidenceUrls(db, sourceCitation, bibliography.url, Boolean(attachment))));
     status = 'unverified_external';
     formattedCitations = formatExternalCitations(bibliography, sourceCitation);
   }

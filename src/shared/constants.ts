@@ -247,3 +247,83 @@ export const INLINE_SAFE_ATTACHMENT_MIMES = [
   'image/jpeg',
   'image/webp',
 ] as const;
+
+// ---------------------------------------------------------------------------
+// P4-D 三级权威信源白名单与引源偏好图谱
+// ---------------------------------------------------------------------------
+
+export const TRUSTED_SOURCE_TIERS = ['tier1_official', 'tier2_scholarly_thinktank', 'tier3_media', 'blocked'] as const;
+export type TrustedSourceTier = (typeof TRUSTED_SOURCE_TIERS)[number];
+export const TRUSTED_SOURCE_TIER_LABELS: Record<TrustedSourceTier, string> = {
+  tier1_official: '一级：政府/立法/国际组织一手公报',
+  tier2_scholarly_thinktank: '二级：同行评议期刊与顶级智库/数据库',
+  tier3_media: '三级：官方与主流/专业权威媒体',
+  blocked: '禁引黑名单（一票否决）',
+};
+
+export const TRUSTED_SOURCE_CATEGORIES = [
+  'government',
+  'international_org',
+  'academic_journal',
+  'think_tank',
+  'database',
+  'official_media',
+  'industry_media',
+  'unreliable',
+] as const;
+export type TrustedSourceCategory = (typeof TRUSTED_SOURCE_CATEGORIES)[number];
+export const TRUSTED_SOURCE_CATEGORY_LABELS: Record<TrustedSourceCategory, string> = {
+  government: '政府/军方/立法/监管',
+  international_org: '国际组织',
+  academic_journal: '学术期刊与出版库',
+  think_tank: '权威智库与研究机构',
+  database: '统计与专业数据库',
+  official_media: '官方通讯社与央媒',
+  industry_media: '国际主流与行业权威媒体',
+  unreliable: '非权威/自媒体/百科（禁引）',
+};
+
+export const PAYWALL_TYPES = ['free', 'metered', 'paywall'] as const;
+export type PaywallType = (typeof PAYWALL_TYPES)[number];
+export const PAYWALL_TYPE_LABELS: Record<PaywallType, string> = {
+  free: '免费公开',
+  metered: '部分开放/计量墙',
+  paywall: '付费墙边界（需用户补全文）',
+};
+
+export const EXTERNAL_ACCESS_STATUSES = ['fetched_fulltext', 'abstract_only_paywall', 'metadata_only_paywall'] as const;
+export type ExternalAccessStatus = (typeof EXTERNAL_ACCESS_STATUSES)[number];
+export const EXTERNAL_ACCESS_STATUS_LABELS: Record<ExternalAccessStatus, string> = {
+  fetched_fulltext: '已获取公开全文/原文',
+  abstract_only_paywall: '仅获题录与摘要（受限于付费墙）',
+  metadata_only_paywall: '仅获题录元数据（受限于付费墙）',
+};
+
+export const CITATION_ORIGIN_TYPES = ['journal_synthesis', 'library_paper', 'external_report'] as const;
+export type CitationOriginType = (typeof CITATION_ORIGIN_TYPES)[number];
+export const CITATION_ORIGIN_TYPE_LABELS: Record<CitationOriginType, string> = {
+  journal_synthesis: '期刊整体引源画像',
+  library_paper: '库内单篇论文引源提炼',
+  external_report: '外部权威报告/报道引源提炼',
+};
+
+export const CITED_CHANNEL_TYPES = [
+  'government_policy',
+  'intl_org',
+  'think_tank',
+  'en_journal_book',
+  'zh_journal_book',
+  'database_stat',
+  'official_industry_media',
+] as const;
+export type CitedChannelType = (typeof CITED_CHANNEL_TYPES)[number];
+export const CITED_CHANNEL_TYPE_LABELS: Record<CitedChannelType, string> = {
+  government_policy: '政府战略/立法/行政令/监管公报',
+  intl_org: '国际组织条约/决议/会议文件',
+  think_tank: '权威智库与咨询评估报告',
+  en_journal_book: '外文同行评议期刊与学术专著',
+  zh_journal_book: '中文核心期刊与学术专著/译著',
+  database_stat: '统计数据库与行业年鉴',
+  official_industry_media: '官方媒体与行业权威媒体报道',
+};
+

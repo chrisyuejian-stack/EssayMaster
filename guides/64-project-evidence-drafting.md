@@ -18,12 +18,15 @@ S4「期刊化结构（outline）」获 Jasmine 认可后，不得直接提笔�
 | `data` / `archive` / `interview` / `other` | 统计数据库、官方白皮书/档案卷宗、访谈记录或其他经验材料 | 填 `source_citation`（数据口径/档案号/访谈编号）或关联 `attachment_id`（亦可在 `add_evidence` 中直接附 `attachment_filename` + `attachment_text` 把 Jasmine 粘贴的 CSV/长文本同步存为项目附件），标为 `unverified_external` |
 | 任意类型 + `status="needs_user"` | **缺口清单占位项**：库内找不到、必须由 Jasmine 提供外部文献/数据/档案的槽位 | 允许暂缺 `paper_id` / `source_citation`；在 `claim_or_summary` 中写清需要什么材料、用于证明哪一步机制。**未补齐前严禁在正文中引用该编号** |
 
-### 2. S5 标准动作链
+### 2. S5 标准动作链与三级权威信源校验
 
-1. 调用 `list_evidence(project_id)` 查看当前各节槽位覆盖情况（`slot_coverage`）与缺口（`gaps`）。
+1. 调用 `list_evidence(project_id)` 与 `list_project_external_sources(project_id)` 查看当前各节槽位覆盖情况、立项阶段已收集的外部权威一手材料及付费墙待补项。
 2. 对库内可满足的引证槽位：先调 `verify_citation`（必要时配合 `read_paper_pages`）核准原文与页码，再逐条调用 `add_evidence` 入账，拿到固定编号 `E1`、`E2`……（编号一经分配永不改变）。
-3. 对库内无法满足的经验数据、档案或核心外文文献：以 `add_evidence(..., status="needs_user")` 登记缺口项，向 Jasmine 汇报简明「证据缺口清单」，请她决定是粘贴材料、在后台上传附件、上传新论文入库，还是调整论证口径。
-4. Jasmine 在对话中粘贴题录、档案段落或 CSV 数据表时：
+3. 对外部权威信源（政府公报、国际组织决议、顶级智库报告、统计数据库、权威行业媒体）：
+   - 服务器会自动对照**三级权威信源白名单**校验 URL：**命中 `blocked` 禁引黑名单（如百科、股评网、自媒体门户）或携带 `?utm_source=chatgpt` 等 AI 搜索追踪参数的 URL 将被直接拒收**；
+   - 三级媒体信源（`tier3_media`）仅宜用于锚定事件发生时点或官员表态原话，核心政策条款与统计论断应优先回溯一级官方公报与二级学术期刊/智库报告；
+   - 对受限于付费墙尚未拿到全文的材料，或库内无法满足的经验数据/档案：以 `add_evidence(..., status="needs_user")` 登记缺口项，向 Jasmine 汇报简明「证据与付费墙待补清单」。
+4. Jasmine 在对话中粘贴题录、档案段落或 CSV 数据表（或在后台上传全文 PDF）时：
    - 若补的是既有缺口（如 `E4`），调用 `update_evidence(evidence_id="E4", ...)`（不要填 `status="needs_user"`），系统会自动将其转为 `unverified_external`（或库内 `verified`）；
    - 若她粘贴了较长的数据表或档案全文，可在 `add_evidence` 中同时传入 `attachment_filename` 与 `attachment_text`，系统会自动存入项目附件并关联；已在后台上传的附件可用 `get_project_attachment` 查看列名、行数与文本切片。
 
@@ -37,7 +40,7 @@ S4「期刊化结构（outline）」获 Jasmine 认可后，不得直接提笔�
 - `section_plan`：本节标题、体裁类型、论证功能、修辞动作序列（`moves`）、字数预算与推荐区间（±15%）；
 - `neighbors`：上一节定稿/草稿的收尾段落与 `transition_to_next` 承接钩子、下一节标题与功能，确保跨节气脉贯通；
 - `project_anchors`：已认可的题卡（研究问题、谜题、因果链）与论证框架（机制可观察推论、竞争性解释排他检验、边界条件、案例选择逻辑）；
-- `journal_guidance`：主投期刊风格档案与忌讳红线；
+- `journal_guidance`：主投期刊风格档案、忌讳红线，以及 **`citation_sourcing_guidance`（该刊实测页下注引源渠道占比、访问日期体例与已沉淀的“从哪里引 / 用来证什么 / 喜欢如何引”偏好规则）**；
 - `style_skeletons`：按本节修辞动作匹配的去事实化句法骨架卡（`abstract_skeleton` + `connectors`）；
 - `evidence`：本节可用的 `[[E..]]` 证据项、尚未补齐的 `gaps_needing_user` 及项目附件清单；
 - `project_notes`：Jasmine 此前留下的原话批注。

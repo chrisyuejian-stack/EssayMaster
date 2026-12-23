@@ -31,6 +31,7 @@ import {
   type ArtifactRow,
   type WritingProjectRow,
 } from './projects';
+import { listTrustedSources } from './sources';
 import { DomainValidationError } from './theory';
 import type { ExternalBibliography } from './writing';
 
@@ -279,6 +280,7 @@ async function loadManuscriptContext(
       claim_or_summary: r.claim_or_summary,
       excerpt: r.excerpt,
       source_citation: r.source_citation,
+      bib_url: bib.url ?? null,
       has_bibliography: hasBib,
       formatted: parseJson<Record<string, string>>(r.formatted_citations, {}),
       bib,
@@ -298,10 +300,10 @@ async function loadManuscriptContext(
   const poolSql = primaryJid
     ? `SELECT id, original_excerpt FROM style_cards WHERE review_status != 'rejected' AND journal_id = ? LIMIT 80`
     : `SELECT id, original_excerpt FROM style_cards WHERE review_status != 'rejected' LIMIT 80`;
-  const { results: poolCards } = await db
-    .prepare(poolSql)
-    .bind(...(primaryJid ? [primaryJid] : []))
-    .all<{ id: string; original_excerpt: string }>();
+  const [{ results: poolCards }, trustedSources] = await Promise.all([
+    db.prepare(poolSql).bind(...(primaryJid ? [primaryJid] : [])).all<{ id: string; original_excerpt: string }>(),
+    listTrustedSources(db, { enabled_only: true }),
+  ]);
   for (const c of poolCards) cardMap.set(c.id, c);
 
   const manuscriptTitle = resolveManuscriptTitle(project, outline, topicCard);
@@ -321,6 +323,7 @@ async function loadManuscriptContext(
     sections,
     orphanSectionKeys,
     evidence,
+    trustedSources,
     styleCards: [...cardMap.values()],
     coreConcepts: extractCoreConcepts(topicCard, argument),
   };
@@ -362,6 +365,7 @@ export async function lintManuscript(
     sections: ctx.sections,
     orphan_section_keys: ctx.orphanSectionKeys,
     evidence: ctx.evidence,
+    trusted_sources: ctx.trustedSources,
     style_cards: ctx.styleCards,
     core_concepts: ctx.coreConcepts,
     journal: {

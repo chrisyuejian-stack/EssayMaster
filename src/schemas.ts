@@ -1,14 +1,21 @@
 import { z } from 'zod';
 import {
   ATTACHMENT_KINDS,
+  CITATION_ORIGIN_TYPES,
+  CITED_CHANNEL_TYPES,
   EVIDENCE_KINDS,
   EVIDENCE_STATUSES,
+  EXTERNAL_ACCESS_STATUSES,
   FACETS,
   NOTE_KINDS,
   NOTE_TARGETS,
   PAGE_QUALITIES,
+  PAYWALL_TYPES,
+  REVIEW_STATUSES,
   SECTION_TYPES,
   TEXT_SOURCES,
+  TRUSTED_SOURCE_CATEGORIES,
+  TRUSTED_SOURCE_TIERS,
 } from './shared/constants';
 
 const shortText = z.string().trim().max(500);
@@ -526,4 +533,101 @@ export const ARTIFACT_CONTENT_SCHEMAS = {
   section_draft: sectionDraftContentSchema,
   review_report: reviewReportContentSchema,
 } as const;
+
+// ---------------------------------------------------------------------------
+// P4-D 三级权威信源白名单、立项近 3–5 年外部扫描与引源偏好图谱
+// ---------------------------------------------------------------------------
+
+export const trustedSourcePayloadSchema = z.object({
+  name: z.string().trim().min(1).max(200).describe('信源机构或平台名称（如 CSIS、国务院新闻办公室、SpaceNews）'),
+  domain_pattern: z.string().trim().min(3).max(200).describe('根域名或子域名匹配规则（如 csis.org、fcc.gov、spacenews.com）'),
+  tier: z.enum(TRUSTED_SOURCE_TIERS).describe('三级权威等级或 blocked 禁引黑名单'),
+  source_category: z.enum(TRUSTED_SOURCE_CATEGORIES).describe('信源类别'),
+  region: z.string().trim().max(100).nullable().optional().describe('国别/区域归属（如 美国、中国、国际）'),
+  paywall_type: z.enum(PAYWALL_TYPES).default('free').optional().describe('访问边界：free 免费公开 / metered 计量墙 / paywall 付费墙边界'),
+  usage_rule: z.string().trim().max(2000).nullable().optional().describe('引用证据效力与限制规范'),
+  citation_example: z.string().trim().max(2000).nullable().optional().describe('标准页下注引用格式示例'),
+  enabled: z.boolean().optional().describe('是否启用该规则（默认 true）'),
+});
+export type TrustedSourcePayload = z.infer<typeof trustedSourcePayloadSchema>;
+
+export const trustedSourcePatchSchema = trustedSourcePayloadSchema.partial();
+export type TrustedSourcePatch = z.infer<typeof trustedSourcePatchSchema>;
+
+export const upstreamCitationItemSchema = z
+  .object({
+    title: z.string().trim().min(1).max(500).describe('该报告/文章所援引的上游原始文献、法案或数据名称'),
+    outlet_or_org: z.string().trim().max(200).nullable().optional().describe('上游出处机构、期刊或平台（如 FCC、International Security）'),
+    channel_type: z.enum(CITED_CHANNEL_TYPES).nullable().optional().describe('上游引源渠道类别'),
+    url: z.string().trim().max(1000).nullable().optional().describe('上游一手链接（若公开可得）'),
+    how_used: z.string().trim().max(1000).nullable().optional().describe('原报告/文章用该上游来源论证了什么'),
+  })
+  .loose();
+
+export const projectExternalSourceItemSchema = z
+  .object({
+    title: z.string().trim().min(1).max(500).describe('外部权威报告、政策公报、核心论文或权威报道标题'),
+    url: z.string().trim().max(1000).nullable().optional().describe('原始权威链接（严禁带 ?utm_source=chatgpt 等 AI 搜索追踪参数）'),
+    authors_or_org: z.string().trim().max(300).nullable().optional().describe('作者或发布机构（如 CSIS、国务院新闻办公室、SpaceNews）'),
+    pub_year: z.number().int().min(1900).max(2100).nullable().optional().describe('发布年份（立项强制重点覆盖近 3–5 年）'),
+    pub_date: z.string().trim().max(50).nullable().optional().describe('精确发布日期（如 2025-11-14）'),
+    tier_hint: z
+      .enum(['tier1_official', 'tier2_scholarly_thinktank', 'tier3_media'])
+      .nullable()
+      .optional()
+      .describe('当域名暂未在白名单登记时的建议权威层级'),
+    source_category: z.enum(TRUSTED_SOURCE_CATEGORIES).optional().describe('信源类别（命中白名单时可省略，自动继承）'),
+    access_status: z
+      .enum(EXTERNAL_ACCESS_STATUSES)
+      .optional()
+      .describe('全文可达状态：fetched_fulltext 已获全文 / abstract_only_paywall 仅获摘要（付费墙）/ metadata_only_paywall 仅获题录（付费墙）'),
+    paywall_notice: z.string().trim().max(1000).nullable().optional().describe('面向用户的付费墙边界说明与需协助提供的全文提示'),
+    summary: z.string().trim().min(4).max(8000).describe('核心内容、政策条款或研究发现摘要'),
+    key_claims_or_data: z.string().trim().max(8000).nullable().optional().describe('可直接服务本研究的关键论断、时间节点或统计数据'),
+    upstream_citations: z
+      .array(upstreamCitationItemSchema)
+      .max(30)
+      .optional()
+      .describe('从该报告/文章中顺藤摸瓜提取的上游权威引源（系统将自动沉淀到引源偏好库）'),
+    attachment_id: z.string().trim().max(64).nullable().optional().describe('用户后续补传全文后关联的项目附件 ID'),
+  })
+  .loose();
+export type ProjectExternalSourceInput = z.infer<typeof projectExternalSourceItemSchema>;
+
+export const citationPatternPayloadSchema = z
+  .object({
+    origin_type: z.enum(CITATION_ORIGIN_TYPES).describe('归纳来源：journal_synthesis 期刊整体 / library_paper 库内单篇 / external_report 外部权威报告'),
+    journal_id: z.string().trim().max(64).nullable().optional().describe('关联期刊 ID（journal_synthesis 必填；library_paper 建议填）'),
+    paper_id: z.string().trim().max(64).nullable().optional().describe('关联库内论文 ID（library_paper 必填）'),
+    external_origin_name: z.string().trim().max(300).nullable().optional().describe('外部权威报告或媒体名称（external_report 必填）'),
+    cited_channel_type: z.enum(CITED_CHANNEL_TYPES).describe('被引用的渠道类型（从哪里引）'),
+    preferred_outlets: z
+      .array(z.string().trim().min(1).max(200))
+      .max(25)
+      .default([])
+      .describe('高频偏好的具体出处机构、期刊或域名列表'),
+    citation_role: z.string().trim().min(2).max(2000).describe('引用职能：该渠道用来证明什么（如一手政策宣示、学术脉络锚定、事件发生时点）'),
+    how_cited_convention: z.string().trim().min(2).max(3000).describe('喜欢如何引用：引入语习惯、正注配合方式与页下注格式惯例'),
+    sample_footnote: z.string().trim().max(2000).nullable().optional().describe('真实页下注或引用原例'),
+    frequency_pct: z.number().min(0).max(100).nullable().optional().describe('该渠道在实测注释中的大致占比（0–100）'),
+    taboo_or_pitfall: z.string().trim().max(2000).nullable().optional().describe('该渠道的引源红线与常见忌讳'),
+  })
+  .loose();
+export type CitationPatternPayload = z.infer<typeof citationPatternPayloadSchema>;
+
+export const citationPatternPatchSchema = z
+  .object({
+    cited_channel_type: z.enum(CITED_CHANNEL_TYPES).optional(),
+    external_origin_name: z.string().trim().max(300).nullable().optional(),
+    preferred_outlets: z.array(z.string().trim().min(1).max(200)).max(25).optional(),
+    citation_role: z.string().trim().min(2).max(2000).optional(),
+    how_cited_convention: z.string().trim().min(2).max(3000).optional(),
+    sample_footnote: z.string().trim().max(2000).nullable().optional(),
+    frequency_pct: z.number().min(0).max(100).nullable().optional(),
+    taboo_or_pitfall: z.string().trim().max(2000).nullable().optional(),
+    review_status: z.enum(REVIEW_STATUSES).optional(),
+  })
+  .loose();
+export type CitationPatternPatch = z.infer<typeof citationPatternPatchSchema>;
+
 

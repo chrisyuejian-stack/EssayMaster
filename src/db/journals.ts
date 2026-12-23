@@ -4,6 +4,12 @@ import { newId, nowIso, parseJson } from '../lib/util';
 import type { JournalProfilePayload, journalPayloadSchema } from '../schemas';
 import { JOURNAL_TIERS, type JournalTier, type ReviewStatus } from '../shared/constants';
 import { activityStmt } from './activity';
+import {
+  analyzeEmpiricalCitations,
+  listCitationPatterns,
+  type CitationPatternRow,
+  type EmpiricalCitationProfile,
+} from './sources';
 import { DomainValidationError } from './theory';
 
 export interface JournalRow {
@@ -470,22 +476,32 @@ export async function getJournalProfileBundle(
   pending_draft: JournalProfileRow | null;
   requested_profile: JournalProfileRow | null;
   versions: JournalProfileRow[];
+  citation_patterns: CitationPatternRow[];
   corpus_stats?: JournalCorpusStats;
+  empirical_citations?: EmpiricalCitationProfile;
 } | null> {
   const journal = await getJournal(db, journalId);
   if (!journal) return null;
-  const versions = await listJournalProfiles(db, journalId);
+  const [versions, citationPatterns] = await Promise.all([
+    listJournalProfiles(db, journalId),
+    listCitationPatterns(db, { journal_id: journalId }),
+  ]);
   const current = versions.find((v) => v.is_current) ?? versions.find((v) => v.review_status === 'approved') ?? versions[0] ?? null;
   const pendingDraft = versions.find((v) => v.review_status === 'draft' && v.id !== current?.id) ?? null;
   const requested = opts.version !== undefined ? (versions.find((v) => v.version === opts.version) ?? null) : current;
-  const stats = opts.include_stats !== false ? await getJournalCorpusStats(db, journalId) : undefined;
+  const [stats, empiricalCitations] =
+    opts.include_stats !== false
+      ? await Promise.all([getJournalCorpusStats(db, journalId), analyzeEmpiricalCitations(db, { journal_id: journalId })])
+      : [undefined, undefined];
   return {
     journal,
     current_profile: current,
     pending_draft: pendingDraft,
     requested_profile: requested,
     versions,
+    citation_patterns: citationPatterns,
     ...(stats ? { corpus_stats: stats } : {}),
+    ...(empiricalCitations ? { empirical_citations: empiricalCitations } : {}),
   };
 }
 

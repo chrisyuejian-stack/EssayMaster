@@ -66,17 +66,22 @@ import { compareJournals } from '../db/writing';
 import {
   attachmentTextPayloadSchema,
   bibliographicPatchSchema,
+  citationPatternPatchSchema,
+  citationPatternPayloadSchema,
   createPaperSchema,
   evidencePayloadSchema,
   evidenceUpdateSchema,
-  projectFrontMatterSchema,
   journalPayloadSchema,
   journalProfilePayloadSchema,
   notePayloadSchema,
   pagesUploadSchema,
+  projectExternalSourceItemSchema,
+  projectFrontMatterSchema,
   styleCardPayloadSchema,
   termPayloadSchema,
   theoryModelPayloadSchema,
+  trustedSourcePatchSchema,
+  trustedSourcePayloadSchema,
 } from '../schemas';
 import {
   DeepSeekError,
@@ -107,6 +112,20 @@ import {
   updateWritingProject,
 } from '../db/projects';
 import { getSectionBrief } from '../db/section-brief';
+import {
+  analyzeEmpiricalCitations,
+  createTrustedSource,
+  deleteCitationPattern,
+  deleteProjectExternalSource,
+  deleteTrustedSource,
+  listCitationPatterns,
+  listTrustedSources,
+  saveCitationPatternsBatch,
+  saveProjectExternalScanBatch,
+  summarizeProjectExternalScan,
+  updateCitationPattern,
+  updateTrustedSource,
+} from '../db/sources';
 import {
   ATTACHMENT_KINDS,
   CITATION_EXPORT_STYLES,
@@ -894,6 +913,131 @@ api.get('/projects/:id/exports/:artifactId/file', async (c) => {
   return new Response(dl.body as BodyInit, { headers: dl.headers });
 });
 
+api.get('/projects/:id/external-sources', async (c) => {
+  if (!(await getWritingProject(c.env.DB, c.req.param('id')))) return bad(c, 'not_found', 404);
+  return c.json(await summarizeProjectExternalScan(c.env.DB, c.req.param('id')));
+});
+
+api.post('/projects/:id/external-sources', async (c) => {
+  if (!(await getWritingProject(c.env.DB, c.req.param('id')))) return bad(c, 'not_found', 404);
+  const body = await parseBody(
+    c,
+    z.union([
+      z.object({ items: z.array(projectExternalSourceItemSchema).min(1).max(50) }),
+      projectExternalSourceItemSchema,
+    ]),
+  );
+  if (body instanceof Response) return body;
+  const maybeBatch = body as { items?: z.infer<typeof projectExternalSourceItemSchema>[] };
+  const items = Array.isArray(maybeBatch.items)
+    ? maybeBatch.items
+    : [body as z.infer<typeof projectExternalSourceItemSchema>];
+  const res = await saveProjectExternalScanBatch(c.env.DB, c.req.param('id'), items, USER);
+  return c.json({ ok: true, ...res });
+});
+
+api.delete('/projects/:id/external-sources/:itemId', async (c) => {
+  if (!(await getWritingProject(c.env.DB, c.req.param('id')))) return bad(c, 'not_found', 404);
+  const deleted = await deleteProjectExternalSource(c.env.DB, c.req.param('itemId'), USER);
+  return deleted ? c.json({ ok: true }) : bad(c, 'not_found', 404);
+});
+
+// ---------------------------------------------------------------------------
+// P4-D 三级权威信源白名单与引源偏好图谱
+// ---------------------------------------------------------------------------
+
+api.get('/sources/trusted', async (c) => {
+  const q = c.req.query();
+  const items = await listTrustedSources(c.env.DB, {
+    tier: q.tier || undefined,
+    category: q.category || undefined,
+    paywall_type: q.paywall_type || undefined,
+    enabled_only: q.enabled_only === 'true',
+    q: q.q || undefined,
+  });
+  return c.json({
+    items,
+    counts: {
+      total: items.length,
+      tier1_official: items.filter((i) => i.tier === 'tier1_official').length,
+      tier2_scholarly_thinktank: items.filter((i) => i.tier === 'tier2_scholarly_thinktank').length,
+      tier3_media: items.filter((i) => i.tier === 'tier3_media').length,
+      blocked: items.filter((i) => i.tier === 'blocked').length,
+      paywall: items.filter((i) => i.tier !== 'blocked' && i.paywall_type === 'paywall').length,
+    },
+  });
+});
+
+api.post('/sources/trusted', async (c) => {
+  const body = await parseBody(c, trustedSourcePayloadSchema);
+  if (body instanceof Response) return body;
+  const source = await createTrustedSource(c.env.DB, body, USER);
+  return c.json({ ok: true, source });
+});
+
+api.patch('/sources/trusted/:id', async (c) => {
+  const body = await parseBody(c, trustedSourcePatchSchema);
+  if (body instanceof Response) return body;
+  const source = await updateTrustedSource(c.env.DB, c.req.param('id'), body, USER);
+  return source ? c.json({ ok: true, source }) : bad(c, 'not_found', 404);
+});
+
+api.delete('/sources/trusted/:id', async (c) => {
+  const deleted = await deleteTrustedSource(c.env.DB, c.req.param('id'), USER);
+  return deleted ? c.json({ ok: true }) : bad(c, 'not_found', 404);
+});
+
+api.get('/sources/citation-patterns', async (c) => {
+  const q = c.req.query();
+  const items = await listCitationPatterns(c.env.DB, {
+    journal_id: q.journal_id || undefined,
+    paper_id: q.paper_id || undefined,
+    origin_type: q.origin_type || undefined,
+    cited_channel_type: q.cited_channel_type || undefined,
+    review_status: q.review_status || undefined,
+    limit: q.limit ? Number(q.limit) : 150,
+  });
+  return c.json({ items });
+});
+
+api.post('/sources/citation-patterns', async (c) => {
+  const body = await parseBody(
+    c,
+    z.union([
+      z.object({ patterns: z.array(citationPatternPayloadSchema).min(1).max(30) }),
+      citationPatternPayloadSchema,
+    ]),
+  );
+  if (body instanceof Response) return body;
+  const maybeBatch = body as { patterns?: z.infer<typeof citationPatternPayloadSchema>[] };
+  const patterns = Array.isArray(maybeBatch.patterns)
+    ? maybeBatch.patterns
+    : [body as z.infer<typeof citationPatternPayloadSchema>];
+  const items = await saveCitationPatternsBatch(c.env.DB, patterns, USER);
+  return c.json({ ok: true, items });
+});
+
+api.patch('/sources/citation-patterns/:id', async (c) => {
+  const body = await parseBody(c, citationPatternPatchSchema);
+  if (body instanceof Response) return body;
+  const pattern = await updateCitationPattern(c.env.DB, c.req.param('id'), body, USER);
+  return pattern ? c.json({ ok: true, pattern }) : bad(c, 'not_found', 404);
+});
+
+api.delete('/sources/citation-patterns/:id', async (c) => {
+  const deleted = await deleteCitationPattern(c.env.DB, c.req.param('id'), USER);
+  return deleted ? c.json({ ok: true }) : bad(c, 'not_found', 404);
+});
+
+api.get('/journals/:id/citation-stats', async (c) => {
+  const journal = await getJournal(c.env.DB, c.req.param('id'));
+  if (!journal) return bad(c, 'not_found', 404);
+  const [empirical, patterns] = await Promise.all([
+    analyzeEmpiricalCitations(c.env.DB, { journal_id: journal.id }),
+    listCitationPatterns(c.env.DB, { journal_id: journal.id, limit: 100 }),
+  ]);
+  return c.json({ journal, empirical, patterns });
+});
 
 // ---------------------------------------------------------------------------
 // 访问令牌

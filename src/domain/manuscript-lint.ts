@@ -1,4 +1,10 @@
 import {
+  evaluateUrlAgainstWhitelist,
+  extractUrlsFromText,
+  hasAiSearchTrackingParam,
+  type TrustedSourceRow,
+} from '../db/sources';
+import {
   CITATION_EXPORT_STYLE_LABELS,
   type CitationExportStyle,
   type ConcreteCitationMode,
@@ -248,6 +254,7 @@ export interface LintEvidenceLite {
   paper_id: string | null;
   excerpt: string | null;
   source_citation: string | null;
+  bib_url?: string | null;
   has_bibliography: boolean;
 }
 
@@ -272,6 +279,7 @@ export interface RunManuscriptLintInput {
   sections: LintSectionInput[];
   orphan_section_keys: string[];
   evidence: LintEvidenceLite[];
+  trusted_sources?: TrustedSourceRow[];
   style_cards: { id: string; original_excerpt: string }[];
   core_concepts: string[];
   journal: {
@@ -604,11 +612,13 @@ export function runDeterministicManuscriptLint(input: RunManuscriptLintInput): M
     });
   }
 
-  // 5. 全局证据台账印刷页码与缺口复核
+  // 5. 全局证据台账印刷页码、三级权威信源白名单与缺口复核
   let verifiedCitedCount = 0;
   let externalCitedCount = 0;
+  let tier3MediaCitedCount = 0;
   const missingPrintedPages: string[] = [];
   const externalMissingBib: string[] = [];
+  const unlistedDomainsCited: { code: string; host: string }[] = [];
 
   for (const code of allCitedCodesOrdered) {
     const ev = evByCode.get(code);
@@ -624,6 +634,62 @@ export function runDeterministicManuscriptLint(input: RunManuscriptLintInput): M
         externalMissingBib.push(code);
       }
     }
+
+    const evUrls = [...new Set([...extractUrlsFromText(ev.source_citation), ...(ev.bib_url?.trim() ? [ev.bib_url.trim()] : [])])];
+    let hitTier3 = false;
+    for (const u of evUrls) {
+      if (hasAiSearchTrackingParam(u)) {
+        issues.push({
+          severity: 'blocker',
+          category: 'citation_integrity',
+          code: 'ai_tracking_url_in_citation',
+          section_key: null,
+          message: `已引用证据 [[${code}]] 的注释 URL 含有 AI 搜索追踪参数（${u}），正式投稿严禁带此类追踪尾缀。`,
+          suggestion: '通过 update_evidence 去除 ?utm_source=... 等追踪参数并直接核验原始权威页面。',
+        });
+      }
+      if (input.trusted_sources && input.trusted_sources.length > 0) {
+        const evaluated = evaluateUrlAgainstWhitelist(u, input.trusted_sources);
+        if (evaluated.effective_tier === 'blocked') {
+          issues.push({
+            severity: 'blocker',
+            category: 'citation_integrity',
+            code: 'blocked_external_source',
+            section_key: null,
+            message: `已引用证据 [[${code}]] 命中禁引黑名单域名“${evaluated.matched_source!.domain_pattern}”（${evaluated.matched_source!.name}）。`,
+            suggestion: evaluated.matched_source!.usage_rule ?? '替换为一级官方公报或二级同行评议学术文献/权威智库一手源。',
+          });
+        } else if (evaluated.effective_tier === 'unlisted' && evaluated.host) {
+          unlistedDomainsCited.push({ code, host: evaluated.host });
+        } else if (evaluated.effective_tier === 'tier3_media') {
+          hitTier3 = true;
+        }
+      }
+    }
+    if (hitTier3) tier3MediaCitedCount++;
+  }
+
+  if (unlistedDomainsCited.length > 0) {
+    issues.push({
+      severity: 'warning',
+      category: 'citation_integrity',
+      code: 'unlisted_external_domain',
+      section_key: null,
+      message: `以下已引用外部链接所属域名尚未列入三级权威信源白名单：${unlistedDomainsCited.map((d) => `[[${d.code}]](${d.host})`).join('、')}。`,
+      suggestion: '请核查其机构权威性；确属权威来源可在管理后台「信源与引源」补充白名单，否则建议回溯一级/二级一手源。',
+    });
+  }
+
+  if (allCitedCodesOrdered.length >= 4 && tier3MediaCitedCount / allCitedCodesOrdered.length > 0.3) {
+    const sharePct = Math.round((tier3MediaCitedCount / allCitedCodesOrdered.length) * 100);
+    issues.push({
+      severity: 'warning',
+      category: 'journal_compliance',
+      code: 'tier3_media_overreliance',
+      section_key: null,
+      message: `全稿已引用证据中三级媒体报道占比达 ${sharePct}%（${tier3MediaCitedCount}/${allCitedCodesOrdered.length}），超出学术期刊常规上限（30%）。`,
+      suggestion: '国内国关核心期刊要求核心政策与数据论断回溯一级政府/国际组织公报与二级学术文献/智库报告，媒体报道仅宜辅证事件时点。',
+    });
   }
 
   if (missingPrintedPages.length > 0) {

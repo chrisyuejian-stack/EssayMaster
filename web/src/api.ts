@@ -532,6 +532,7 @@ export interface ProjectStateResponse {
     needs_user: number;
     attachment_count: number;
   };
+  external_scan?: ProjectExternalScanSummary;
   section_progress: {
     section_key: string;
     heading: string;
@@ -645,4 +646,138 @@ export interface ManuscriptLintResponse {
   }[];
   report_md: string;
 }
+
+export interface TrustedSourceItem {
+  id: string;
+  name: string;
+  domain_pattern: string;
+  tier: 'tier1_official' | 'tier2_scholarly_thinktank' | 'tier3_media' | 'blocked';
+  tier_label: string;
+  source_category: string;
+  category_label: string;
+  region: string | null;
+  paywall_type: 'free' | 'metered' | 'paywall';
+  paywall_label: string;
+  usage_rule: string | null;
+  citation_example: string | null;
+  enabled: boolean;
+  created_by: string;
+  client: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface TrustedSourcesListResponse {
+  items: TrustedSourceItem[];
+  counts: {
+    total: number;
+    tier1_official: number;
+    tier2_scholarly_thinktank: number;
+    tier3_media: number;
+    blocked: number;
+    paywall: number;
+  };
+}
+
+export interface CitationPatternItem {
+  id: string;
+  origin_type: 'journal_synthesis' | 'library_paper' | 'external_report';
+  origin_type_label: string;
+  journal_id: string | null;
+  journal_name: string | null;
+  paper_id: string | null;
+  paper_title: string | null;
+  external_origin_name: string | null;
+  cited_channel_type: string;
+  cited_channel_label: string;
+  preferred_outlets: string[];
+  citation_role: string;
+  how_cited_convention: string;
+  sample_footnote: string | null;
+  frequency_pct: number | null;
+  taboo_or_pitfall: string | null;
+  created_by: string;
+  client: string | null;
+  model: string | null;
+  review_status: 'draft' | 'approved' | 'rejected';
+  created_at: string;
+  updated_at: string;
+  reviewed_at: string | null;
+}
+
+export interface EmpiricalCitationProfile {
+  paper_count: number;
+  total_footnotes: number;
+  repeat_shorthand_count: number;
+  url_footnote_count: number;
+  access_date_style: string | null;
+  channel_breakdown: {
+    channel: string;
+    label: string;
+    count: number;
+    share_pct: number;
+    top_outlets: { name: string; count: number }[];
+    sample_footnotes: string[];
+  }[];
+  top_domains: { domain: string; tier: string; count: number }[];
+  top_zh_journals: { name: string; count: number }[];
+  top_en_outlets: { name: string; count: number }[];
+  flagged_unreliable_urls: string[];
+}
+
+export interface JournalCitationStatsResponse {
+  journal: Journal;
+  empirical: EmpiricalCitationProfile;
+  patterns: CitationPatternItem[];
+}
+
+export interface ProjectExternalSourceItem {
+  id: string;
+  project_id: string;
+  title: string;
+  url: string | null;
+  domain: string | null;
+  trusted_source_id: string | null;
+  trusted_source_name?: string | null;
+  tier: string;
+  tier_label: string;
+  source_category: string;
+  authors_or_org: string | null;
+  pub_year: number | null;
+  pub_date: string | null;
+  access_status: 'fetched_fulltext' | 'abstract_only_paywall' | 'metadata_only_paywall';
+  access_status_label: string;
+  paywall_notice: string | null;
+  summary: string;
+  key_claims_or_data: string | null;
+  upstream_citations: {
+    title: string;
+    outlet_or_org?: string | null;
+    channel_type?: string | null;
+    url?: string | null;
+    how_used?: string | null;
+  }[];
+  attachment_id: string | null;
+  created_at: string;
+}
+
+export interface ProjectExternalScanSummary {
+  completed: boolean;
+  total: number;
+  fetched_fulltext_count: number;
+  paywall_needed_count: number;
+  by_tier: Record<string, number>;
+  paywall_items: {
+    id: string;
+    title: string;
+    authors_or_org: string | null;
+    pub_year: number | null;
+    domain: string | null;
+    url: string | null;
+    access_status: string;
+    paywall_notice: string | null;
+  }[];
+  items: ProjectExternalSourceItem[];
+}
+
 

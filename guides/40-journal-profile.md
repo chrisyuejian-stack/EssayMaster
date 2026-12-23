@@ -15,14 +15,15 @@
 
 ## 二、标准归纳步骤
 
-### 步骤 1：拉取该刊实证语料统计与既有档案
-1. 调用 `get_journal_profile(journal="期刊名")`：
+### 步骤 1：拉取该刊实证语料统计、页下注引源分布与既有档案
+1. 调用 `get_journal_profile(journal="期刊名")` 与 `analyze_citation_sources(journal="期刊名")`：
    - 查看 `current_profile`（若已有 `approved` 版本，阅读其既有结论，找出新入库论文带来的增量修正点）与 `pending_draft`；
-   - 仔细研读返回的 `corpus_stats`：入库篇数、平均页数、各模块卡片分布（`section_distribution`）、高频修辞动作占比（`top_rhetorical_moves`）、常见理论流派与研究方法。
+   - 仔细研读返回的 `corpus_stats`（入库篇数、平均页数、各模块卡片分布、高频修辞动作占比、常见理论流派与研究方法）；
+   - 重点审阅 `empirical_citations`（七大引源渠道实测占比、高频被引外文/中文期刊、高频官方与智库域名、访问日期体例）。
 2. 调用 `list_papers(journal="期刊名", limit=30)`，并对代表性论文调用 `get_paper_dossier` 查看其 `analysis.section_outline`（各节标题命名方式、节数、各节页数占比）与 `notes` 中 Jasmine 留下的期刊点评。
 3. 调用 `list_style_cards(journal="期刊名", limit=40)` 抽样审阅该刊在 `introduction`、`literature_review`、`theory_framework`、`case_tracing` 与 `footnote_debate` 中的典型句法骨架与连接词。
 
-### 步骤 2：起草六维期刊风格档案
+### 步骤 2：起草六维期刊风格档案 + 沉淀该刊引源偏好规则
 
 | 字段 | 归纳规范（务必具体、可操作，拒绝放之四海皆准的空话） |
 |---|---|
@@ -30,15 +31,13 @@
 | `structure_patterns` | **篇章结构模式（Markdown）**：常见总页数区间、标准分节结构（如“五节式：引言不设一级标题直入问题 → 既有解释批判 → 双变量分析框架 → 双案例过程追踪 → 结论与理论外推”）、各部分大致篇幅比例、小标题命名风格（概念对仗型 vs. 命题陈述型）。 |
 | `preferred_moves` | **高频修辞动作偏好**：结合 `corpus_stats.top_rhetorical_moves` 数据，点明该刊在破题、文献对话、机制递进与页下注商榷中最青睐的推进套路。 |
 | `stylistic_traits` | **句法与语域特征**：句子长短与复句衔接节奏、理论抽象术语与经验史料/数据的配比、常用高频学术连接词组、脚注承载的信息功能（纯出处核查 vs. 实质性学术商榷与概念边界防御）。 |
-| `taboos` | **该刊忌讳的写法**：例如“忌在学理刊结尾生硬嫁接大段政策建议口号”“忌按学者人名罗列教材式文献综述”“忌有相关无机制的黑箱断言”“忌生硬西式被动语态翻译腔”。 |
-| `citation_format` | **注释与引文体例细则**：对照该刊论文的 `footnote_text`，写明页下注/尾注编号方式（每页重新 `①②③` 还是通篇连续编号）、中文期刊/专著/译著/外文文献/官方网页的首次引用与再次引用（如“同上”“参见……第 X 页”）标点规范。 |
+| `taboos` | **该刊忌讳的写法**：例如“忌在学理刊结尾生硬嫁接大段政策建议口号”“忌按学者人名罗列教材式文献综述”“忌有相关无机制的黑箱断言”“忌生硬西式被动语态翻译腔”“忌核心战略论断依赖国内二手编译报道而不溯源白宫/国防部英文原件”。 |
+| `citation_format` | **注释体例与引源渠道偏好**：结合 `empirical_citations` 实测数据，写明页下注编号方式、各类渠道（一手政府公报 / 外文顶刊专著 / 中文核心期刊 / 权威智库 / 行业媒体）的证据分工与占比偏好，以及首次引用、连续短注（“同上”）、隔注短注与网络访问日期的精确标点规范。 |
 
-### 步骤 3：征询 Jasmine 并写入新版本（必经节点）
-1. **每次生成新版本前必须先在对话中向 Jasmine 展示档案草稿摘要**（尤其是与上一版相比新增或修正的判断），询问她是否有个人审稿/投稿体感需要补充。
+### 步骤 3：征询 Jasmine、写入新版本并沉淀 `citation_source_patterns`
+1. **每次生成新版本前必须先在对话中向 Jasmine 展示档案草稿摘要**（含该刊核心引源渠道特征），询问她是否有个人审稿/投稿体感需要补充。
 2. Jasmine 补充的任何经验判断，先用 `add_note(target_type="journal", target_id=..., author="user")` 原话留痕，并融入档案字段。
-3. 取得同意后调用 `update_journal_profile` 提交新版本：
-   - 明确传入本次依据的 `based_on_paper_ids`；
-   - 服务器会自动递增 `version`（`v1` → `v2` → …）。若该刊此前已有 `approved` 版本，AI 新提交的草稿会作为待审新版本保留，待 Jasmine 在后台「期刊」页点击“认可”后自动切换为当前生效版本（`is_current = true`），绝不静默冲掉已定稿档案。
+3. 取得同意后调用 `update_journal_profile` 提交新版本（明确传入 `based_on_paper_ids`），并同步调用 `save_citation_patterns(origin_type="journal_synthesis", journal_id=...)` 将该刊各主要引源渠道的 **偏好出处（`preferred_outlets`）、论证职能（`citation_role`）、引用句法与格式惯例（`how_cited_convention`）、真实页下注示例（`sample_footnote`）与引源红线（`taboo_or_pitfall`）** 结构化沉淀入库。
 
 ---
 

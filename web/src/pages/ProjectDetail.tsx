@@ -16,11 +16,12 @@ import {
   type ManuscriptLintResponse,
   type ProjectArtifactFull,
   type ProjectAttachmentItem,
+  type ProjectExternalScanSummary,
   type ProjectStateResponse,
 } from '../api';
 import { fmtSize, fmtTime, inputValue, Loading, TableScroll, useAsync } from '../components/ui';
 
-type DetailTab = 'stages' | 'evidence' | 'meta' | 'export';
+type DetailTab = 'stages' | 'external' | 'evidence' | 'meta' | 'export';
 
 const PROJECT_STATUS_LABELS: Record<string, string> = {
   active: '进行中',
@@ -104,6 +105,12 @@ export function ProjectDetail({ id }: { id: string }) {
                   {j.profile ? ` · 档案 v${j.profile.version}` : ' · 无档案'}）
                 </span>
               ))}
+              {st.external_scan && (
+                <span class={`badge wrap ${st.external_scan.completed ? 'ok' : 'warn'}`}>
+                  近3—5年外部权威摸底：{st.external_scan.total} 条（公开全文 {st.external_scan.fetched_fulltext_count} · 付费墙待补{' '}
+                  {st.external_scan.paywall_needed_count}）
+                </span>
+              )}
               <span class="badge wrap">
                 证据台账：{st.evidence_summary.total} 条（已核验 {st.evidence_summary.verified} · 外部{' '}
                 {st.evidence_summary.unverified_external} · 缺口 {st.evidence_summary.needs_user}）
@@ -133,9 +140,36 @@ export function ProjectDetail({ id }: { id: string }) {
             </div>
           </div>
 
+          {st.external_scan && st.external_scan.paywall_needed_count > 0 && (
+            <div class="notice small" style={{ borderColor: '#e6c88a', background: '#fdf6e7' }}>
+              <div class="row between" style={{ marginBottom: '6px' }}>
+                <strong>
+                  ⚠️ 付费墙边界待补材料提醒（共 {st.external_scan.paywall_needed_count} 项）：以下权威来源受限于付费墙仅获取题录/摘要，若需作为正文关键引证，请上传全文 PDF 至「上传论文」或本项目「外部附件」
+                </strong>
+                <button class="small" onClick={() => setTab('external')}>
+                  查看完整外部检索台账 →
+                </button>
+              </div>
+              <ul class="list-plain">
+                {st.external_scan.paywall_items.slice(0, 6).map((pw) => (
+                  <li key={pw.id}>
+                    <strong>{pw.title}</strong>
+                    <span class="muted">
+                      （{pw.authors_or_org ?? pw.domain ?? '付费库'} {pw.pub_year ?? ''}）
+                    </span>
+                    {pw.paywall_notice && <div class="muted">{pw.paywall_notice}</div>}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+
           <div class="tabs">
             <button class={tab === 'stages' ? 'active' : ''} onClick={() => setTab('stages')}>
               阶段产物与分节稿
+            </button>
+            <button class={tab === 'external' ? 'active' : ''} onClick={() => setTab('external')}>
+              近3—5年外部权威摸底 ({st.external_scan?.total ?? 0})
             </button>
             <button class={tab === 'evidence' ? 'active' : ''} onClick={() => setTab('evidence')}>
               证据台账与附件 ({st.evidence_summary.total} / {st.evidence_summary.attachment_count})
@@ -155,6 +189,14 @@ export function ProjectDetail({ id }: { id: string }) {
               selectedArtifactId={selectedArtifactId}
               onSelectArtifact={setSelectedArtifactId}
               onReload={async () => {
+                await stateReq.reload();
+              }}
+            />
+          )}
+          {tab === 'external' && (
+            <ExternalScanTab
+              projectId={id}
+              onChanged={async () => {
                 await stateReq.reload();
               }}
             />
@@ -1003,3 +1045,143 @@ function LintAndExportTab({
     </div>
   );
 }
+
+// ---------------------------------------------------------------------------
+// Tab：近 3—5 年外部权威信源摸底与付费墙边界台账
+// ---------------------------------------------------------------------------
+
+function extTierBadge(tier: string): string {
+  if (tier === 'tier1_official') return 'ok';
+  if (tier === 'tier2_scholarly_thinktank') return 'triaged';
+  if (tier === 'tier3_media') return 'warn';
+  if (tier === 'blocked') return 'bad';
+  return '';
+}
+
+function ExternalScanTab({ projectId, onChanged }: { projectId: string; onChanged: () => Promise<void> }) {
+  const scanReq = useAsync(() => api.get<ProjectExternalScanSummary>(`/projects/${projectId}/external-sources`), [projectId]);
+  const [filterMode, setFilterMode] = useState<'all' | 'paywall' | 'fulltext'>('all');
+  const [errMsg, setErrMsg] = useState<string | null>(null);
+
+  const handleDelete = async (itemId: string, title: string) => {
+    if (!confirm(`确定移除外部检索条目「${title}」吗？`)) return;
+    setErrMsg(null);
+    try {
+      await api.del(`/projects/${projectId}/external-sources/${itemId}`);
+      await Promise.all([scanReq.reload(), onChanged()]);
+    } catch (e) {
+      setErrMsg(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  const scan = scanReq.data;
+  const filtered = (scan?.items ?? []).filter((it) => {
+    if (filterMode === 'paywall') return it.access_status !== 'fetched_fulltext';
+    if (filterMode === 'fulltext') return it.access_status === 'fetched_fulltext';
+    return true;
+  });
+
+  return (
+    <Loading error={scanReq.error} loading={scanReq.loading && !scan}>
+      <div>
+        {errMsg && (
+          <div class="notice small error" style={{ borderColor: '#f0c6c2' }}>
+            {errMsg}
+          </div>
+        )}
+        <div class="panel">
+          <div class="row between" style={{ marginBottom: '10px' }}>
+            <div>
+              <h2 style={{ margin: 0 }}>立项近 3—5 年外部权威信源摸底台账</h2>
+              <div class="muted small">
+                AI 立项时强制检索的政府/国际组织公报（一级）、权威智库报告与核心期刊/数据库（二级）、官方与行业权威媒体报道（三级），以及顺藤摸瓜提取的上游引用与付费墙边界清单。
+              </div>
+            </div>
+            <div class="row">
+              <select value={filterMode} onChange={(e) => setFilterMode(inputValue(e) as 'all' | 'paywall' | 'fulltext')}>
+                <option value="all">全部检索项 ({scan?.total ?? 0})</option>
+                <option value="paywall">仅付费墙待补全文 ({scan?.paywall_needed_count ?? 0})</option>
+                <option value="fulltext">已获取公开全文 ({scan?.fetched_fulltext_count ?? 0})</option>
+              </select>
+              <a href="#/sources" class="btn small">
+                配置三级权威信源白名单 →
+              </a>
+            </div>
+          </div>
+
+          {filtered.length === 0 ? (
+            <div class="muted small">
+              当前暂无匹配的外部检索记录。在 MCP 客户端中立项并推进至文献版图前，AI 会自动检索近 3—5 年外部权威材料并登记于此。
+            </div>
+          ) : (
+            <div class="chain-list">
+              {filtered.map((it) => {
+                const isPaywall = it.access_status !== 'fetched_fulltext';
+                return (
+                  <div
+                    key={it.id}
+                    class="chain-step"
+                    style={isPaywall ? { borderLeftColor: 'var(--warn)', background: '#fffcf5' } : undefined}
+                  >
+                    <div class="row between" style={{ marginBottom: '6px' }}>
+                      <div class="row">
+                        <span class={`badge ${extTierBadge(it.tier)}`}>{it.tier_label}</span>
+                        <span class={`badge ${isPaywall ? 'warn' : 'ok'}`}>{it.access_status_label}</span>
+                        {it.pub_year && <span class="badge">{it.pub_date || `${it.pub_year} 年`}</span>}
+                        {it.authors_or_org && <span class="muted small">{it.authors_or_org}</span>}
+                        {it.domain && <span class="mono muted small">({it.domain})</span>}
+                      </div>
+                      <button class="small danger" onClick={() => void handleDelete(it.id, it.title)}>
+                        移除
+                      </button>
+                    </div>
+
+                    <div style={{ fontWeight: 600, marginBottom: '4px' }}>
+                      {it.url ? (
+                        <a href={it.url} target="_blank" rel="noreferrer">
+                          {it.title} ↗
+                        </a>
+                      ) : (
+                        it.title
+                      )}
+                    </div>
+
+                    <div class="small" style={{ marginBottom: '6px' }}>
+                      {it.summary}
+                    </div>
+
+                    {it.key_claims_or_data && (
+                      <div class="snippet small">
+                        <strong>关键论断 / 数据节点：</strong>
+                        {it.key_claims_or_data}
+                      </div>
+                    )}
+
+                    {isPaywall && it.paywall_notice && (
+                      <div class="small" style={{ color: 'var(--warn)', marginTop: '4px', fontWeight: 600 }}>
+                        ⚠️ 付费墙提醒：{it.paywall_notice}
+                      </div>
+                    )}
+
+                    {it.upstream_citations.length > 0 && (
+                      <div class="small" style={{ marginTop: '6px' }}>
+                        <span class="muted">顺藤摸瓜提取并沉淀的上游一手引源：</span>
+                        {it.upstream_citations.map((u, idx) => (
+                          <span key={idx} class="connector-chip" style={{ marginRight: '4px', marginTop: '2px' }}>
+                            {u.outlet_or_org ? `[${u.outlet_or_org}] ` : ''}
+                            {u.title}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      </div>
+    </Loading>
+  );
+}
+

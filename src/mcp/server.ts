@@ -54,14 +54,18 @@ import {
 import {
   analysisSchema,
   bibliographicPatchSchema,
+  citationPatternPayloadSchema,
   journalProfilePayloadSchema,
+  projectExternalSourceItemSchema,
   projectFrontMatterSchema,
   projectPreferencesSchema,
   styleCardPayloadSchema,
   theoryModelPayloadSchema,
+  trustedSourcePayloadSchema,
 } from '../schemas';
 import { assembleManuscript, lintManuscript } from '../db/manuscript';
 import {
+  checkGate,
   createWritingProject,
   getArtifact,
   getArtifactByVersion,
@@ -86,12 +90,28 @@ import {
 } from '../db/evidence';
 import { buildTopicLandscape, checkTopicNovelty, importExternalRadar, renderLandscapeMd } from '../db/landscape';
 import { getSectionBrief } from '../db/section-brief';
+import {
+  analyzeEmpiricalCitations,
+  createTrustedSource,
+  evaluateUrlAgainstWhitelist,
+  extractHostFromUrl,
+  hasAiSearchTrackingParam,
+  listCitationPatterns,
+  listTrustedSources,
+  normalizeDomainPattern,
+  saveCitationPatternsBatch,
+  saveProjectExternalScanBatch,
+  summarizeProjectExternalScan,
+  updateTrustedSource,
+} from '../db/sources';
 import { RADAR_FORMATS } from '../domain/radar';
 import {
   ARTIFACT_KIND_LABELS,
   ARTIFACT_KINDS,
   ATTACHMENT_KINDS,
   CITATION_EXPORT_STYLES,
+  CITATION_ORIGIN_TYPES,
+  CITED_CHANNEL_TYPES,
   EVIDENCE_KINDS,
   EVIDENCE_STATUSES,
   FACETS,
@@ -103,29 +123,32 @@ import {
   NOTE_TARGETS,
   PAPER_STATUSES,
   PAPER_STATUS_LABELS,
+  PAYWALL_TYPES,
   PROJECT_STATUSES,
   REVIEW_STATUSES,
   SECTION_TYPES,
+  TRUSTED_SOURCE_CATEGORIES,
+  TRUSTED_SOURCE_TIERS,
   WRITABLE_ARTIFACT_KINDS,
 } from '../shared/constants';
 import type { PaperStatus } from '../shared/constants';
 import { GUIDE_STAGES, GUIDES } from './guides';
 
-export const SERVER_VERSION = '0.7.0';
+export const SERVER_VERSION = '0.8.0';
 
 const INSTRUCTIONS = `EssayMaster：管理员兼研究者 Jasmine 的国际关系（中文 CSSCI / 英文 SSCI）论文资料库、深度解构与协同写作引擎。
 【自然语言指令路由】用户（Jasmine）只用简短日常自然语言下达指令（如“开始精读新上传的论文”“精读《某刊》一次10篇”“归纳《世界经济与政治》风格档案”“帮我按《外交评论》风格写一段文献综述”），无需用户输入工具名或流程细节。你必须自动识别意图，并在进入任一环节前主动调用 get_reading_guide(stage) 拉取内部质量标准严格执行：
 - 首次开始工作 / 盘点待处理论文 / “开始精读……” → 先调 get_reading_guide("overview")，再调 start_session（复述上次 open_questions）与 corpus_overview / list_papers；
-- 【精读直连入库与四件套质量标准】精读单篇或批量论文时默认流线化直连入库（无需逐篇停顿等用户确认，除非期刊无法识别、PDF 严重乱码或未经授权需覆盖 approved 记录）。每篇完整精读必须交付以下“四件套”：
+- 【精读直连入库与四件套质量标准】精读单篇或批量论文时默认流线化直连入库（无需逐篇停顿等用户确认，除非期刊无法识别、PDF 严重乱码或未经授权需覆盖 approved 记录）。每篇完整精读必须交付以下“四件套”（并同步提炼该文独特的引源偏好调 save_citation_patterns 入库）：
   1. 阶段 1 分拣与全维度标签 → 调 get_reading_guide("triage")，分批 read_paper_pages（每次 ≤${MAX_PAGES_PER_READ} 页，含页下注），复核初筛草稿偏差与页码 offset 后 save_triage + tag_paper（标签须配齐 subfield + methodology + topic，以及适用时的 paradigm 与 region；词表暂缺时立即调 propose_term 创建后当场绑定，严禁因词条处于 proposed 待审状态而留空！）；
   2. 阶段 2 理论与因果机制 → 调 get_reading_guide("theory")，保存高保真对称结构的 save_theory_model（有理论流派依托或对话时必须绑定 active 或 proposed 的 paradigm，严禁因待审留空；competing_explanations 尽量补全代表学者；scope_conditions 统一拆分为【作者明示边界】与【识别与证据边界】两层）；
   3. 阶段 3 高迁移度去事实化文法卡片 → 调 get_reading_guide("style")，跨模块（含 footnote_debate 页下注商榷/界定卡）精选 12–20 张卡片调 save_style_cards（original_excerpt 须连续逐字匹配，abstract_skeleton 忠实保留期刊句法结构且零专名/年份残留，connectors 必须独立提炼“……”纯关联词骨架、严禁原样复制 abstract_skeleton，usage_notes 聚焦写作修辞场景与审稿防御）；
-  4. 阶段 4 法医级深度审读长笔记（必交！）→ 每篇精读收尾必须调用 add_note(target_type="paper", author="ai", kind="insight") 写入一篇 1200–2000 字结构化审读报告，固定涵盖：① 核心理论增量与初筛复核、② 概念操作化与编码独立性审计、③ 案例时序/计量识别对账、④ 可转化为新选题的理论靶点、⑤ 一手源与引证安全待核清单；
-- 期刊风格归纳与跨刊对比 → 必先调 get_reading_guide("journal_profile")，配合 get_journal_profile / compare_journals，先向用户展示六维草稿征得同意后再调 update_journal_profile；
-- 协同写作与去 AI 润色 → 必先调 get_reading_guide("writing")，组合 query_theory_matrix + get_journal_profile + fetch_style_cards（只学句法骨架、严禁照搬原句史实）+ verify_citation（逐处核查原文与印刷页码并生成合规页下注）；
-- 论文产线 S0–S4（“我想写一篇关于……投《某刊》”“帮我想几个选题”）→ 必先调 get_reading_guide("project")，create_writing_project 生成立项卡 → 确认后 get_reading_guide("project_topic") + build_topic_landscape → 候选选题逐个 check_topic_novelty → save_project_artifact(topic_candidates)，由 Jasmine 选题；之后 get_reading_guide("project_argument") 搭论证框架、get_reading_guide("project_outline") 出期刊化结构；
-- 论文产线 S5–S6（“准备证据台账 / 看看缺什么材料”“这节我补一份材料”“开始写第一节 / 写《……》这一节”）→ 必先调 get_reading_guide("project_drafting")；先用 verify_citation + add_evidence 建立证据台账（库内缺口以 status="needs_user" 登记请 Jasmine 补充，她补材料后用 add_evidence / update_evidence 入账），再逐节调 get_section_brief(section_key) 起草（正文每处引注必须挂 [[E..]] 编号，只学句法骨架不抄原句）→ save_project_artifact(kind="section_draft", section_key=...) → 展示给 Jasmine 审读；
-- 论文产线 S7–S8（“统稿检查一下 / 模拟审稿”“把摘要和关键词补上”“导出成稿 / 出 Word”）→ 必先调 get_reading_guide("project_review")；先调 lint_manuscript 做全稿体检并修复任何硬性阻断 blocker，配合 update_project_metadata 补齐中英文标题/摘要/关键词/作者/基金注，再以主投期刊匿名外审视角生成 save_project_artifact(kind="review_report") 向 Jasmine 汇报；经她明确确认后调 assemble_manuscript 拼装全文并生成 Markdown (.md) 与带原生页下注的 Word (.docx) 成稿快照供后台下载。严格门禁：产线每阶段及每一节均须经 Jasmine 明确认可（review_project_artifact，附她原话）才能推进；
+  4. 阶段 4 法医级深度审读长笔记（必交！）→ 每篇精读收尾必须调用 add_note(target_type="paper", author="ai", kind="insight") 写入一篇 1200–2000 字结构化审读报告，固定涵盖：① 核心理论增量与初筛复核、② 概念操作化与编码独立性审计、③ 案例时序/计量识别对账、④ 可转化为新选题的理论靶点、⑤ 一手源与引证安全待核清单（若有代表性引源偏好可同步调 save_citation_patterns 沉淀）；
+- 期刊风格归纳与引源偏好沉淀 → 必先调 get_reading_guide("journal_profile")，配合 get_journal_profile / analyze_citation_sources / compare_journals，归纳六维风格档案的同时，利用 save_citation_patterns 沉淀该刊“从哪里引、用来证什么、喜欢如何引、引源忌讳”；风格档案须先向用户展示草稿征得同意后再调 update_journal_profile；
+- 协同写作与去 AI 润色 → 必先调 get_reading_guide("writing")，组合 query_theory_matrix + get_journal_profile + query_citation_patterns + fetch_style_cards（只学句法骨架、严禁照搬原句史实）+ verify_citation（逐处核查原文与印刷页码并生成合规页下注）；
+- 论文产线 S0–S4（“我想写一篇关于……投《某刊》”“帮我想几个选题”）→ 必先调 get_reading_guide("project")，create_writing_project 生成立项卡 → 确认后调 get_reading_guide("project_topic") + list_trusted_sources，**强制先执行近 3–5 年外部权威信源检索**（覆盖一级政府/国际组织政策公报、二级权威智库报告/核心期刊/数据库、三级官方与主流媒体报道；可配合客户端联网搜索与 fetch_external_url 抓取核验页面并顺藤摸瓜提取报告中的上游权威引用 upstream_citations），调用 save_project_external_scan 登记入账，**明确向 Jasmine 列出受限于付费墙边界（CNKI / Elsevier / JSTOR / FT 等）仅获摘要的文献清单请她提供全文 PDF** → 再调 build_topic_landscape → 候选选题逐个 check_topic_novelty → save_project_artifact(topic_candidates)，由 Jasmine 选题；之后 get_reading_guide("project_argument") 搭论证框架、get_reading_guide("project_outline") 出期刊化结构；
+- 论文产线 S5–S6（“准备证据台账 / 看看缺什么材料”“这节我补一份材料”“开始写第一节 / 写《……》这一节”）→ 必先调 get_reading_guide("project_drafting")；对照三级权威信源白名单（严禁引用 blocked 黑名单域名与带 ?utm_source=chatgpt 等追踪尾缀的链接），用 verify_citation + add_evidence 建立证据台账（库内缺口或付费墙待补材料以 status="needs_user" 登记请 Jasmine 补充，她补材料后用 add_evidence / update_evidence 入账），再逐节调 get_section_brief(section_key)（内置主投期刊引源偏好指导）起草 → save_project_artifact(kind="section_draft", section_key=...) → 展示给 Jasmine 审读；
+- 论文产线 S7–S8（“统稿检查一下 / 模拟审稿”“把摘要和关键词补上”“导出成稿 / 出 Word”）→ 必先调 get_reading_guide("project_review")；先调 lint_manuscript 做全稿体检（自动拦截黑名单信源、AI 追踪链接与过度依赖三级媒体等问题）并修复任何硬性阻断 blocker，配合 update_project_metadata 补齐中英文标题/摘要/关键词/作者/基金注，再以主投期刊匿名外审视角生成 save_project_artifact(kind="review_report") 向 Jasmine 汇报；经她明确确认后调 assemble_manuscript 拼装全文并生成 Markdown (.md) 与带原生页下注的 Word (.docx) 成稿快照供后台下载。严格门禁：产线每阶段及每一节均须经 Jasmine 明确认可（review_project_artifact，附她原话）才能推进；
 - “继续写那篇……” → list_writing_projects 定位 → get_project_state，按 next_step 接续；Jasmine 粘贴 CNKI 导出题录 → import_external_radar（只作雷达，不入正式文库）；
 - 随时用 add_note(author="user") 原话记录 Jasmine 的学术判断与偏好（项目相关的传 project_id）；所有写入均填真实 client、model 与 session_id；未经授权绝不覆盖 approved 内容；收工时调用 end_session。`;
 
@@ -1271,12 +1294,18 @@ export function buildServer(ctx: Ctx): McpServer {
     {
       title: 'S1 文献版图与缺口信号',
       description:
-        '先调 get_reading_guide("project_topic")。按 3–8 个检索关键词在库内召回相关论文/理论模型/分析，返回覆盖度、相关但未精读论文、七类确定性缺口信号（G1 机制冲突、G2 边界外推、G3 弱排他竞争解释、G4 案例/区域缺口、G5 方法移植、G6 范式交叉、G7 Jasmine 遗留问题与笔记）、目标期刊画像与外部雷达匹配。save_as_artifact=true 时保存为 landscape 草稿（需立项卡已认可）。',
+        '先调 get_reading_guide("project_topic")。前置强制门禁：① 立项卡 brief 须已获 Jasmine 认可；② 须已围绕选题方向执行近 3–5 年外部权威信源检索并调用 save_project_external_scan 登记入账（同时标注付费墙边界文献提醒 Jasmine 补全文 PDF）。随后按 3–8 个检索关键词在库内召回相关论文/理论模型/分析，返回覆盖度、近 3–5 年外部扫描与付费墙边界清单、相关但未精读论文、七类确定性缺口信号（G1–G7）、目标期刊画像与外部雷达匹配。',
       inputSchema: {
         project_id: z.string().trim().min(1).max(64),
         keywords: z.array(z.string().trim().min(1).max(40)).min(1).max(10).describe('检索关键词（中文 2–8 字为宜，概念/变量/机制/区域各取几个）'),
         save_as_artifact: z.boolean().default(true),
-        skip_gate_reason: z.string().trim().max(2000).optional().describe('仅当 Jasmine 明确授权跳过门禁时，填写她的原话'),
+        skip_gate_reason: z.string().trim().max(2000).optional().describe('仅当 Jasmine 明确授权跳过立项卡门禁时，填写她的原话'),
+        skip_external_scan_reason: z
+          .string()
+          .trim()
+          .max(2000)
+          .optional()
+          .describe('仅当 Jasmine 明确要求跳过近 3–5 年外部权威信源检索直接算库内版图时，填写她的原话'),
         ...writeMeta,
       },
       annotations: { readOnlyHint: false, destructiveHint: false },
@@ -1284,6 +1313,18 @@ export function buildServer(ctx: Ctx): McpServer {
     async (a) =>
       domainGuard(async () => {
         const p = await resolveProject(a.project_id);
+        if (a.save_as_artifact) {
+          const gate = await checkGate(db, p.id, 'landscape');
+          if (!gate.open && !a.skip_gate_reason?.trim()) {
+            return fail(`门禁未开：${gate.blocking_reason}。如 Jasmine 明确授权跳过，请以她的原话填写 skip_gate_reason 重新提交。`);
+          }
+        }
+        const extSummary = await summarizeProjectExternalScan(db, p.id);
+        if (!extSummary.completed && !a.skip_external_scan_reason?.trim()) {
+          return fail(
+            '立项外部权威检索尚未执行（当前 project_external_sources 为 0 条）：新论文立项进入文献版图前，必须先围绕选题方向检索近 3–5 年相关政府政策公报（一级）、权威智库报告与核心期刊/数据库（二级）、官方与主流媒体报道（三级），调用 save_project_external_scan 登记入账，并将受限于付费墙边界（如 CNKI / Elsevier / JSTOR / FT）的文献清单明确提醒 Jasmine 提供全文 PDF。如 Jasmine 明确授权跳过外部检索，请以她的原话填写 skip_external_scan_reason。',
+          );
+        }
         const land = await buildTopicLandscape(db, { keywords: a.keywords, direction: p.direction, journal_ids: p.target_journal_ids, project_id: p.id });
         if (!a.save_as_artifact) return ok(land, '已生成文献版图（未保存）。');
         const saved = await saveProjectArtifact(
@@ -1298,9 +1339,13 @@ export function buildServer(ctx: Ctx): McpServer {
           },
           actorOf(ctx, a),
         );
+        const pwNote =
+          extSummary.paywall_needed_count > 0
+            ? `（注意：外部扫描中有 ${extSummary.paywall_needed_count} 条文献受限于付费墙边界，汇报时务必单独列出清单提醒 Jasmine 是否补充全文 PDF 入库！）`
+            : '';
         return ok(
           { artifact_id: saved.artifact.id, version: saved.artifact.version, status: saved.artifact.status, gate_skipped: saved.gate_skipped, landscape: land },
-          `已保存文献版图 v${saved.artifact.version}（草稿）。请用凝练中文向 Jasmine 汇报覆盖度、最有价值的 2–4 条缺口信号与建议补读论文，她认可后再 review_project_artifact(approve)。`,
+          `已保存文献版图 v${saved.artifact.version}（草稿）。请用凝练中文向 Jasmine 汇报库内覆盖度、近 3–5 年外部权威检索发现${pwNote}、最有价值的 2–4 条缺口信号与建议补读论文，她认可后再 review_project_artifact(approve)。`,
         );
       }),
   );
@@ -1938,6 +1983,415 @@ export function buildServer(ctx: Ctx): McpServer {
     },
   );
 
+  // ----- P4-D：三级权威信源白名单、立项近 3–5 年外部扫描与引源偏好学习 ---------
+
+  function isPrivateOrLocalHost(hostname: string): boolean {
+    const h = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    if (!h || h === 'localhost' || h === '0.0.0.0' || h === '::1' || h.endsWith('.local') || h.endsWith('.internal')) {
+      return true;
+    }
+    if (/^(?:127\.|10\.|192\.168\.|169\.254\.)/.test(h)) return true;
+    const m172 = h.match(/^172\.(\d{1,3})\./);
+    if (m172 && Number(m172[1]) >= 16 && Number(m172[1]) <= 31) return true;
+    const m100 = h.match(/^100\.(\d{1,3})\./);
+    if (m100 && Number(m100[1]) >= 64 && Number(m100[1]) <= 127) return true;
+    if (/^(?:fc|fd|fe80)/i.test(h) && h.includes(':')) return true;
+    return false;
+  }
+
+  server.registerTool(
+    'list_trusted_sources',
+    {
+      title: '查看三级权威信源白名单与付费墙/黑名单规则',
+      description:
+        '查询系统受控的三级权威信源白名单（tier1_official 政府/国际组织一手公报、tier2_scholarly_thinktank 同行评议期刊/顶级智库/权威数据库、tier3_media 官方与行业权威媒体）及 blocked 禁引黑名单与 paywall 付费墙边界说明。新论文立项执行近 3–5 年外部检索前必先调用。',
+      inputSchema: {
+        tier: z.enum(TRUSTED_SOURCE_TIERS).optional(),
+        category: z.enum(TRUSTED_SOURCE_CATEGORIES).optional(),
+        paywall_type: z.enum(PAYWALL_TYPES).optional(),
+        q: z.string().trim().max(100).optional(),
+        include_disabled: z.boolean().default(false),
+      },
+      annotations: { readOnlyHint: true },
+    },
+    async (a) => {
+      const items = await listTrustedSources(db, {
+        tier: a.tier,
+        category: a.category,
+        paywall_type: a.paywall_type,
+        enabled_only: !a.include_disabled,
+        q: a.q,
+      });
+      return ok({
+        total: items.length,
+        counts: {
+          tier1_official: items.filter((i) => i.tier === 'tier1_official').length,
+          tier2_scholarly_thinktank: items.filter((i) => i.tier === 'tier2_scholarly_thinktank').length,
+          tier3_media: items.filter((i) => i.tier === 'tier3_media').length,
+          blocked: items.filter((i) => i.tier === 'blocked').length,
+          paywall_boundary: items.filter((i) => i.tier !== 'blocked' && i.paywall_type === 'paywall').length,
+        },
+        items,
+      });
+    },
+  );
+
+  server.registerTool(
+    'upsert_trusted_source',
+    {
+      title: '新增或更新三级权威信源白名单/黑名单条目',
+      description:
+        '向三级权威信源白名单（或 blocked 黑名单）新增域名规则，或按 id / domain_pattern 更新既有条目的层级、付费墙属性、引用规则与示例（Jasmine 也可随时在后台「信源与引源」界面可视化管理）。',
+      inputSchema: {
+        id: z.string().trim().max(64).optional().describe('更新指定条目时传 ts_...；不传则按 domain_pattern 自动匹配更新或新建'),
+        ...trustedSourcePayloadSchema.shape,
+        ...writeMeta,
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false },
+    },
+    async (a) =>
+      domainGuard(async () => {
+        const actor = actorOf(ctx, a);
+        const normDomain = normalizeDomainPattern(a.domain_pattern);
+        let targetId = a.id?.trim() || null;
+        if (!targetId && normDomain) {
+          const existing = await db
+            .prepare('SELECT id FROM trusted_sources WHERE domain_pattern = ?')
+            .bind(normDomain)
+            .first<{ id: string }>();
+          if (existing) targetId = existing.id;
+        }
+        if (targetId) {
+          const updated = await updateTrustedSource(
+            db,
+            targetId,
+            {
+              name: a.name,
+              domain_pattern: a.domain_pattern,
+              tier: a.tier,
+              source_category: a.source_category,
+              region: a.region ?? null,
+              paywall_type: a.paywall_type,
+              usage_rule: a.usage_rule ?? null,
+              citation_example: a.citation_example ?? null,
+              enabled: a.enabled,
+            },
+            actor,
+          );
+          if (!updated) return fail(`未找到信源条目 ${targetId}。`);
+          return ok(updated, `已更新权威信源规则：${updated.name}（${updated.domain_pattern} · ${updated.tier_label}）。`);
+        }
+        const created = await createTrustedSource(db, a, actor);
+        return ok(created, `已新增权威信源规则：${created.name}（${created.domain_pattern} · ${created.tier_label}）。`);
+      }),
+  );
+
+  server.registerTool(
+    'fetch_external_url',
+    {
+      title: '抓取外部权威页面正文并顺藤摸瓜提取上游引用链接',
+      description:
+        '对外部公开权威网页（政府公报、智库报告页、开放期刊/媒体报道）执行安全 HTTP 抓取：① 自动对照三级权威信源白名单校验域名（命中 blocked 黑名单或含 ?utm_source=chatgpt 追踪参数直接拦截）；② 提取网页标题与清洗后正文；③ 自动识别页面外链并标注其白名单权威等级，供你顺藤摸瓜挖掘该报告/文章援引的上游一手文献（upstream_citations）；④ 若触发 401/403 或付费墙特征，自动提示按付费墙边界文献登记并提醒 Jasmine 补充全文。',
+      inputSchema: {
+        url: z.string().trim().min(8).max(1000).describe('待核验的原始 http(s) URL（请先剥离任何 ?utm_source=... 追踪参数）'),
+        max_chars: z.number().int().min(1000).max(40000).default(15000),
+      },
+      annotations: { readOnlyHint: true, openWorldHint: true },
+    },
+    async (a) =>
+      domainGuard(async () => {
+        const rawUrl = a.url.trim();
+        if (hasAiSearchTrackingParam(rawUrl)) {
+          return fail(`URL 含有 AI 搜索追踪参数（${rawUrl}），请去除追踪尾缀后再抓取原始权威页面。`);
+        }
+        let parsed: URL;
+        try {
+          parsed = new URL(rawUrl);
+        } catch {
+          return fail(`URL 格式不合法：${rawUrl}`);
+        }
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+          return fail('仅支持 http/https 协议。');
+        }
+        if (isPrivateOrLocalHost(parsed.hostname)) {
+          return fail('安全拦截：禁止访问本地或内网地址。');
+        }
+
+        const whitelist = await listTrustedSources(db, { enabled_only: true });
+        const evaluated = evaluateUrlAgainstWhitelist(rawUrl, whitelist);
+        if (evaluated.effective_tier === 'blocked') {
+          return fail(
+            `命中禁引黑名单域名“${evaluated.matched_source!.domain_pattern}”（${evaluated.matched_source!.name}）：${evaluated.matched_source!.usage_rule ?? '严禁作为学术信源抓取或引用。'}`,
+          );
+        }
+
+        try {
+          const resp = await fetch(parsed.toString(), {
+            method: 'GET',
+            redirect: 'follow',
+            signal: AbortSignal.timeout(12000),
+            headers: {
+              'user-agent': 'EssayMasterAcademicVerifier/0.8 (+https://essaymaster.chrisyuejian.workers.dev)',
+              accept: 'text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.5',
+            },
+          });
+          const finalUrl = resp.url || parsed.toString();
+          try {
+            const finalParsed = new URL(finalUrl);
+            if (isPrivateOrLocalHost(finalParsed.hostname)) {
+              return fail('安全拦截：重定向目标指向内网地址。');
+            }
+          } catch {
+            // ignore
+          }
+
+          const ct = (resp.headers.get('content-type') ?? '').toLowerCase();
+          if (resp.status === 401 || resp.status === 402 || resp.status === 403) {
+            return ok(
+              {
+                url: finalUrl,
+                http_status: resp.status,
+                whitelist_tier: evaluated.effective_tier,
+                matched_source: evaluated.matched_source?.name ?? null,
+                paywall_suspected: true,
+                recommended_access_status: 'abstract_only_paywall',
+              },
+              `目标站点返回 HTTP ${resp.status}（访问受限或处于付费墙边界）。请以 access_status="abstract_only_paywall" 或 "metadata_only_paywall" 记入 save_project_external_scan，并提醒 Jasmine 协助提供全文 PDF。`,
+            );
+          }
+
+          const rawBody = await resp.text();
+          const titleMatch = rawBody.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+          const pageTitle = titleMatch?.[1]?.replace(/\s+/g, ' ').trim() ?? null;
+
+          // 提取外链供顺藤摸瓜溯源
+          const outboundLinks: { text: string; url: string; domain: string | null; tier: string }[] = [];
+          const seenHref = new Set<string>();
+          const selfHost = extractHostFromUrl(finalUrl);
+          for (const m of rawBody.matchAll(/<a\b[^>]*href=["'](https?:\/\/[^"'#\s]+)["'][^>]*>([\s\S]*?)<\/a>/gi)) {
+            const href = m[1]!.trim();
+            if (seenHref.has(href) || hasAiSearchTrackingParam(href)) continue;
+            const linkHost = extractHostFromUrl(href);
+            if (!linkHost || linkHost === selfHost) continue;
+            const linkEval = evaluateUrlAgainstWhitelist(href, whitelist);
+            if (linkEval.effective_tier === 'blocked') continue;
+            const anchorText = m[2]!.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+            if (anchorText.length < 3) continue;
+            seenHref.add(href);
+            outboundLinks.push({
+              text: anchorText.slice(0, 160),
+              url: href,
+              domain: linkHost,
+              tier: linkEval.effective_tier,
+            });
+            if (outboundLinks.length >= 25) break;
+          }
+
+          const plain = ct.includes('html')
+            ? rawBody
+                .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+                .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+                .replace(/<noscript[\s\S]*?<\/noscript>/gi, ' ')
+                .replace(/<\/(?:p|div|li|h[1-6]|tr|section|article|blockquote)>/gi, '\n')
+                .replace(/<[^>]+>/g, ' ')
+                .replace(/&nbsp;/gi, ' ')
+                .replace(/&amp;/gi, '&')
+                .replace(/&lt;/gi, '<')
+                .replace(/&gt;/gi, '>')
+                .replace(/&quot;/gi, '"')
+                .replace(/[ \t]+/g, ' ')
+                .replace(/\n{3,}/g, '\n\n')
+                .trim()
+            : rawBody.trim();
+
+          const paywallSuspected =
+            evaluated.matched_source?.paywall_type === 'paywall' ||
+            (plain.length < 1200 && /(?:subscribe to read|purchase this article|institutional login|sign in to access|知网研学|下载全文)/i.test(plain));
+
+          return ok({
+            url: finalUrl,
+            http_status: resp.status,
+            content_type: ct,
+            title: pageTitle,
+            whitelist_tier: evaluated.effective_tier,
+            matched_source: evaluated.matched_source
+              ? {
+                  name: evaluated.matched_source.name,
+                  tier: evaluated.matched_source.tier,
+                  paywall_type: evaluated.matched_source.paywall_type,
+                  usage_rule: evaluated.matched_source.usage_rule,
+                }
+              : null,
+            paywall_suspected: paywallSuspected,
+            text_length: plain.length,
+            text_excerpt: plain.slice(0, a.max_chars),
+            outbound_cited_links: outboundLinks,
+          });
+        } catch (err) {
+          return fail(`抓取外部页面失败（${rawUrl}）：${err instanceof Error ? err.message : String(err)}。若受站点反爬或付费墙限制，请按 abstract_only_paywall 登记并提醒 Jasmine 提供全文。`);
+        }
+      }),
+  );
+
+  server.registerTool(
+    'save_project_external_scan',
+    {
+      title: 'S0→S1 登记近 3–5 年外部权威信源检索与付费墙边界台账',
+      description:
+        '新论文立项进入 S1 文献版图前的强制步骤：批量保存围绕选题方向检索到的近 3–5 年政府政策/法案/行政令（一级）、权威智库报告与核心期刊论文/数据库（二级）、官方与行业权威媒体报道（三级）。系统自动：① 对照三级白名单分级并拦截 blocked 黑名单域名与 AI 追踪参数 URL；② 将受限于付费墙（如 CNKI / Elsevier / JSTOR / FT）的条目标记进 paywall_items 供你明确提醒 Jasmine 提供全文 PDF；③ 从你填写的 upstream_citations 中自动学习并沉淀外部权威报告的引源偏好（citation_source_patterns）。',
+      inputSchema: {
+        project_id: z.string().trim().min(1).max(64),
+        items: z.array(projectExternalSourceItemSchema).min(1).max(40),
+        auto_learn_citations: z.boolean().default(true).describe('是否自动将 upstream_citations 沉淀至引源偏好库'),
+        ...writeMeta,
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false },
+    },
+    async (a) =>
+      domainGuard(async () => {
+        const p = await resolveProject(a.project_id);
+        const res = await saveProjectExternalScanBatch(db, p.id, a.items, actorOf(ctx, a), {
+          session_id: a.session_id ?? null,
+          auto_learn_citations: a.auto_learn_citations,
+        });
+        const summary = await summarizeProjectExternalScan(db, p.id);
+        const pwNote =
+          summary.paywall_needed_count > 0
+            ? `其中 ${summary.paywall_needed_count} 条命中付费墙边界，请务必向 Jasmine 清晰列出《付费墙边界待补材料清单》，请她协助提供全文 PDF 入库！`
+            : '全部条目均已获取公开全文。';
+        return ok(
+          {
+            saved_count: res.saved_count,
+            paywall_count_added: res.paywall_count,
+            learned_patterns_count: res.learned_patterns_count,
+            warnings: res.warnings,
+            scan_summary: summary,
+          },
+          `已登记外部权威检索 ${res.saved_count} 条（累计 ${summary.total} 条，自动沉淀上游引源规则 ${res.learned_patterns_count} 条）。${pwNote}`,
+        );
+      }),
+  );
+
+  server.registerTool(
+    'list_project_external_sources',
+    {
+      title: '查看项目外部权威检索台账与付费墙待补清单',
+      description: '返回指定写作项目已登记的近 3–5 年外部权威信源列表、按层级统计及受限于付费墙待 Jasmine 协助补充全文的条目清单。',
+      inputSchema: {
+        project_id: z.string().trim().min(1).max(64),
+      },
+      annotations: { readOnlyHint: true },
+    },
+    async (a) =>
+      domainGuard(async () => {
+        const p = await resolveProject(a.project_id);
+        return ok(await summarizeProjectExternalScan(db, p.id));
+      }),
+  );
+
+  server.registerTool(
+    'analyze_citation_sources',
+    {
+      title: '实测挖掘期刊或单篇论文的页下注引源构成与偏好',
+      description:
+        '对库内指定期刊（传中文/英文刊名或 journal_id）或单篇论文（传 paper_id）的全部真实页下注（footnote_text）执行确定性引源挖掘，返回：七大引源渠道占比分布（政府公报 / 国际组织 / 智库报告 / 外文期刊专著 / 中文期刊专著 / 数据库统计 / 权威媒体）、高频域名与权威层级、高频被引中英文期刊、访问日期格式惯例及潜在低质链接告警，同时返回已沉淀的引源偏好规则。归纳期刊风格档案或学习特定渠道引源喜好时必调。',
+      inputSchema: {
+        journal: z.string().trim().max(200).optional().describe('期刊 ID 或中英文刊名（与 paper_id 二选一）'),
+        paper_id: z.string().trim().max(64).optional().describe('单篇库内论文 ID（与 journal 二选一）'),
+      },
+      annotations: { readOnlyHint: true },
+    },
+    async (a) =>
+      domainGuard(async () => {
+        if (!a.journal && !a.paper_id) return fail('请提供 journal（刊名或 ID）或 paper_id。');
+        let journalId: string | undefined;
+        let journalName: string | null = null;
+        if (a.journal) {
+          const j = await resolveJournal(db, a.journal);
+          if (!j) return fail(`未找到期刊“${a.journal}”。`);
+          journalId = j.id;
+          journalName = j.name_zh;
+        }
+        if (a.paper_id && !(await getPaper(db, a.paper_id))) {
+          return fail(`未找到论文 ${a.paper_id}。`);
+        }
+        const [empirical, patterns] = await Promise.all([
+          analyzeEmpiricalCitations(db, { journal_id: journalId, paper_id: a.paper_id }),
+          listCitationPatterns(db, { journal_id: journalId, paper_id: a.paper_id, limit: 50 }),
+        ]);
+        return ok({
+          scope: a.paper_id ? { paper_id: a.paper_id } : { journal_id: journalId, journal_name: journalName },
+          empirical,
+          saved_patterns: patterns,
+        });
+      }),
+  );
+
+  server.registerTool(
+    'save_citation_patterns',
+    {
+      title: '沉淀期刊/论文/外部权威报告的引源偏好与引用方式',
+      description:
+        '将从库内期刊（journal_synthesis）、单篇精读论文（library_paper）或外部权威智库报告/报道（external_report）中学到的引源规律持久化入库：特定渠道/期刊喜欢从哪里引用（preferred_outlets）、该类信源承担什么论证职能（citation_role）、喜欢以何种句法与注释体例引用（how_cited_convention + sample_footnote）以及引源忌讳（taboo_or_pitfall）。沉淀后自动反哺分节写作简报与立项指导。',
+      inputSchema: {
+        patterns: z.array(citationPatternPayloadSchema).min(1).max(25),
+        ...writeMeta,
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false },
+    },
+    async (a) =>
+      domainGuard(async () => {
+        for (const p of a.patterns) {
+          if (p.origin_type === 'journal_synthesis' && !p.journal_id) {
+            return fail('origin_type="journal_synthesis" 时必须提供 journal_id。');
+          }
+          if (p.origin_type === 'library_paper' && !p.paper_id) {
+            return fail('origin_type="library_paper" 时必须提供 paper_id。');
+          }
+          if (p.origin_type === 'external_report' && !p.external_origin_name?.trim()) {
+            return fail('origin_type="external_report" 时必须提供 external_origin_name（外部报告或出处名称）。');
+          }
+        }
+        const saved = await saveCitationPatternsBatch(db, a.patterns, actorOf(ctx, a));
+        return ok({ saved_count: saved.length, items: saved }, `已沉淀 ${saved.length} 条引源偏好与引用习惯规则。`);
+      }),
+  );
+
+  server.registerTool(
+    'query_citation_patterns',
+    {
+      title: '查询已沉淀的引源偏好与引用习惯库',
+      description: '按目标期刊（刊名或 ID）、论文 ID、来源类型（期刊画像 / 库内单篇 / 外部报告）或被引渠道类别检索已沉淀的引源偏好与真实页下注示例。',
+      inputSchema: {
+        journal: z.string().trim().max(200).optional().describe('期刊 ID 或中英文刊名'),
+        paper_id: z.string().trim().max(64).optional(),
+        origin_type: z.enum(CITATION_ORIGIN_TYPES).optional(),
+        cited_channel_type: z.enum(CITED_CHANNEL_TYPES).optional(),
+        review_status: z.enum(REVIEW_STATUSES).optional(),
+        limit: z.number().int().min(1).max(150).default(40),
+      },
+      annotations: { readOnlyHint: true },
+    },
+    async (a) =>
+      domainGuard(async () => {
+        let journalId: string | undefined;
+        if (a.journal) {
+          const j = await resolveJournal(db, a.journal);
+          if (!j) return fail(`未找到期刊“${a.journal}”。`);
+          journalId = j.id;
+        }
+        const items = await listCitationPatterns(db, {
+          journal_id: journalId,
+          paper_id: a.paper_id,
+          origin_type: a.origin_type,
+          cited_channel_type: a.cited_channel_type,
+          review_status: a.review_status,
+          limit: a.limit,
+        });
+        return ok({ total: items.length, items });
+      }),
+  );
+
   // ----- P3：内置学术协同工作流 MCP Prompts --------------------------------
 
   server.registerPrompt(
@@ -2049,8 +2503,8 @@ ${GUIDES.writing}`,
   server.registerPrompt(
     'topic-ideation',
     {
-      title: '论文产线：立项 → 文献版图 → 创造性选题',
-      description: '只需给出选题大方向与目标期刊：建项目、算文献版图与缺口信号、生成 5–8 个经查新的候选选题，交由 Jasmine 选择。',
+      title: '论文产线：立项 → 近3–5年外部权威扫描 → 文献版图 → 创造性选题',
+      description: '只需给出选题大方向与目标期刊：建项目、强制检索近 3–5 年外部权威信源并提醒付费墙边界、算文献版图与缺口信号、生成 5–8 个经查新的候选选题，交由 Jasmine 选择。',
       argsSchema: {
         direction: z.string().describe('选题大方向（一句话即可）'),
         target_journals: z.string().describe('目标期刊，1–3 本，用顿号或逗号分隔，首项为主投'),
@@ -2058,7 +2512,7 @@ ${GUIDES.writing}`,
       },
     },
     async ({ direction, target_journals, project_id }) => ({
-      description: `围绕「${direction}」立项并生成候选选题`,
+      description: `围绕「${direction}」立项、检索外部权威信源并生成候选选题`,
       messages: [
         {
           role: 'user',
@@ -2068,8 +2522,9 @@ ${GUIDES.writing}`,
 
 请按论文产线推进（严格门禁，每一步等我确认）：
 1. ${project_id ? `调用 \`get_project_state(project_id="${project_id}")\` 接续` : '调用 `create_writing_project` 建项目，向我复述立项卡，我确认后再 `review_project_artifact`'}；
-2. 抽取 3–8 个检索关键词调用 \`build_topic_landscape\`，用凝练中文向我汇报覆盖度、最有价值的缺口信号与建议补读论文，我认可后再落槌；
-3. 依据缺口信号生成 5–8 个候选选题，每个先 \`check_topic_novelty\` 查新，再 \`save_project_artifact(kind="topic_candidates")\`，并给出你的推荐与理由，等我选择。
+2. 调用 \`list_trusted_sources\` 查看三级权威信源白名单，围绕选题方向强制检索近 3–5 年相关政府政策/公报（一级）、权威智库报告与核心期刊/数据库（二级）、官方与行业权威媒体报道（三级），顺藤摸瓜提取报告中的上游权威引用，调用 \`save_project_external_scan\` 登记入账，**并单独列出受限于付费墙边界（如 CNKI / Elsevier / JSTOR / FT）的文献清单提醒我是否补充全文 PDF**；
+3. 抽取 3–8 个检索关键词调用 \`build_topic_landscape\`，用凝练中文向我汇报库内覆盖度、近 3–5 年外部权威摸底与付费墙待补清单、最有价值的缺口信号与建议补读论文，我认可后再落槌；
+4. 依据缺口信号与最新外部经验动态生成 5–8 个候选选题，每个先 \`check_topic_novelty\` 查新，再 \`save_project_artifact(kind="topic_candidates")\`，并给出你的推荐与理由，等我选择。
 
 ---
 ${GUIDES.project}

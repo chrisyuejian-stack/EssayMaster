@@ -5,6 +5,7 @@ import { PAPER_STATUS_LABELS, type PaperStatus } from '../shared/constants';
 import { activityStmt } from './activity';
 import { getJournalCorpusStats, getJournalProfileBundle } from './journals';
 import type { Author } from './papers';
+import { summarizeProjectExternalScan } from './sources';
 import type { CompetingExplanation, EmpiricalCase, IndependentVar, MechanismStep } from './theory';
 import { DomainValidationError } from './theory';
 
@@ -422,8 +423,11 @@ export async function buildTopicLandscape(db: D1Database, input: LandscapeInput)
     project_notes: projNotesRes?.results ?? [],
   };
 
-  // 外部雷达
-  const radar = await searchRadar(db, keywords, input.project_id ?? null, 15);
+  // 外部雷达与立项近 3–5 年外部权威扫描台账
+  const [radar, externalScan] = await Promise.all([
+    searchRadar(db, keywords, input.project_id ?? null, 15),
+    input.project_id ? summarizeProjectExternalScan(db, input.project_id) : Promise.resolve(null),
+  ]);
 
   const gapSignals = [
     { code: 'G1', name: '机制冲突', hint: '相近被解释项却给出迥异中介机制：可做机制裁决或整合型解释。', count: g1.length, items: g1.slice(0, 6) },
@@ -451,8 +455,30 @@ export async function buildTopicLandscape(db: D1Database, input: LandscapeInput)
     gap_signals: gapSignals,
     target_journals: targetJournals,
     external_radar: radar,
+    external_scan: externalScan
+      ? {
+          completed: externalScan.completed,
+          total: externalScan.total,
+          fetched_fulltext_count: externalScan.fetched_fulltext_count,
+          paywall_needed_count: externalScan.paywall_needed_count,
+          by_tier: externalScan.by_tier,
+          paywall_items: externalScan.paywall_items,
+          highlights: externalScan.items.slice(0, 12).map((it) => ({
+            id: it.id,
+            title: it.title,
+            authors_or_org: it.authors_or_org,
+            pub_year: it.pub_year,
+            tier: it.tier,
+            tier_label: it.tier_label,
+            access_status: it.access_status,
+            domain: it.domain,
+            url: it.url,
+            summary: clip(it.summary, 280),
+          })),
+        }
+      : null,
     ideation_guidance:
-      '选题须锚定至少 1 条缺口信号（G1–G7）与至少 1 篇库内论文（advances_paper_ids），并对齐主投期刊的方法/流派分布与忌讳；每个候选都要先 check_topic_novelty 查新再入候选清单。缺口信号为确定性统计结果，解释与取舍由你与 Jasmine 共同判断。',
+      '选题须锚定至少 1 条缺口信号（G1–G7）、至少 1 篇库内论文（advances_paper_ids）以及近 3–5 年外部权威政策/报告的最新经验进展，并对齐主投期刊的方法/流派分布与引源偏好；对付费墙边界文献须明确提示 Jasmine 是否补充全文 PDF 入库。每个候选都要先 check_topic_novelty 查新再入候选清单。',
   };
 }
 
@@ -461,6 +487,32 @@ export type Landscape = Awaited<ReturnType<typeof buildTopicLandscape>>;
 export function renderLandscapeMd(l: Landscape, title?: string): string {
   const lines: string[] = [`# 文献版图${title ? `：${title}` : ''}`, '', `检索关键词：${l.query.keywords.join('、')}`, ''];
   lines.push('## 覆盖度', `相关论文 ${l.coverage.relevant_paper_count} 篇（已精读 ${l.coverage.deep_read_count} 篇），理论模型 ${l.coverage.theory_model_count} 个；判断：${l.coverage.sufficiency}。`, '');
+  if (l.external_scan) {
+    lines.push('## 近 3—5 年外部权威信源摸底');
+    if (!l.external_scan.completed) {
+      lines.push('- ⚠️ 尚未登记近 3—5 年外部权威政策、智库报告与主流媒体报道扫描台账，请立即执行外部权威检索并调用 `save_project_external_scan`。', '');
+    } else {
+      lines.push(
+        `共登记近 3—5 年外部权威材料 ${l.external_scan.total} 条（已获取公开全文 ${l.external_scan.fetched_fulltext_count} 条，受限于付费墙待补全文 ${l.external_scan.paywall_needed_count} 条）。`,
+        '',
+      );
+      for (const h of l.external_scan.highlights.slice(0, 8)) {
+        lines.push(
+          `- [${h.tier_label}] **${h.title}**（${h.authors_or_org ?? h.domain ?? '外部信源'}，${h.pub_year ?? '近年'}）：${h.summary}`,
+        );
+      }
+      lines.push('');
+      if (l.external_scan.paywall_items.length > 0) {
+        lines.push('### 付费墙边界待补材料清单（需用户协助提供全文 PDF）');
+        for (const pw of l.external_scan.paywall_items) {
+          lines.push(
+            `- **${pw.title}**（${pw.authors_or_org ?? pw.domain ?? '付费库'} ${pw.pub_year ?? ''}）｜${pw.paywall_notice ?? '受限于付费墙，若需核对正文页码引证，请协助提供全文。'}`,
+          );
+        }
+        lines.push('');
+      }
+    }
+  }
   if (l.unread_relevant_papers.length) {
     lines.push('## 建议补读（相关但尚未精读）');
     for (const p of l.unread_relevant_papers) lines.push(`- ${p.title}（${p.journal ?? '未标期刊'} ${p.pub_year ?? ''}，${p.status_label}）`);

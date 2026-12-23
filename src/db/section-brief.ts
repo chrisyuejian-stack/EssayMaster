@@ -4,6 +4,7 @@ import { SECTION_TYPES } from '../shared/constants';
 import { listEvidence, listProjectAttachments, loadProjectOutlineSections } from './evidence';
 import { getJournalProfileBundle } from './journals';
 import { getEffectiveArtifact, getWritingProject } from './projects';
+import { analyzeEmpiricalCitations, listCitationPatterns } from './sources';
 import { DomainValidationError } from './theory';
 import { fetchStyleCardsForWriting, queryTheoryMatrix } from './writing';
 
@@ -246,14 +247,16 @@ export async function getSectionBrief(db: D1Database, projectId: string, rawSect
     }
   }
 
-  // 本节证据（含全局无 section_key 的通用证据）与附件摘要
-  const [evBundle, attachments, notesRes] = await Promise.all([
+  // 本节证据（含全局无 section_key 的通用证据）、附件摘要与主投期刊引源偏好
+  const [evBundle, attachments, notesRes, journalCitationPatterns, empiricalCitations] = await Promise.all([
     listEvidence(db, project.id, { section_key: sec.section_key, include_global: true }),
     listProjectAttachments(db, project.id),
     db
       .prepare('SELECT id, author, kind, content, created_at FROM notes WHERE project_id = ? ORDER BY created_at DESC LIMIT 20')
       .bind(project.id)
       .all<{ id: string; author: string; kind: string; content: string; created_at: string }>(),
+    primaryJournalId ? listCitationPatterns(db, { journal_id: primaryJournalId, limit: 15 }) : Promise.resolve([]),
+    primaryJournalId ? analyzeEmpiricalCitations(db, { journal_id: primaryJournalId }) : Promise.resolve(null),
   ]);
 
   const usableEvidence = evBundle.items
@@ -362,6 +365,25 @@ export async function getSectionBrief(db: D1Database, projectId: string, rawSect
             taboos: profile.taboos,
           }
         : null,
+      citation_sourcing_guidance: {
+        empirical_channel_share: (empiricalCitations?.channel_breakdown ?? []).map((c) => ({
+          channel: c.channel,
+          label: c.label,
+          share_pct: c.share_pct,
+          top_outlets: c.top_outlets.slice(0, 4).map((o) => o.name),
+        })),
+        access_date_style: empiricalCitations?.access_date_style ?? null,
+        learned_patterns: journalCitationPatterns
+          .filter((p) => p.review_status !== 'rejected')
+          .map((p) => ({
+            channel: p.cited_channel_label,
+            preferred_outlets: p.preferred_outlets,
+            citation_role: p.citation_role,
+            how_cited_convention: p.how_cited_convention,
+            sample_footnote: p.sample_footnote,
+            taboo_or_pitfall: p.taboo_or_pitfall,
+          })),
+      },
     },
     style_skeletons: {
       matched_count: styleCards.length,

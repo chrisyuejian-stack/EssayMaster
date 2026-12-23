@@ -241,7 +241,7 @@ check(tok.token?.startsWith('em_'), '创建静态令牌');
 const list = await mcp(tok.token, 'tools/list', {});
 const names = (list.json.result?.tools ?? []).map((t) => t.name);
 check(
-  names.length === 44 &&
+  names.length === 52 &&
     [
       'create_writing_project',
       'get_project_state',
@@ -259,6 +259,14 @@ check(
       'update_project_metadata',
       'lint_manuscript',
       'assemble_manuscript',
+      'list_trusted_sources',
+      'upsert_trusted_source',
+      'fetch_external_url',
+      'save_project_external_scan',
+      'list_project_external_sources',
+      'analyze_citation_sources',
+      'save_citation_patterns',
+      'query_citation_patterns',
     ].every((n) => names.includes(n)),
   `tools/list（${names.length}）: ${names.join(', ')}`,
   list.json,
@@ -548,10 +556,67 @@ const apvBrief = toolJson(
   }),
 );
 check(apvBrief.artifact?.status === 'approved' || apvBrief.status === 'approved', 'review_project_artifact 认可立项卡', apvBrief);
+
+const restTrusted = await api('GET', '/api/sources/trusted');
+check(restTrusted.status === 200 && restTrusted.json?.counts?.total >= 50, 'REST GET /api/sources/trusted（三级权威信源白名单）', restTrusted.json?.counts);
+const mcpTrusted = toolJson(await call(tok.token, 'list_trusted_sources', { tier: 'tier1_official' }));
+check(mcpTrusted.total >= 10, 'MCP list_trusted_sources（一级官方信源）', mcpTrusted.counts);
+
+const blockedBeforeScan = await call(tok.token, 'build_topic_landscape', {
+  project_id: wpId,
+  keywords: ['战略对冲', '中等强国'],
+  model: 'smoke-model',
+});
+check(blockedBeforeScan.json.result?.isError, '严格门禁：未执行立项近3–5年外部权威扫描时版图被锁', blockedBeforeScan.json);
+
+const extScan = toolJson(
+  await call(tok.token, 'save_project_external_scan', {
+    project_id: wpId,
+    items: [
+      {
+        title: `CSIS Southeast Asia Hedging Report ${sha.slice(0, 6)}`,
+        url: `https://www.csis.org/analysis/southeast-asia-hedging-${sha.slice(0, 6)}`,
+        authors_or_org: 'CSIS',
+        pub_year: 2025,
+        summary: '系统梳理近三年东南亚中等强国在防务与产业链上的双重对冲态势。',
+        upstream_citations: [
+          {
+            title: 'ASEAN Indo-Pacific Outlook Implementation Statement 2024',
+            outlet_or_org: 'ASEAN Secretariat',
+            channel_type: 'intl_org',
+            how_used: '直接援引东盟官方声明界定制度对冲底线。',
+          },
+        ],
+      },
+      {
+        title: `中等强国战略对冲的国内政治联盟机制研究 ${sha.slice(0, 6)}`,
+        url: `https://kns.cnki.net/kcms2/article/abstract?v=${sha.slice(0, 8)}`,
+        authors_or_org: '中国知网（CNKI）',
+        pub_year: 2025,
+        summary: '受限于 CNKI 付费墙仅获取题录与摘要。',
+      },
+    ],
+    model: 'smoke-model',
+    session_id: ss.session_id,
+  }),
+);
+check(
+  extScan.saved_count === 2 && extScan.paywall_count_added === 1 && extScan.learned_patterns_count === 1,
+  'save_project_external_scan（付费墙边界识别 + 顺藤摸瓜沉淀上游引源偏好）',
+  extScan,
+);
+
+const citAnalysis = toolJson(await call(tok.token, 'analyze_citation_sources', { paper_id: pid }));
+check(typeof citAnalysis.empirical?.total_footnotes === 'number', 'analyze_citation_sources（单篇页下注引源实测）', citAnalysis.empirical);
+
 const land = toolJson(
   await call(tok.token, 'build_topic_landscape', { project_id: wpId, keywords: ['战略对冲', '中等强国', '国内动员'], model: 'smoke-model', session_id: ss.session_id }),
 );
-check(land.artifact_id && land.landscape?.gap_signals?.length === 7, 'build_topic_landscape（七类缺口信号 + 版图草稿）', land);
+check(
+  land.artifact_id && land.landscape?.gap_signals?.length === 7 && land.landscape?.external_scan?.paywall_needed_count === 1,
+  'build_topic_landscape（七类缺口信号 + 外部权威摸底与付费墙待补清单）',
+  land,
+);
 const radarText = `RT Journal Article\nT1 中等强国对冲战略的国内政治逻辑${sha.slice(0, 6)}\nA1 张三\nJF 外交评论\nYR 2023\nK1 中等强国;对冲\n\nRT Journal Article\nT1 东南亚国家的大国平衡外交${sha.slice(0, 6)}\nA1 李四\nJF 国际政治科学\nYR 2022\n`;
 const rad = toolJson(await call(tok.token, 'import_external_radar', { text: radarText, project_id: wpId, model: 'smoke-model' }));
 check(rad.inserted === 2 && rad.format_detected === 'refworks', 'import_external_radar（RefWorks 识别 + 入雷达）', rad);

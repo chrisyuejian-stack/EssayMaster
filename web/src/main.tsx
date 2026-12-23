@@ -12,6 +12,7 @@ import { ProjectDetail } from './pages/ProjectDetail';
 import { Projects } from './pages/Projects';
 import { Search } from './pages/Search';
 import { Settings } from './pages/Settings';
+import { Sources } from './pages/Sources';
 import { Taxonomy } from './pages/Taxonomy';
 import { Upload } from './pages/Upload';
 import './styles.css';
@@ -23,6 +24,7 @@ const NAV: [string, string][] = [
   ['/projects', '写作项目'],
   ['/search', '全文检索'],
   ['/journals', '期刊'],
+  ['/sources', '信源与引源'],
   ['/taxonomy', '词表'],
   ['/activity', '活动日志'],
   ['/settings', '设置与连接'],
@@ -55,6 +57,7 @@ function App() {
   else if (path === '/projects') page = <Projects />;
   else if (path === '/search') page = <Search query={query} />;
   else if (path === '/journals') page = <Journals />;
+  else if (path === '/sources') page = <Sources />;
   else if (path === '/taxonomy') page = <Taxonomy />;
   else if (path === '/activity') page = <Activity />;
   else if (path === '/settings') page = <Settings />;
