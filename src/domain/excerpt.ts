@@ -334,6 +334,232 @@ const ENGLISH_SKELETON_STOPWORDS = new Set(
     'Overall',
     'Importantly',
     'Notably',
+    'A',
+    'An',
+    'For',
+    'Nor',
+    'But',
+    'And',
+    'Or',
+    'If',
+    'As',
+    'By',
+    'On',
+    'In',
+    'At',
+    'To',
+    'Of',
+    'International',
+    'Domestic',
+    'Foreign',
+    'Global',
+    'Regional',
+    'National',
+    'Bilateral',
+    'Multilateral',
+    'States',
+    'State',
+    'Power',
+    'Powers',
+    'Interest',
+    'Interests',
+    'Security',
+    'Dilemma',
+    'Scholars',
+    'Scholar',
+    'English',
+    'School',
+    'Schools',
+    'Liberal',
+    'Liberalism',
+    'Constructivist',
+    'Constructivism',
+    'Realist',
+    'Realism',
+    'Institutional',
+    'Institutionalism',
+    'Institution',
+    'Institutions',
+    'Research',
+    'Studies',
+    'Study',
+    'Recent',
+    'Current',
+    'Existing',
+    'Previous',
+    'Prior',
+    'Earlier',
+    'Later',
+    'Subsequent',
+    'Related',
+    'Relevant',
+    'Major',
+    'Main',
+    'Central',
+    'Core',
+    'Key',
+    'Primary',
+    'Secondary',
+    'General',
+    'Specific',
+    'Particular',
+    'Certain',
+    'Various',
+    'Several',
+    'Numerous',
+    'Different',
+    'Similar',
+    'Common',
+    'Traditional',
+    'Classical',
+    'Modern',
+    'Contemporary',
+    'Critical',
+    'Normative',
+    'Empirical',
+    'Theoretical',
+    'Analytical',
+    'Comparative',
+    'Historical',
+    'Structural',
+    'Systemic',
+    'Domestic',
+    'Behavior',
+    'Behaviour',
+    'Theory',
+    'Theories',
+    'Approach',
+    'Approaches',
+    'Account',
+    'Accounts',
+    'Argument',
+    'Arguments',
+    'Claim',
+    'Claims',
+    'Finding',
+    'Findings',
+    'Evidence',
+    'Analysis',
+    'Debate',
+    'Literature',
+    'Framework',
+    'Mechanism',
+    'Mechanisms',
+    'Process',
+    'Processes',
+    'Outcome',
+    'Outcomes',
+    'Constraint',
+    'Constraints',
+    'Condition',
+    'Conditions',
+    'Factor',
+    'Factors',
+    'Norm',
+    'Norms',
+    'Rule',
+    'Rules',
+    'Order',
+    'System',
+    'Systems',
+    'Alliance',
+    'Alliances',
+    'Conflict',
+    'Conflicts',
+    'Cooperation',
+    'Competition',
+    'Bargaining',
+    'Deterrence',
+    'Hegemony',
+    'Balance',
+    'Polarity',
+    'Anarchy',
+    'Sovereignty',
+    'Legitimacy',
+    'Identity',
+    'Culture',
+    'Perception',
+    'Perceptions',
+    'Strategy',
+    'Strategies',
+    'Policy',
+    'Policies',
+    'Decision',
+    'Decisions',
+    'Leaders',
+    'Leadership',
+    'Actors',
+    'Actor',
+    'Agents',
+    'Agent',
+    'Units',
+    'Level',
+    'Levels',
+    'Layer',
+    'Layers',
+    'Dimension',
+    'Dimensions',
+    'Perspective',
+    'Perspectives',
+    'Puzzle',
+    'Question',
+    'Problem',
+    'Issue',
+    'Issues',
+    'Case',
+    'Cases',
+    'Data',
+    'Method',
+    'Methods',
+    'Design',
+    'Model',
+    'Models',
+    'Hypothesis',
+    'Variable',
+    'Variables',
+    'Result',
+    'Results',
+    'Effect',
+    'Effects',
+    'Impact',
+    'Impacts',
+    'Role',
+    'Roles',
+    'Path',
+    'Paths',
+    'Way',
+    'Ways',
+    'Form',
+    'Forms',
+    'Type',
+    'Types',
+    'Kind',
+    'Kinds',
+    'Part',
+    'Parts',
+    'Section',
+    'Chapter',
+    'Article',
+    'Paper',
+    'Book',
+    'Author',
+    'Authors',
+    'Writer',
+    'Writers',
+    'Reader',
+    'Readers',
+    'Analyst',
+    'Analysts',
+    'Observer',
+    'Observers',
+    'Critic',
+    'Critics',
+    'Advocate',
+    'Advocates',
+    'Opponent',
+    'Opponents',
+    'Proponent',
+    'Proponents',
   ].map((w) => w.toLowerCase()),
 );
 
@@ -384,17 +610,31 @@ const GENERIC_ATTRIBUTION_SUBJECTS = new Set([
   '马克思主义',
   '新现实主义',
   '新古典现实主义',
+  '后来者',
+  '研究者',
+  '分析者',
+  '评论者',
+  '西方学者',
+  '国内学者',
+  '国外学者',
 ]);
 
-const GENERIC_SUBJECT_TAIL_RE = /(?:主义|理论|学派|范式|路径|机制|逻辑|框架|视角|层次|层面|维度)$/u;
+const GENERIC_SUBJECT_TAIL_RE = /(?:主义|理论|学派|范式|路径|机制|逻辑|框架|视角|层次|层面|维度|学者|研究|文献|观点|作者|论者|学界|研究者|分析者|评论者|后来者|者)$/u;
+const GENERIC_SUBJECT_MODIFIER_RE =
+  /^(?:有的|一些|部分|其他|其它|国内|国外|西方|东方|相关|不少|许多|很多|多数|少数|某些|有些|后来的?|既有|现有|已有|上述|这些|那些|有关|主流|传统|古典)/u;
+
+function isEnglishAcademicWord(word: string): boolean {
+  return ENGLISH_SKELETON_STOPWORDS.has(word.toLowerCase());
+}
 
 function latinNameHits(text: string): string[] {
   const hits: string[] = [];
-  for (const m of text.matchAll(/\b[A-Z][a-z]+(?:\s+[A-Z][a-z]+)+\b/g)) hits.push(m[0]);
+  for (const m of text.matchAll(/\b[A-Z][a-z]+(?:\s+[A-Z][a-z]+)+\b/g)) {
+    const parts = m[0].split(/\s+/);
+    if (parts.every((p) => !isEnglishAcademicWord(p))) hits.push(m[0]);
+  }
   for (const m of text.matchAll(/\b[A-Z][a-z]{2,}\b/g)) {
-    const word = m[0];
-    if (ENGLISH_SKELETON_STOPWORDS.has(word.toLowerCase())) continue;
-    hits.push(word);
+    if (!isEnglishAcademicWord(m[0])) hits.push(m[0]);
   }
   return hits;
 }
@@ -404,13 +644,23 @@ const WEAK_ATTRIBUTION_VERB_RE = /提出|表示/gu;
 const TRAILING_ATTR_VERB_RE = /(?:认为|指出|强调|写道|提出|主张|批评|论证|坦言|表示|声称)$/u;
 const GENERIC_SUBJECT_PREFIX_RE = /^(?:本文|本章|本节|作者|笔者|我们|他们|她们|有人|学界)/u;
 
+function isGenericAcademicSubject(han: string): boolean {
+  if (!han || han.length < 2) return false;
+  return (
+    GENERIC_ATTRIBUTION_SUBJECTS.has(han) ||
+    GENERIC_SUBJECT_TAIL_RE.test(han) ||
+    GENERIC_SUBJECT_PREFIX_RE.test(han) ||
+    GENERIC_SUBJECT_MODIFIER_RE.test(han)
+  );
+}
+
 function lookbehindHanName(text: string, end: number): string | null {
   const before = text.slice(Math.max(0, end - 8), end);
   const han = before.match(/[\p{Script=Han}]+$/u)?.[0] ?? '';
   if (han.length < 2) return null;
-  if (GENERIC_ATTRIBUTION_SUBJECTS.has(han) || GENERIC_SUBJECT_TAIL_RE.test(han) || GENERIC_SUBJECT_PREFIX_RE.test(han)) return null;
+  if (isGenericAcademicSubject(han)) return null;
   const cand = han.length <= 4 ? han : han.slice(-4);
-  if (GENERIC_ATTRIBUTION_SUBJECTS.has(cand) || GENERIC_SUBJECT_TAIL_RE.test(cand) || GENERIC_SUBJECT_PREFIX_RE.test(cand)) return null;
+  if (isGenericAcademicSubject(cand)) return null;
   return cand;
 }
 
@@ -421,7 +671,7 @@ function chineseNameHits(text: string): string[] {
   }
   for (const m of text.matchAll(/([\p{Script=Han}]{2,4})(?:教授|先生|女士|博士)/gu)) {
     const name = lookbehindHanName(text, (m.index ?? 0) + m[1]!.length) ?? m[1]!;
-    if (!GENERIC_ATTRIBUTION_SUBJECTS.has(name)) hits.push(name);
+    if (!isGenericAcademicSubject(name)) hits.push(name);
   }
   for (const m of text.matchAll(STRONG_ATTRIBUTION_VERB_RE)) {
     const name = lookbehindHanName(text, m.index ?? 0);
@@ -435,7 +685,11 @@ function chineseNameHits(text: string): string[] {
       if (name) hits.push(name);
     }
   }
-  for (const m of text.matchAll(/[「『“"]([\p{Script=Han}]{2,4}|[A-Z][A-Za-z]+(?:\s+[A-Z][A-Za-z]+)?)[」』”"]/gu)) hits.push(m[1]!);
+  for (const m of text.matchAll(/[「『“"]([\p{Script=Han}]{2,4}|[A-Z][A-Za-z]+(?:\s+[A-Z][A-Za-z]+)?)[」』”"]/gu)) {
+    const quoted = m[1]!;
+    if (isGenericAcademicSubject(quoted) || isEnglishAcademicWord(quoted)) continue;
+    hits.push(quoted);
+  }
   return hits;
 }
 

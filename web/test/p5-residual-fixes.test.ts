@@ -132,6 +132,37 @@ describe('P5 残余加固：v0.9.2', () => {
     expect(detectSkeletonFactLeaks('Although [condition], [actor] [verb].')).toEqual([]);
     expect(detectSkeletonFactLeaks('This [mechanism] shapes [outcome].')).toEqual([]);
 
+    const ordinaryEnglish = [
+      'International [institution] shapes [state] behavior.',
+      'States pursue [goal] under [constraint].',
+      'Power, interests, and [institution] interact.',
+      'Security dilemma arises when [actor] [verb].',
+      'Scholars argue that [claim].',
+      'English School [approach] emphasizes [norm].',
+      'Liberal [theory] expects [outcome].',
+      'Constructivist [account] highlights [norm].',
+      'Research shows [claim].',
+      'Studies suggest [claim].',
+      'Recent [study] finds [claim].',
+      'For [actor], [outcome] depends on [factor].',
+    ];
+    for (const skeleton of ordinaryEnglish) expect(detectSkeletonFactLeaks(skeleton), skeleton).toEqual([]);
+
+    const ordinaryChinese = [
+      '有的学者认为[命题]。',
+      '西方学者指出[缺口]。',
+      '一些学者指出[缺口]。',
+      '部分研究认为[命题]。',
+      '其他学者强调[差异]。',
+      '国内学者指出[问题]。',
+      '国外研究认为[命题]。',
+      '相关学者指出[缺口]。',
+      '不少学者强调[重要性]。',
+      '后来的研究指出[机制]。',
+      '后来者指出[缺口]。',
+    ];
+    for (const skeleton of ordinaryChinese) expect(detectSkeletonFactLeaks(skeleton), skeleton).toEqual([]);
+
     expect(detectSkeletonFactLeaks('基辛格认为[行为体]应当[行动]。').join('')).toMatch(/基辛格/);
     expect(detectSkeletonFactLeaks('Kissinger argued that [actor] should [act].').join('')).toMatch(/Kissinger/);
     expect(detectSkeletonFactLeaks('Waltz 与 Mearsheimer 的争论').join('')).toMatch(/Waltz|Mearsheimer/);
@@ -149,6 +180,14 @@ describe('P5 残余加固：v0.9.2', () => {
         after_skeleton: '[均势]取决于[联盟选择]。',
       }),
     ).rejects.toMatchObject({ code: 'skeleton_not_defactualized' });
+
+    const ordinary = await curateStyleExemplar(db, USER, {
+      before_text: '有的学者认为制度供给不足。',
+      after_text: '制度供给不足源于议程设置失衡。',
+      before_skeleton: '有的学者认为[命题]。',
+      after_skeleton: 'Scholars argue that [claim].',
+    });
+    expect((ordinary.exemplar as { before_skeleton: string }).before_skeleton).toBe('有的学者认为[命题]。');
   });
 
   it('跨项目文风包跳过仍含人名的 gold 骨架', async () => {
@@ -162,8 +201,19 @@ describe('P5 残余加固：v0.9.2', () => {
       )
       .bind(other.project.id)
       .run();
+    await db
+      .prepare(
+        `INSERT INTO style_exemplars (id, project_id, section_type, before_text, after_text, before_skeleton, after_skeleton, author_of_after, status, created_at, updated_at)
+         VALUES ('sx_ordinary_gold', ?, 'introduction', 'Scholars argue that institutions matter.', 'Institutions shape state behavior.', 'Scholars argue that [claim].', 'International [institution] shapes [state] behavior.', 'user', 'gold', '2026-12-23T00:00:00.000Z', '2026-12-23T00:00:00.000Z')`,
+      )
+      .bind(other.project.id)
+      .run();
     const pack = await resolveStylePack(db, { section_type: 'introduction', language: 'zh', project_id: project.id });
     expect(pack.exemplars.find((e) => e.id === 'sx_name_leak')).toBeUndefined();
+    const ordinary = pack.exemplars.find((e) => e.id === 'sx_ordinary_gold');
+    expect(ordinary).toBeTruthy();
+    expect(ordinary!.before).toContain('[claim]');
+    expect(ordinary!.after).toContain('[institution]');
   });
 
   it('拒绝量词下的歧义分支回溯，同时保留常用安全正则与扫描上限', () => {
@@ -171,9 +221,45 @@ describe('P5 残余加固：v0.9.2', () => {
       expect(validateRegexDetector(bad), bad).toMatch(/分支/);
       expect(parseDetector({ type: 'regex', pattern: bad })).toBeNull();
     }
-    for (const good of ['本文将从.{0,12}层面', '元叙事铺垫', '具有重要的理论与现实意义', '(首先|其次|最后)', '(本文将|本文拟)', '(层面|维度|角度)', '(?:引言|导论)', '(美国|中国)', '(foo|bar)', 'a|b', '(cat|car)+', '(a|b)+', '(首先|其次)+']) {
+    for (const good of [
+      '本文将从.{0,12}层面',
+      '元叙事铺垫',
+      '具有重要的理论与现实意义',
+      '(首先|其次|最后)',
+      '(本文将|本文拟)',
+      '(层面|维度|角度)',
+      '(?:引言|导论)',
+      '(美国|中国)',
+      '(foo|bar)',
+      'a|b',
+      '(cat|car)+',
+      '(a|b)+',
+      '(首先|其次)+',
+      '(本文将|本文拟|本研究)',
+      '(本文将|本文拟|本研究)+',
+      '(本文|本文将)',
+      '(研究|既有研究)+',
+      '(层面|维度|角度|方面)',
+      '(机制|路径|过程)+',
+      '(一方面|另一方面)',
+      '(不仅|而且|并且)',
+      '(虽然|但是|然而)',
+      '本文(将|拟|旨在|试图)',
+      '(本文将从|本研究从).{0,12}(层面|维度)',
+      '值得注意的是|总而言之|综上所述',
+      '(第一|第二|第三)',
+      '(国内|国际)+',
+      '(合作|竞争|冲突)',
+      '(认为|指出|强调)+',
+      '([一二三]|[四五六])+',
+      '(state|states)',
+      '(is|are|was|were)+',
+    ]) {
       expect(validateRegexDetector(good), good).toBeNull();
     }
+    // 前缀重叠再加量词仍按歧义分支拒绝；未加量词的同类写法保持可用
+    expect(validateRegexDetector('(本文|本文将)+')).toMatch(/分支/);
+    expect(validateRegexDetector('(state|states)+')).toMatch(/分支/);
     expect(validateRegexDetector('(a+)+$')).toMatch(/嵌套量词/);
 
     const t0 = Date.now();
