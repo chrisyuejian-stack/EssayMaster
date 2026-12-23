@@ -3,7 +3,7 @@
 ## 一、S1 文献版图（前置强制动作：近 3–5 年外部权威摸底）
 
 ### 0. 立项确认后的强制动作：近 3–5 年外部权威信源检索与付费墙边界提醒
-立项卡 `brief` 获 Jasmine 认可后，**调用 `build_topic_landscape` 前必须先执行近 3–5 年外部权威检索**（未登记 `project_external_sources` 时服务器会直接阻断 `build_topic_landscape`）：
+立项卡 `brief` 获 Jasmine 认可后，**调用 `build_topic_landscape` 或 `save_project_artifact(kind="landscape")` 前必须先执行近 3–5 年外部权威检索**（未登记 `project_external_sources` 时服务器会直接阻断版图写入；仅当 Jasmine 明确授权跳过时，才以其原话填写 `skip_external_scan_reason`）：
 1. **调取三级权威信源白名单**：调用 `list_trusted_sources()` 查看受控白名单与禁引黑名单。
 2. **全渠道覆盖近 3–5 年外部动态**：使用你所在客户端的联网搜索能力（并配合 `fetch_external_url` 直接抓取核验原始页面文本与页面外链），围绕选题方向系统检索近 3–5 年的：
    - **一级官方一手源**：相关国家政府/白宫/国务院/国防部/商务部/监管机构（如 FCC、OFAC、BIS）发布的战略报告、法案（如 NDAA）、行政令、白皮书，以及联合国（UN、UNOOSA）等国际组织决议与条约文件；

@@ -938,7 +938,7 @@ api.post('/projects/:id/external-sources', async (c) => {
 
 api.delete('/projects/:id/external-sources/:itemId', async (c) => {
   if (!(await getWritingProject(c.env.DB, c.req.param('id')))) return bad(c, 'not_found', 404);
-  const deleted = await deleteProjectExternalSource(c.env.DB, c.req.param('itemId'), USER);
+  const deleted = await deleteProjectExternalSource(c.env.DB, c.req.param('id'), c.req.param('itemId'), USER);
   return deleted ? c.json({ ok: true }) : bad(c, 'not_found', 404);
 });
 

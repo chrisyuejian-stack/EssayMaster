@@ -1050,6 +1050,17 @@ function LintAndExportTab({
 // Tab：近 3—5 年外部权威信源摸底与付费墙边界台账
 // ---------------------------------------------------------------------------
 
+function safeExternalHref(url: string | null | undefined): string | null {
+  if (!url) return null;
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') return parsed.href;
+  } catch {
+    return null;
+  }
+  return null;
+}
+
 function extTierBadge(tier: string): string {
   if (tier === 'tier1_official') return 'ok';
   if (tier === 'tier2_scholarly_thinktank') return 'triaged';
@@ -1137,8 +1148,8 @@ function ExternalScanTab({ projectId, onChanged }: { projectId: string; onChange
                     </div>
 
                     <div style={{ fontWeight: 600, marginBottom: '4px' }}>
-                      {it.url ? (
-                        <a href={it.url} target="_blank" rel="noreferrer">
+                      {safeExternalHref(it.url) ? (
+                        <a href={safeExternalHref(it.url)!} target="_blank" rel="noreferrer">
                           {it.title} ↗
                         </a>
                       ) : (
