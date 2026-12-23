@@ -1,0 +1,415 @@
+/**
+ * P5 行文检测器（纯函数、零依赖导入，可被 Worker、测试与本地种子脚本共用）。
+ *
+ * 检测器只负责“找出句式命中与密度”；是否告警、告警强度由 style-memory 仲裁层结合
+ * 作用域、库内同章节卡片与期刊语料基线决定。文风检测永远不作硬性阻断。
+ */
+
+export const BUILTIN_DETECTOR_IDS = [
+  'cliche_phrases',
+  'shouxian_qici',
+  'numbered_enumeration',
+  'repeated_paragraph_opener',
+  'meta_narration',
+  'abstract_parallel',
+  'dense_enumeration',
+  'method_paragraph_in_intro',
+] as const;
+export type BuiltinDetectorId = (typeof BUILTIN_DETECTOR_IDS)[number];
+
+export type DetectorSpec =
+  | { type: 'builtin'; id: BuiltinDetectorId; params?: Record<string, unknown> }
+  | { type: 'regex'; pattern: string; flags?: string; label?: string };
+
+export interface DetectorHit {
+  /** 命中所在句（或段落开头），供展示与差分对照 */
+  excerpt: string;
+  /** 在规范化文本中的起始偏移 */
+  index: number;
+  /** 命中的具体词或结构 */
+  match: string;
+}
+
+export interface DetectorResult {
+  hits: DetectorHit[];
+  /** 每千字命中次数 */
+  density: number;
+  chars: number;
+}
+
+export const DRAFT_CLICHE_PHRASES = [
+  '值得注意的是',
+  '总而言之',
+  '综上所述',
+  '不难发现',
+  '众所周知',
+  '毋庸置疑',
+  '毫无疑问',
+  '显而易见',
+  '不可否认的是',
+  '在当今世界',
+];
+
+const ABSTRACT_NOUN_TAIL =
+  /(主体|工具|维度|任务|层面|领域|机制|路径|要素|安排|能力|资源|过程|环节|议程|体系|手段|方式|模式|结构|功能|目标|格局|平台|场景|形态|投入|交付|影响|宣示|供给|权限|需求|运行|研发|采用|监管|科研|治理|部署|应用|保障|管理|动员|协调|整合|建设|规范|标准|议题|关切|诉求)$/;
+
+const META_NARRATION_RE =
+  /本文(?:将|拟|旨在|试图|力图|尝试|主要|首先|接下来)|本研究|笔者(?:将|拟|试图)|本(?:节|章|部分)(?:将|拟|首先)|下文将|研究从[^。；]{0,20}(?:出发|入手)|分析重心/g;
+
+const METHOD_PARAGRAPH_RE =
+  /研究方法|本文采用|采用[^。；]{0,12}(?:方法|分析法|研究法)|过程追踪法|案例研究法|比较案例|文本分析法|话语分析法|资料来源|材料来源|时间跨度|研究时段|时段(?:为|选取|限定)|选取[^。；]{0,12}(?:为样本|作为案例|为案例)/g;
+
+/** 去掉标题行、证据占位符与多余空白，保留正文。 */
+export function normalizeForStyle(md: string): string {
+  return md
+    .split('\n')
+    .filter((line) => !/^\s*#/.test(line))
+    .join('\n')
+    .replace(/\[\[[^\]]*\]\]/g, '')
+    .replace(/[ \t]+/g, ' ')
+    .trim();
+}
+
+export function countChars(text: string): number {
+  return text.replace(/\s+/g, '').length;
+}
+
+/** 中文句切分：句号、问号、叹号、分号与换行；保留标点。 */
+export function splitSentences(text: string): string[] {
+  const out: string[] = [];
+  let buf = '';
+  for (const ch of text) {
+    if (ch === '\n') {
+      if (buf.trim()) out.push(buf.trim());
+      buf = '';
+      continue;
+    }
+    buf += ch;
+    if ('。！？；!?;'.includes(ch)) {
+      if (buf.trim()) out.push(buf.trim());
+      buf = '';
+    }
+  }
+  if (buf.trim()) out.push(buf.trim());
+  return out;
+}
+
+export function splitParagraphs(text: string): string[] {
+  return text
+    .split(/\n\s*\n|\n(?=\s{2,}|\u3000)/)
+    .map((p) => p.trim())
+    .filter((p) => p.length > 0);
+}
+
+/** 返回 index 所在句（用于展示命中上下文）。 */
+function sentenceAt(text: string, index: number): string {
+  const stops = '。！？；!?;\n';
+  let s = index;
+  while (s > 0 && !stops.includes(text[s - 1]!)) s--;
+  let e = index;
+  while (e < text.length && !stops.includes(text[e]!)) e++;
+  return text.slice(s, Math.min(text.length, e + 1)).trim().slice(0, 160);
+}
+
+function density(hits: number, chars: number): number {
+  if (chars <= 0) return 0;
+  return Math.round((hits / chars) * 1000 * 100) / 100;
+}
+
+/** 顿号并列片段：返回每段并列及其条目。 */
+export function findEnumerations(text: string): { span: string; index: number; items: string[] }[] {
+  const out: { span: string; index: number; items: string[] }[] = [];
+  const re = /(?:[\u4e00-\u9fffA-Za-z0-9“”]{1,12}、)+[\u4e00-\u9fffA-Za-z0-9“”]{1,14}/g;
+  for (const m of text.matchAll(re)) {
+    const raw = m[0];
+    const parts = raw.split('、');
+    const last = parts.pop() ?? '';
+    // 末项可能以“和/与/及/以及”接续下一项（避开“参与”“涉及”“以及其”等词内用字）
+    const tail = last.split(/以及|及其|(?<![参给涉普赋])与|(?<![参给涉普以危])及|(?<![暖缓温柔谐])和/).filter(Boolean);
+    const items = [...parts, ...tail].map((s) => s.replace(/[“”]/g, '').trim()).filter(Boolean);
+    if (items.length >= 3) out.push({ span: raw, index: m.index ?? 0, items });
+  }
+  return out;
+}
+
+function isAbstractItem(item: string): boolean {
+  if (/^多[\u4e00-\u9fff]{1,3}$/.test(item)) return true;
+  // 首项常带前文残余，只看末尾 6 字
+  const tail = item.slice(-6);
+  return ABSTRACT_NOUN_TAIL.test(tail);
+}
+
+function numberedEnumerationRe(strict: boolean, minItems: number): RegExp {
+  const labels = ['第一', '第二', '第三', '第四', '第五'].slice(0, Math.max(2, Math.min(5, minItems)));
+  const sep = strict ? '[，,]' : '(?:[，,、：:]|是)';
+  const gap = strict ? '[\\s\\S]{0,500}?' : '[\\s\\S]{0,300}?';
+  return new RegExp(labels.map((l) => `${l}${sep}`).join(gap));
+}
+
+function runBuiltin(id: BuiltinDetectorId, text: string, params: Record<string, unknown>): DetectorHit[] {
+  const hits: DetectorHit[] = [];
+  switch (id) {
+    case 'cliche_phrases': {
+      const phrases = Array.isArray(params.phrases) ? (params.phrases as string[]) : DRAFT_CLICHE_PHRASES;
+      for (const p of phrases) {
+        let from = 0;
+        for (;;) {
+          const i = text.indexOf(p, from);
+          if (i < 0) break;
+          hits.push({ excerpt: sentenceAt(text, i), index: i, match: p });
+          from = i + p.length;
+        }
+      }
+      break;
+    }
+    case 'shouxian_qici': {
+      const m = /首先[\s\S]{0,500}?其次/.exec(text);
+      if (m) hits.push({ excerpt: sentenceAt(text, m.index), index: m.index, match: '首先……其次' });
+      break;
+    }
+    case 'numbered_enumeration': {
+      const strict = params.loose !== true;
+      const minItems = typeof params.min_items === 'number' ? params.min_items : strict ? 3 : 2;
+      const re = numberedEnumerationRe(strict, minItems);
+      const m = re.exec(text);
+      if (m) {
+        const label = ['第一', '第二', '第三', '第四', '第五'].slice(0, minItems).join('……');
+        hits.push({ excerpt: sentenceAt(text, m.index), index: m.index, match: label });
+      }
+      break;
+    }
+    case 'repeated_paragraph_opener': {
+      const paras = text
+        .split(/\n\s*\n/)
+        .map((p) => p.trim())
+        .filter((p) => p.length > 20 && !p.startsWith('>'));
+      let offset = 0;
+      for (let i = 1; i < paras.length; i++) {
+        const a = paras[i - 1]!.slice(0, 4);
+        const b = paras[i]!.slice(0, 4);
+        if (/^[\u4e00-\u9fff]{4}$/.test(a) && a === b) {
+          offset = text.indexOf(paras[i]!);
+          hits.push({ excerpt: paras[i]!.slice(0, 60), index: Math.max(0, offset), match: `${a}……` });
+        }
+      }
+      break;
+    }
+    case 'meta_narration': {
+      for (const m of text.matchAll(META_NARRATION_RE)) {
+        hits.push({ excerpt: sentenceAt(text, m.index ?? 0), index: m.index ?? 0, match: m[0] });
+      }
+      break;
+    }
+    case 'abstract_parallel': {
+      const min = typeof params.min_abstract_items === 'number' ? params.min_abstract_items : 3;
+      for (const e of findEnumerations(text)) {
+        const abstractItems = e.items.filter(isAbstractItem);
+        if (abstractItems.length >= min) {
+          hits.push({ excerpt: sentenceAt(text, e.index), index: e.index, match: e.span });
+        }
+      }
+      break;
+    }
+    case 'dense_enumeration': {
+      for (const e of findEnumerations(text)) {
+        hits.push({ excerpt: sentenceAt(text, e.index), index: e.index, match: e.span });
+      }
+      break;
+    }
+    case 'method_paragraph_in_intro': {
+      const seen = new Set<string>();
+      for (const m of text.matchAll(METHOD_PARAGRAPH_RE)) {
+        const ex = sentenceAt(text, m.index ?? 0);
+        if (seen.has(ex)) continue;
+        seen.add(ex);
+        hits.push({ excerpt: ex, index: m.index ?? 0, match: m[0] });
+      }
+      break;
+    }
+  }
+  return hits;
+}
+
+export function parseDetector(raw: unknown): DetectorSpec | null {
+  let v = raw;
+  if (typeof v === 'string') {
+    if (!v.trim()) return null;
+    try {
+      v = JSON.parse(v);
+    } catch {
+      return null;
+    }
+  }
+  if (!v || typeof v !== 'object') return null;
+  const o = v as Record<string, unknown>;
+  if (o.type === 'builtin' && typeof o.id === 'string' && (BUILTIN_DETECTOR_IDS as readonly string[]).includes(o.id)) {
+    return { type: 'builtin', id: o.id as BuiltinDetectorId, params: (o.params as Record<string, unknown>) ?? {} };
+  }
+  if (o.type === 'regex' && typeof o.pattern === 'string' && o.pattern.length > 0 && o.pattern.length <= 400) {
+    return { type: 'regex', pattern: o.pattern, flags: typeof o.flags === 'string' ? o.flags : undefined, label: typeof o.label === 'string' ? o.label : undefined };
+  }
+  return null;
+}
+
+/** 运行一个检测器；文本应为正文（可先经 normalizeForStyle）。 */
+export function runDetector(spec: DetectorSpec, text: string): DetectorResult {
+  const chars = countChars(text);
+  let hits: DetectorHit[] = [];
+  if (spec.type === 'builtin') {
+    hits = runBuiltin(spec.id, text, spec.params ?? {});
+  } else {
+    try {
+      const flags = (spec.flags ?? '').replace(/[^imsu]/g, '');
+      const re = new RegExp(spec.pattern, `${flags}g`);
+      let n = 0;
+      for (const m of text.matchAll(re)) {
+        if (!m[0]) continue;
+        hits.push({ excerpt: sentenceAt(text, m.index ?? 0), index: m.index ?? 0, match: m[0] });
+        if (++n >= 200) break;
+      }
+    } catch {
+      hits = [];
+    }
+  }
+  return { hits, density: density(hits.length, chars), chars };
+}
+
+/** 文风基线所需的指标（每个样本一份）。 */
+export interface StyleMetricSample {
+  chars: number;
+  sentences: number;
+  avg_sentence_len: number;
+  densities: Record<'meta_narration' | 'abstract_parallel' | 'dense_enumeration' | 'cliche_phrases', number>;
+  numbered_enumeration: boolean;
+  method_paragraph: boolean;
+}
+
+export function computeStyleMetrics(text: string): StyleMetricSample {
+  const chars = countChars(text);
+  const sentences = splitSentences(text).filter((s) => countChars(s) >= 4);
+  const d = (id: BuiltinDetectorId) => runDetector({ type: 'builtin', id }, text).density;
+  return {
+    chars,
+    sentences: sentences.length,
+    avg_sentence_len: sentences.length ? Math.round(chars / sentences.length) : 0,
+    densities: {
+      meta_narration: d('meta_narration'),
+      abstract_parallel: d('abstract_parallel'),
+      dense_enumeration: d('dense_enumeration'),
+      cliche_phrases: d('cliche_phrases'),
+    },
+    numbered_enumeration: runDetector({ type: 'builtin', id: 'numbered_enumeration', params: { loose: true, min_items: 2 } }, text).hits.length > 0,
+    method_paragraph: runDetector({ type: 'builtin', id: 'method_paragraph_in_intro' }, text).hits.length > 0,
+  };
+}
+
+function quantile(sorted: number[], q: number): number {
+  if (!sorted.length) return 0;
+  const pos = (sorted.length - 1) * q;
+  const lo = Math.floor(pos);
+  const hi = Math.ceil(pos);
+  const v = sorted[lo]! + (sorted[hi]! - sorted[lo]!) * (pos - lo);
+  return Math.round(v * 100) / 100;
+}
+
+export interface StyleBaseline {
+  samples: number;
+  avg_sentence_len: { mean: number; p90: number };
+  densities: Record<string, { mean: number; p50: number; p90: number }>;
+  numbered_enumeration_ratio: number;
+  method_paragraph_ratio: number;
+}
+
+export function aggregateStyleMetrics(samples: StyleMetricSample[]): StyleBaseline {
+  const n = samples.length;
+  const mean = (xs: number[]) => (xs.length ? Math.round((xs.reduce((a, b) => a + b, 0) / xs.length) * 100) / 100 : 0);
+  const keys = ['meta_narration', 'abstract_parallel', 'dense_enumeration', 'cliche_phrases'] as const;
+  const densities: StyleBaseline['densities'] = {};
+  for (const k of keys) {
+    const xs = samples.map((s) => s.densities[k]).sort((a, b) => a - b);
+    densities[k] = { mean: mean(xs), p50: quantile(xs, 0.5), p90: quantile(xs, 0.9) };
+  }
+  const lens = samples.map((s) => s.avg_sentence_len).sort((a, b) => a - b);
+  return {
+    samples: n,
+    avg_sentence_len: { mean: mean(lens), p90: quantile(lens, 0.9) },
+    densities,
+    numbered_enumeration_ratio: n ? Math.round((samples.filter((s) => s.numbered_enumeration).length / n) * 100) / 100 : 0,
+    method_paragraph_ratio: n ? Math.round((samples.filter((s) => s.method_paragraph).length / n) * 100) / 100 : 0,
+  };
+}
+
+/** 字符二元组 Jaccard 相似度（规则去重、句子对齐用）。 */
+export function bigramJaccard(a: string, b: string): number {
+  const grams = (s: string) => {
+    const t = s.replace(/\s+/g, '');
+    const set = new Set<string>();
+    for (let i = 0; i < t.length - 1; i++) set.add(t.slice(i, i + 2));
+    return set;
+  };
+  const A = grams(a);
+  const B = grams(b);
+  if (!A.size && !B.size) return 1;
+  let inter = 0;
+  for (const g of A) if (B.has(g)) inter++;
+  return inter / (A.size + B.size - inter);
+}
+
+export interface SentencePair {
+  before: string;
+  after: string;
+  similarity: number;
+}
+
+/**
+ * 句级差分：以 LCS 对齐未改动句，输出被改写的句段对（删 + 增成对出现时）。
+ * 纯删除或纯新增不输出（不构成改写正反例）。
+ */
+export function diffSentences(before: string, after: string, limit = 6): SentencePair[] {
+  const A = splitSentences(normalizeForStyle(before)).filter((s) => countChars(s) >= 6);
+  const B = splitSentences(normalizeForStyle(after)).filter((s) => countChars(s) >= 6);
+  const n = A.length;
+  const m = B.length;
+  if (!n || !m) return [];
+  const dp: number[][] = Array.from({ length: n + 1 }, () => new Array<number>(m + 1).fill(0));
+  for (let i = n - 1; i >= 0; i--) {
+    for (let j = m - 1; j >= 0; j--) {
+      dp[i]![j] = A[i] === B[j] ? dp[i + 1]![j + 1]! + 1 : Math.max(dp[i + 1]![j]!, dp[i]![j + 1]!);
+    }
+  }
+  const pairs: SentencePair[] = [];
+  let i = 0;
+  let j = 0;
+  let removed: string[] = [];
+  let added: string[] = [];
+  const flush = () => {
+    if (removed.length && added.length) {
+      const b = removed.join('');
+      const a = added.join('');
+      pairs.push({ before: b, after: a, similarity: Math.round(bigramJaccard(b, a) * 100) / 100 });
+    }
+    removed = [];
+    added = [];
+  };
+  while (i < n && j < m) {
+    if (A[i] === B[j]) {
+      flush();
+      i++;
+      j++;
+    } else if (dp[i + 1]![j]! >= dp[i]![j + 1]!) {
+      removed.push(A[i]!);
+      i++;
+    } else {
+      added.push(B[j]!);
+      j++;
+    }
+  }
+  while (i < n) removed.push(A[i++]!);
+  while (j < m) added.push(B[j++]!);
+  flush();
+  // 过长的整段重写拆不出可学习的句对，限制长度；保留改动最大的若干组
+  return pairs
+    .filter((p) => countChars(p.before) <= 600 && countChars(p.after) <= 600)
+    .sort((x, y) => x.similarity - y.similarity)
+    .slice(0, limit);
+}

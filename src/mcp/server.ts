@@ -75,6 +75,7 @@ import {
   listWritingProjects,
   reviewProjectArtifact,
   saveProjectArtifact,
+  saveUserSectionRevision,
   updateWritingProject,
 } from '../db/projects';
 import {
@@ -90,6 +91,29 @@ import {
 } from '../db/evidence';
 import { buildTopicLandscape, checkTopicNovelty, importExternalRadar, renderLandscapeMd } from '../db/landscape';
 import { getSectionBrief } from '../db/section-brief';
+import {
+  STYLE_REVIEW_ACTIONS,
+  STYLE_RULE_KINDS,
+  STYLE_RULE_ORIGINS,
+  STYLE_RULE_STATUSES,
+  STYLE_SCOPE_LEVELS,
+  STYLE_VERDICTS,
+  computeJournalStyleMetrics,
+  consolidateStyleMemory,
+  curateStyleExemplar,
+  getStyleConflictCases,
+  listStyleExemplars,
+  listStyleRules,
+  proposeStyleRule,
+  recordCardSignals,
+  recordStyleAdjudication,
+  resolveStylePack,
+  reviewStyleRule,
+  styleFeedbackPrompt,
+  styleMemoryDigest,
+  suggestRewrites,
+} from '../db/style-memory';
+import { BUILTIN_DETECTOR_IDS } from '../domain/style-detectors';
 import {
   analyzeEmpiricalCitations,
   createTrustedSource,
@@ -142,7 +166,7 @@ import {
 import type { PaperStatus } from '../shared/constants';
 import { GUIDE_STAGES, GUIDES } from './guides';
 
-export const SERVER_VERSION = '0.8.1';
+export const SERVER_VERSION = '0.9.0';
 
 const INSTRUCTIONS = `EssayMaster：管理员兼研究者 Jasmine 的国际关系（中文 CSSCI / 英文 SSCI）论文资料库、深度解构与协同写作引擎。
 【自然语言指令路由】用户（Jasmine）只用简短日常自然语言下达指令（如“开始精读新上传的论文”“精读《某刊》一次10篇”“归纳《世界经济与政治》风格档案”“帮我按《外交评论》风格写一段文献综述”），无需用户输入工具名或流程细节。你必须自动识别意图，并在进入任一环节前主动调用 get_reading_guide(stage) 拉取内部质量标准严格执行：
@@ -158,6 +182,7 @@ const INSTRUCTIONS = `EssayMaster：管理员兼研究者 Jasmine 的国际关�
 - 论文产线 S5–S6（“准备证据台账 / 看看缺什么材料”“这节我补一份材料”“开始写第一节 / 写《……》这一节”）→ 必先调 get_reading_guide("project_drafting")；对照三级权威信源白名单（严禁引用 blocked 黑名单域名与带 ?utm_source=chatgpt 等追踪尾缀的链接），用 verify_citation + add_evidence 建立证据台账（库内缺口或付费墙待补材料以 status="needs_user" 登记请 Jasmine 补充，她补材料后用 add_evidence / update_evidence 入账），再逐节调 get_section_brief(section_key)（内置主投期刊引源偏好指导）起草 → save_project_artifact(kind="section_draft", section_key=...) → 展示给 Jasmine 审读；
 - 论文产线 S7–S8（“统稿检查一下 / 模拟审稿”“把摘要和关键词补上”“导出成稿 / 出 Word”）→ 必先调 get_reading_guide("project_review")；先调 lint_manuscript 做全稿体检（自动拦截黑名单信源、AI 追踪链接与过度依赖三级媒体等问题）并修复任何硬性阻断 blocker，配合 update_project_metadata 补齐中英文标题/摘要/关键词/作者/基金注，再以主投期刊匿名外审视角生成 save_project_artifact(kind="review_report") 向 Jasmine 汇报；经她明确确认后调 assemble_manuscript 拼装全文并生成 Markdown (.md) 与带原生页下注的 Word (.docx) 成稿快照供后台下载。严格门禁：产线每阶段及每一节均须经 Jasmine 明确认可（review_project_artifact，附她原话）才能推进；
 - “继续写那篇……” → list_writing_projects 定位 → get_project_state，按 next_step 接续；Jasmine 粘贴 CNKI 导出题录 → import_external_radar（只作雷达，不入正式文库）；
+- 行文记忆（“这段 AI 味太重”“引言不该这么写”“看看 / 整理我的文风规则”）→ 必先调 get_reading_guide("style_memory")：她的行文意见先 add_note(author="user", style_feedback=true) 存原话，再 propose_style_rule 提炼为“情境 + 用法 + 例外”的规则（服务器自动核验库内写法）；她的要求与文法卡或语料统计冲突时，必须 get_style_conflict_cases 把库内原句连同上下文、篇名与页码摆给她，由她裁决后 record_style_adjudication 记录原话（多次“任何情况都不能写”只提高抑制分，绝不硬性阻断）；润色改写用 suggest_rewrites；她亲手改的稿子用 record_user_revision 登记；
 - 随时用 add_note(author="user") 原话记录 Jasmine 的学术判断与偏好（项目相关的传 project_id）；所有写入均填真实 client、model 与 session_id；未经授权绝不覆盖 approved 内容；收工时调用 end_session。`;
 
 interface Ctx {
@@ -948,6 +973,10 @@ export function buildServer(ctx: Ctx): McpServer {
         kind: z.enum(NOTE_KINDS).default('opinion').describe('opinion=意见，correction=更正，question=疑问，insight=洞见'),
         content: z.string().trim().min(1).max(20000),
         project_id: z.string().trim().max(64).optional().describe('关联的写作项目 ID'),
+        style_feedback: z
+          .boolean()
+          .optional()
+          .describe('这是 Jasmine 对行文、句式、文风的意见（如“AI 味重”“引言不该这么写”）时传 true：服务器会提示你立即提炼行文规则并核验库内写法'),
         ...writeMeta,
       },
       annotations: { readOnlyHint: false, destructiveHint: false },
@@ -987,6 +1016,12 @@ export function buildServer(ctx: Ctx): McpServer {
         actorOf(ctx, a),
       );
       if (touchPaperId) await touchSession(db, a.session_id, touchPaperId);
+      if (a.style_feedback) {
+        if (a.target_type === 'style_card' && a.author === 'user' && /好|值得学|可以学|喜欢/.test(a.content) && !/不好|别学|不要学|不喜欢/.test(a.content)) {
+          await recordCardSignals(db, [targetId!], 'user_endorsed', { project_id: a.project_id ?? null });
+        }
+        return ok({ id, style_feedback: true }, styleFeedbackPrompt(id, a.project_id ?? null));
+      }
       return ok({ id }, '已记录。');
     },
   );
@@ -1127,6 +1162,7 @@ export function buildServer(ctx: Ctx): McpServer {
         only_approved: z.boolean().default(false),
         allow_group_fallback: z.boolean().default(true).describe('目标期刊卡片不足时，是否允许从同组期刊补充'),
         limit: z.number().int().min(1).max(20).default(8),
+        project_id: z.string().trim().max(64).optional().describe('当前写作项目（叠加项目内试行的候选行文规则）'),
       },
       annotations: { readOnlyHint: true },
     },
@@ -1968,6 +2004,7 @@ export function buildServer(ctx: Ctx): McpServer {
         },
         queue: Object.fromEntries(queue.results.map((r) => [r.status, r.n])),
         active_writing_projects: projects,
+        style_memory_digest: await styleMemoryDigest(db, { project_id: a.project_id ?? null }),
       });
     },
   );
@@ -1997,6 +2034,312 @@ export function buildServer(ctx: Ctx): McpServer {
       );
       return done ? ok({ session_id: a.session_id, ended: true }) : fail(`会话 ${a.session_id} 不存在。`);
     },
+  );
+
+  // ----- P5：作者行文记忆 × 库内文法协同 ------------------------------------
+
+  const detectorSchema = z
+    .union([
+      z.object({ type: z.literal('builtin'), id: z.enum(BUILTIN_DETECTOR_IDS), params: z.record(z.string(), z.unknown()).optional() }),
+      z.object({ type: z.literal('regex'), pattern: z.string().min(1).max(400), flags: z.string().max(4).optional(), label: z.string().max(60).optional() }),
+    ])
+    .describe(
+      '可选检测器：内置 {type:"builtin", id} —— cliche_phrases / shouxian_qici / numbered_enumeration / repeated_paragraph_opener / meta_narration（本文将/旨在/本研究等施工步骤句）/ abstract_parallel（抽象名词三项以上并列）/ dense_enumeration（顿号三项以上并列）/ method_paragraph_in_intro（引言交代方法、资料与时段）；或正则 {type:"regex", pattern}',
+    );
+
+  server.registerTool(
+    'propose_style_rule',
+    {
+      title: '提炼行文规则（候选）',
+      description:
+        '先读 get_reading_guide("style_memory")。把 Jasmine 的行文意见（纠偏原话、亲手改写、明确认可）或期刊档案结论提炼为“情境 + 用法 + 例外”的可检验规则（不是词语黑名单）。服务器自动用检测器扫描库内文法卡与语料基线写入库内证据，并返回冲突样本（库内原句 + 前后文 + 出处页码）。候选规则即刻在 project_id 所属项目内按提示生效；跨项目生效须 Jasmine 一句话确认后调 review_style_rule(action="activate")。',
+      inputSchema: {
+        statement: z.string().trim().min(6).max(400).describe('一句话规则，如“能写出具体机构行动时，不用抽象名词并列代替主语”'),
+        rule_kind: z.enum(STYLE_RULE_KINDS).describe('avoid=避免的用法 / prefer=偏好的推进方式 / structure=章法安排 / lexicon=术语译名'),
+        scope_level: z.enum(STYLE_SCOPE_LEVELS).describe('建议的最终作用域：global / language / section_type / journal / journal_section / project'),
+        journal: z.string().trim().max(200).optional().describe('期刊级作用域时的期刊名'),
+        section_type: z.enum(SECTION_TYPES).optional(),
+        language: z.enum(['zh', 'en']).optional(),
+        project_id: z.string().trim().max(64).optional().describe('来源写作项目（候选规则只在此项目内试行）'),
+        rationale: z.string().trim().max(2000).optional().describe('为什么：Jasmine 原话要点或库内核查结论'),
+        applies_when: z.string().trim().max(1000).optional(),
+        exceptions: z.string().trim().max(1000).optional().describe('例外，如“并列用于实质比较或概念分类时不受限”'),
+        detector: detectorSchema.optional(),
+        severity: z.enum(['hint', 'warn']).default('warn'),
+        origin: z.enum(['user_correction', 'user_edit', 'user_endorsement', 'journal_profile', 'corpus_mined']),
+        user_quote: z.string().trim().max(4000).optional().describe('Jasmine 的原话（来源为她时必填其一：user_quote 或 source_note_ids）'),
+        source_note_ids: z.array(z.string().max(64)).max(10).optional(),
+        source_artifact_ids: z.array(z.string().max(64)).max(10).optional(),
+        ...writeMeta,
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false },
+    },
+    async (a) =>
+      domainGuard(async () => {
+        const res = await proposeStyleRule(db, actorOf(ctx, a), { ...a, detector: a.detector ?? null }, { session_id: a.session_id });
+        return ok(res, res.next_step);
+      }),
+  );
+
+  server.registerTool(
+    'review_style_rule',
+    {
+      title: '审定行文规则（激活 / 收窄 / 退役 / 驳回 / 修订）',
+      description:
+        '按 Jasmine 的明确表态处理规则：activate=确认生效（候选规则跨项目生效必须经此）；narrow=收窄（可同时用 patch 补 exceptions 或缩小作用域）；retire=停用；reject=驳回；update=只修订表述。user_confirmation 必填她的原话。',
+      inputSchema: {
+        rule_id: z.string().trim().min(3).max(64),
+        action: z.enum(STYLE_REVIEW_ACTIONS),
+        user_confirmation: z.string().trim().min(1).max(2000).describe('Jasmine 的原话'),
+        patch: z
+          .object({
+            statement: z.string().trim().min(6).max(400).optional(),
+            rationale: z.string().trim().max(2000).nullable().optional(),
+            applies_when: z.string().trim().max(1000).nullable().optional(),
+            exceptions: z.string().trim().max(1000).nullable().optional(),
+            scope_level: z.enum(STYLE_SCOPE_LEVELS).optional(),
+            journal: z.string().trim().max(200).nullable().optional(),
+            section_type: z.enum(SECTION_TYPES).nullable().optional(),
+            language: z.enum(['zh', 'en']).nullable().optional(),
+            severity: z.enum(['hint', 'warn']).optional(),
+            exempt_section_types: z.array(z.enum(SECTION_TYPES)).max(9).optional(),
+            detector: detectorSchema.nullable().optional(),
+          })
+          .optional(),
+        ...writeMeta,
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false },
+    },
+    async (a) =>
+      domainGuard(async () =>
+        ok(await reviewStyleRule(db, actorOf(ctx, a), { rule_id: a.rule_id, action: a.action, user_confirmation: a.user_confirmation, patch: a.patch }, { session_id: a.session_id })),
+      ),
+  );
+
+  server.registerTool(
+    'list_style_rules',
+    {
+      title: '查看行文规则',
+      description: '按状态、作用域、来源、期刊、项目检索行文规则，附触发 / 修正 / 豁免 / 裁决统计、抑制等级、库内证据与卡片张力计数。',
+      inputSchema: {
+        status: z.enum(['live', 'all', ...STYLE_RULE_STATUSES]).default('live').describe('live=候选+生效+已收窄'),
+        scope_level: z.enum(STYLE_SCOPE_LEVELS).optional(),
+        origin: z.enum(STYLE_RULE_ORIGINS).optional(),
+        journal: z.string().trim().max(200).optional(),
+        project_id: z.string().trim().max(64).optional(),
+        q: z.string().trim().max(100).optional(),
+        limit: z.number().int().min(1).max(300).default(100),
+      },
+      annotations: { readOnlyHint: true },
+    },
+    async (a) =>
+      domainGuard(async () => {
+        let journalId: string | undefined;
+        if (a.journal) {
+          const j = await resolveJournal(db, a.journal);
+          if (!j) return fail(`未找到期刊“${a.journal}”。`);
+          journalId = j.id;
+        }
+        return ok(await listStyleRules(db, { ...a, journal_id: journalId }));
+      }),
+  );
+
+  server.registerTool(
+    'get_style_conflict_cases',
+    {
+      title: '取规则的库内冲突样本（原句 + 上下文 + 出处）',
+      description:
+        'Jasmine 的规则与库内文法卡或语料写法冲突时调用：返回冲突原句、前后各约 120 字正文上下文、篇名、期刊、章节与印刷页码。把样本摆给她，用一两句话说明冲突所在，请她裁决“这里可以写 / 这里不能写 / 任何情况都不能写”，再调 record_style_adjudication 记录。',
+      inputSchema: {
+        rule_id: z.string().trim().min(3).max(64),
+        limit: z.number().int().min(1).max(15).default(6),
+        journal: z.string().trim().max(200).optional().describe('聚焦某刊（缺省用规则作用域期刊）'),
+        section_type: z.enum(SECTION_TYPES).optional(),
+        include_adjudicated: z.boolean().default(false),
+      },
+      annotations: { readOnlyHint: true },
+    },
+    async (a) =>
+      domainGuard(async () => {
+        let journalId: string | null = null;
+        if (a.journal) {
+          const j = await resolveJournal(db, a.journal);
+          if (!j) return fail(`未找到期刊“${a.journal}”。`);
+          journalId = j.id;
+        }
+        const res = await getStyleConflictCases(db, a.rule_id, { limit: a.limit, journal_id: journalId, section_type: a.section_type ?? null, include_adjudicated: a.include_adjudicated });
+        return ok(res, res.note);
+      }),
+  );
+
+  server.registerTool(
+    'record_style_adjudication',
+    {
+      title: '记录 Jasmine 对冲突样本的裁决',
+      description:
+        '记录她对一个库内样本（或草稿句）的裁决与原话：allowed_here=这种情境可以写（可附 learned_condition 与 applies_to_section_type，后者使该章节类型整体豁免）；disallowed_here=这种情境不能写；never=斩钉截铁任何情况都不能写（累计 3 次后，与之冲突的文法卡从检索排除、简报给强指令、体检持续告警，但仍不硬性阻断）。只有她明确说了才可记录，不得代她裁决。',
+      inputSchema: {
+        rule_id: z.string().trim().min(3).max(64),
+        case_kind: z.enum(['card', 'corpus_passage', 'draft_sentence']),
+        card_id: z.string().trim().max(64).optional(),
+        paper_id: z.string().trim().max(64).optional(),
+        artifact_id: z.string().trim().max(64).optional(),
+        pdf_page: z.number().int().min(1).optional(),
+        printed_page: z.string().trim().max(20).optional(),
+        section_type: z.enum(SECTION_TYPES).optional(),
+        excerpt: z.string().trim().min(2).max(1200),
+        context_before: z.string().max(600).optional(),
+        context_after: z.string().max(600).optional(),
+        verdict: z.enum(STYLE_VERDICTS),
+        user_reason: z.string().trim().min(2).max(2000).describe('Jasmine 的原话'),
+        learned_condition: z.string().trim().max(500).optional().describe('从她的话中归纳的可写 / 不可写条件'),
+        applies_to_section_type: z.enum(SECTION_TYPES).optional(),
+        ...writeMeta,
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false },
+    },
+    async (a) =>
+      domainGuard(async () => {
+        const res = await recordStyleAdjudication(db, actorOf(ctx, a), a, { session_id: a.session_id });
+        return ok(res, res.hints.join(' ') || '已记录裁决。');
+      }),
+  );
+
+  server.registerTool(
+    'get_style_guidance',
+    {
+      title: '获取某刊某章节的文风包',
+      description:
+        '不在产线中的写作、润色或改写也可用：返回当前情境下生效的行文规则（≤8，按作用域与来源排序）、Jasmine 认可的改写正反例（≤3，跨项目只给骨架）、目标期刊同章节文风基线摘要与仲裁次序。',
+      inputSchema: {
+        journal: z.string().trim().max(200).optional(),
+        section_type: z.enum(SECTION_TYPES).optional(),
+        language: z.enum(['zh', 'en']).optional(),
+        project_id: z.string().trim().max(64).optional(),
+      },
+      annotations: { readOnlyHint: true },
+    },
+    async (a) =>
+      domainGuard(async () => {
+        let journalId: string | null = null;
+        if (a.journal) {
+          const j = await resolveJournal(db, a.journal);
+          if (!j) return fail(`未找到期刊“${a.journal}”。`);
+          journalId = j.id;
+        } else if (a.project_id) {
+          journalId = (await resolveProject(a.project_id)).target_journal_ids[0] ?? null;
+        }
+        return ok(await resolveStylePack(db, { journal_id: journalId, section_type: a.section_type ?? null, language: a.language ?? 'zh', project_id: a.project_id ?? null }));
+      }),
+  );
+
+  server.registerTool(
+    'suggest_rewrites',
+    {
+      title: '库内文法改写建议',
+      description:
+        'Jasmine 圈出不满意的句段（“这段 AI 味太重”）或 AI 自检时调用：返回病因诊断（命中的行文规则、与目标期刊同章节基线的偏离）、目标期刊 2–3 条推进路径（卡片骨架 + 出处页码）、她历史认可的改写正反例。据此给出 1–2 版改写并注明借鉴来源；她不认同某条诊断时，取冲突样本给她看并记录裁决。',
+      inputSchema: {
+        text: z.string().trim().min(10).max(6000),
+        journal: z.string().trim().max(200).optional(),
+        section_type: z.enum(SECTION_TYPES).optional(),
+        language: z.enum(['zh', 'en']).optional(),
+        project_id: z.string().trim().max(64).optional(),
+      },
+      annotations: { readOnlyHint: true },
+    },
+    async (a) => domainGuard(async () => ok(await suggestRewrites(db, { ...a, journal: a.journal ?? null }))),
+  );
+
+  server.registerTool(
+    'record_user_revision',
+    {
+      title: '登记 Jasmine 亲手改写的分节稿',
+      description:
+        'Jasmine 在对话中粘贴她自己改过的段落 / 整节时调用：以该节最新版本为底稿生成一个由她署名的新版本（默认草稿；只有她明确说“就这样 / 认可”时才传 approve=true），服务器自动做句级差分并存为候选改写正反例。返回差分对后，请逐处归纳病因，必要时调 propose_style_rule(origin="user_edit")。',
+      inputSchema: {
+        project_id: z.string().trim().min(1).max(64),
+        section_key: z.string().trim().regex(/^[a-z0-9_-]{1,40}$/),
+        content_md: z.string().min(20).max(120000).describe('她改写后的完整本节正文（[[E..]] 标记须保留）'),
+        base_artifact_id: z.string().trim().max(64).optional(),
+        approve: z.boolean().default(false),
+        user_confirmation: z.string().trim().max(2000).optional().describe('approve=true 时必填她的原话'),
+        ...writeMeta,
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false },
+    },
+    async (a) =>
+      domainGuard(async () => {
+        if (a.approve && !a.user_confirmation) return fail('approve=true 时须附 Jasmine 的原话（user_confirmation）。');
+        const p = await resolveProject(a.project_id);
+        const res = await saveUserSectionRevision(
+          db,
+          { project_id: p.id, section_key: a.section_key, content_md: a.content_md, base_artifact_id: a.base_artifact_id ?? null, approve: a.approve, session_id: a.session_id ?? null },
+          { actor: 'user', client: `${actorOf(ctx, a).client}（转录 Jasmine 改写）`, model: null },
+        );
+        const pairs = await listStyleExemplars(db, { project_id: p.id, limit: 12 });
+        const fresh = pairs.filter((x) => x.after_artifact_id === res.artifact.id);
+        return ok(
+          { artifact_id: res.artifact.id, version: res.artifact.version, status: res.artifact.status, warnings: res.artifact.warnings, revision_pairs: fresh },
+          `已登记为 v${res.artifact.version}（${res.artifact.status}），差分出 ${fresh.length} 组改写对。请逐组归纳她改动的病因，能概括为规则的调用 propose_style_rule(origin="user_edit")，并用 curate_style_exemplar 补去事实化骨架。`,
+        );
+      }),
+  );
+
+  server.registerTool(
+    'curate_style_exemplar',
+    {
+      title: '整理改写正反例',
+      description:
+        '为差分得到的正反例补写病因诊断与去事实化骨架（以“……”代替具体事实，零年份 / 机构缩写 / 书名），关联规则，或调整状态（gold / rejected）；也可直接新建一组正反例。跨项目只注入骨架。',
+      inputSchema: {
+        exemplar_id: z.string().trim().max(64).optional(),
+        before_text: z.string().trim().max(1200).optional(),
+        after_text: z.string().trim().max(1200).optional(),
+        project_id: z.string().trim().max(64).optional(),
+        section_type: z.enum(SECTION_TYPES).optional(),
+        rule_id: z.string().trim().max(64).optional(),
+        before_skeleton: z.string().trim().max(600).optional(),
+        after_skeleton: z.string().trim().max(600).optional(),
+        diagnosis: z.string().trim().max(400).optional(),
+        author_of_after: z.enum(['user', 'ai_approved', 'ai']).optional(),
+        status: z.enum(['candidate', 'gold', 'rejected']).optional(),
+        ...writeMeta,
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false },
+    },
+    async (a) => domainGuard(async () => ok(await curateStyleExemplar(db, actorOf(ctx, a), a, { session_id: a.session_id }))),
+  );
+
+  server.registerTool(
+    'consolidate_style_memory',
+    {
+      title: '整理行文记忆',
+      description: '收工或 Jasmine 说“整理一下我的文风规则”时调用：找出近义重复规则、同作用域下的避免 / 偏好冲突、长期未触发的规则、需要收窄的规则（多次豁免后仍获认可，或既有“这里可以写”又有“任何情况都不能写”），以及等待跨项目确认的候选规则。结果交 Jasmine 裁决。',
+      inputSchema: {},
+      annotations: { readOnlyHint: true },
+    },
+    async () => domainGuard(async () => ok(await consolidateStyleMemory(db))),
+  );
+
+  server.registerTool(
+    'refresh_style_baselines',
+    {
+      title: '重算期刊章节文风基线',
+      description: '用已精读论文正文（按 section_outline 切分章节）重算各期刊 × 章节类型的文风基线（句长、并列密度、元叙事密度、枚举与方法段比例）。精读入库一批后或档案更新时调用。',
+      inputSchema: { journal: z.string().trim().max(200).optional() },
+      annotations: { readOnlyHint: false, destructiveHint: false },
+    },
+    async (a) =>
+      domainGuard(async () => {
+        let journalId: string | null = null;
+        if (a.journal) {
+          const j = await resolveJournal(db, a.journal);
+          if (!j) return fail(`未找到期刊“${a.journal}”。`);
+          journalId = j.id;
+        }
+        return ok(await computeJournalStyleMetrics(db, { journal_id: journalId }));
+      }),
   );
 
   // ----- P4-D：三级权威信源白名单、立项近 3–5 年外部扫描与引源偏好学习 ---------

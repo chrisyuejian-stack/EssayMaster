@@ -10,6 +10,7 @@ import {
   type JournalRow,
 } from './journals';
 import type { Author } from './papers';
+import { annotateCards, rerankCards, resolveApplicableRules } from './style-memory';
 import { findTerm } from './taxonomy';
 import {
   DomainValidationError,
@@ -215,6 +216,8 @@ export interface FetchWritingCardsQuery {
   only_approved?: boolean;
   allow_group_fallback?: boolean;
   limit?: number;
+  /** 写作项目（用于叠加项目内候选行文规则） */
+  project_id?: string;
 }
 
 interface RawWritingCard {
@@ -368,6 +371,20 @@ export async function fetchStyleCardsForWriting(db: D1Database, q: FetchWritingC
   const profileBundle = targetJournal ? await getJournalProfileBundle(db, targetJournal.id, { include_stats: false }) : null;
   const activeProfile = profileBundle?.current_profile;
 
+  // P5 行文记忆：与生效规则存在张力的卡片降权（最高抑制等级时排除），Jasmine 认可过的写法上浮
+  const applicableRules = await resolveApplicableRules(db, {
+    journal_id: targetJournal?.id ?? null,
+    section_type: q.section_type ?? null,
+    language: q.language ?? targetJournal?.language ?? 'zh',
+    project_id: q.project_id ?? null,
+  });
+  const annotations = await annotateCards(db, chosen.map((c) => c.row.id), applicableRules);
+  const reranked = rerankCards(
+    chosen.map((c) => ({ ...c, id: c.row.id })),
+    annotations,
+  );
+  chosen = reranked.kept;
+
   return {
     target: {
       journal: targetJournal?.name_zh ?? null,
@@ -389,9 +406,22 @@ export async function fetchStyleCardsForWriting(db: D1Database, q: FetchWritingC
         }
       : {}),
     writing_constraints: WRITING_CONSTRAINTS,
+    ...(reranked.excluded.length
+      ? { excluded_by_style_memory: { count: reranked.excluded.length, reason: '与 Jasmine 多次明确否定的写法冲突，已从检索结果排除。' } }
+      : {}),
     cards: chosen.map(({ row, match_tier }) => ({
       id: row.id,
       match_tier,
+      style_memory: (() => {
+        const a = annotations.get(row.id);
+        if (!a || (!a.tension.length && !a.exemplifies.length && !a.exceptions.length && !a.preference_score)) return undefined;
+        return {
+          preference_score: a.preference_score,
+          ...(a.tension.length ? { tension_with_rules: a.tension } : {}),
+          ...(a.exemplifies.length ? { matches_your_preferences: a.exemplifies } : {}),
+          ...(a.exceptions.length ? { allowed_exceptions: a.exceptions } : {}),
+        };
+      })(),
       review_status: row.review_status,
       journal: row.journal_name,
       section_type: row.section_type,

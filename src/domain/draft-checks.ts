@@ -170,7 +170,9 @@ const DRAFT_CLICHES = [
 ];
 
 /**
- * 检测分节稿中的 AI 模板腔、连续段首同词重复、以及未挂 [[E..]] 台账的裸引注痕迹。
+ * 旧版一体化检测（保留向后兼容）：AI 模板腔、连续段首同词重复 + 引注卫生。
+ * P5 起，产线内文风检测改由 style-memory 仲裁层（evaluateDraftStyle）统一执行，
+ * 分节稿保存只调用 detectCitationHygieneWarnings。
  */
 export function detectDraftStyleWarnings(md: string): string[] {
   const warnings: string[] = [];
@@ -194,7 +196,15 @@ export function detectDraftStyleWarnings(md: string): string[] {
       break;
     }
   }
+  warnings.push(...detectCitationHygieneWarnings(md));
+  return warnings;
+}
 
+/**
+ * 引注卫生检测（学术诚信层，优先于一切文风规则）：手写脚注号、裸作者年份引用、长直接引语未挂 [[E..]]。
+ */
+export function detectCitationHygieneWarnings(md: string): string[] {
+  const warnings: string[] = [];
   // 检测脱离台账的手写角注或裸（作者，年份）引用
   const stripped = md.replace(/\[\[[^\]]*\]\]/g, '');
   if (/\[\^\d+\]|[①-⑳]/.test(stripped)) {

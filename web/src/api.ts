@@ -780,4 +780,279 @@ export interface ProjectExternalScanSummary {
   items: ProjectExternalSourceItem[];
 }
 
+// ---------------------------------------------------------------------------
+// P5 作者行文记忆 × 库内文法协同
+// ---------------------------------------------------------------------------
+
+export type StyleScopeLevel = 'global' | 'language' | 'section_type' | 'journal' | 'journal_section' | 'project';
+export type StyleRuleKind = 'avoid' | 'prefer' | 'structure' | 'lexicon';
+export type StyleRuleOrigin = 'user_correction' | 'user_edit' | 'user_endorsement' | 'journal_profile' | 'corpus_mined' | 'system_builtin';
+export type StyleRuleStatus = 'candidate' | 'active' | 'narrowed' | 'retired' | 'rejected';
+export type StyleVerdict = 'allowed_here' | 'disallowed_here' | 'never';
+export type StyleReviewAction = 'activate' | 'narrow' | 'retire' | 'reject' | 'update';
+export type StyleSeverity = 'hint' | 'warn';
+
+export interface StyleCorpusEvidence {
+  scanned_cards?: number;
+  triggered_cards?: number;
+  in_scope?: { scanned: number; triggered: number; label: string } | null;
+  by_journal_section?: { journal: string | null; journal_id: string | null; section_type: string; total: number; triggered: number }[];
+  baseline?: { journal: string | null; section_type: string; metric: string; p50: number; p90: number; samples: number }[];
+  assessment?: string;
+  computed_at?: string;
+}
+
+export interface StyleRuleSummary {
+  id: string;
+  version: number;
+  status: StyleRuleStatus;
+  statement: string;
+  rule_kind: StyleRuleKind;
+  scope: string;
+  scope_level: StyleScopeLevel;
+  journal_id: string | null;
+  journal: string | null;
+  section_type: string | null;
+  language: 'zh' | 'en' | null;
+  project_id: string | null;
+  applies_when: string | null;
+  exceptions: string | null;
+  exempt_section_types: string[];
+  severity: StyleSeverity;
+  origin: StyleRuleOrigin;
+  origin_label: string;
+  user_quote: string | null;
+  has_detector: boolean;
+  detector: { type: 'builtin'; id: string } | { type: 'regex'; pattern: string; label?: string } | null;
+  suppression_level: 0 | 1 | 2;
+  stats: {
+    triggered: number;
+    fixed: number;
+    overridden: number;
+    allowed_here: number;
+    disallowed_here: number;
+    firm_never: number;
+  };
+  priority: number;
+  corpus_evidence: StyleCorpusEvidence;
+  updated_at: string;
+}
+
+export interface StyleRuleListItem extends StyleRuleSummary {
+  card_links: { tension: number; exemplifies: number; exception: number };
+  adjudications: number;
+}
+
+export interface StyleConflictCase {
+  case_kind: 'card' | 'corpus_passage';
+  card_id: string | null;
+  paper_id: string;
+  paper_title: string;
+  journal: string | null;
+  section_type: string | null;
+  section_label: string | null;
+  pdf_page: number;
+  printed_page: string | null;
+  excerpt: string;
+  abstract_skeleton: string | null;
+  matched: string[];
+  context_before: string;
+  context_after: string;
+  in_rule_scope: boolean;
+}
+
+export interface StyleConflictResponse {
+  rule: StyleRuleSummary;
+  cases: StyleConflictCase[];
+  adjudicated: number;
+  note: string;
+}
+
+export interface StyleAdjudication {
+  id: string;
+  rule_id: string;
+  case_kind: string;
+  card_id: string | null;
+  paper_id: string | null;
+  paper_title: string | null;
+  pdf_page: number | null;
+  printed_page: string | null;
+  section_type: string | null;
+  excerpt: string;
+  context_before: string | null;
+  context_after: string | null;
+  verdict: StyleVerdict;
+  user_reason: string;
+  learned_condition: string | null;
+  applies_to_section_type: string | null;
+  client: string | null;
+  created_at: string;
+}
+
+export interface StyleExemplar {
+  id: string;
+  rule_id: string | null;
+  project_id: string | null;
+  before_artifact_id: string | null;
+  after_artifact_id: string | null;
+  section_type: string | null;
+  journal_id: string | null;
+  before_text: string;
+  after_text: string;
+  before_skeleton: string | null;
+  after_skeleton: string | null;
+  diagnosis: string | null;
+  author_of_after: 'user' | 'ai_approved' | 'ai';
+  status: 'candidate' | 'gold' | 'rejected';
+  created_at: string;
+  updated_at: string;
+}
+
+export interface StyleRuleDetail {
+  rule: StyleRuleSummary;
+  rationale: string | null;
+  review_note: string | null;
+  adjudications: StyleAdjudication[];
+  exemplars: StyleExemplar[];
+}
+
+export interface StyleRuleCreateInput {
+  statement: string;
+  rule_kind: StyleRuleKind;
+  scope_level: StyleScopeLevel;
+  journal_id?: string | null;
+  section_type?: string | null;
+  language?: 'zh' | 'en' | null;
+  project_id?: string | null;
+  rationale?: string | null;
+  applies_when?: string | null;
+  exceptions?: string | null;
+  severity?: StyleSeverity;
+  origin?: Exclude<StyleRuleOrigin, 'system_builtin'>;
+  user_quote?: string | null;
+}
+
+export interface StyleRulePatch {
+  statement?: string;
+  rationale?: string | null;
+  applies_when?: string | null;
+  exceptions?: string | null;
+  scope_level?: StyleScopeLevel;
+  journal_id?: string | null;
+  section_type?: string | null;
+  severity?: StyleSeverity;
+  exempt_section_types?: string[];
+}
+
+export interface StyleAdjudicationInput {
+  case_kind: 'card' | 'corpus_passage' | 'draft_sentence';
+  card_id?: string | null;
+  paper_id?: string | null;
+  pdf_page?: number | null;
+  printed_page?: string | null;
+  section_type?: string | null;
+  excerpt: string;
+  context_before?: string | null;
+  context_after?: string | null;
+  verdict: StyleVerdict;
+  user_reason: string;
+  learned_condition?: string | null;
+  applies_to_section_type?: string | null;
+}
+
+interface StyleRuleBrief {
+  id: string;
+  statement: string;
+  scope: string;
+  status: StyleRuleStatus;
+  suppression_level: number;
+}
+
+export interface StyleMemoryDigest {
+  active_rules: StyleRuleBrief[];
+  active_total: number;
+  recent_changes: StyleRuleBrief[];
+  pending_candidates: (StyleRuleBrief & { project_id: string | null; in_this_project: boolean })[];
+  suppressed: StyleRuleBrief[];
+  conflicts_awaiting_adjudication: { rule_id: string; unadjudicated_cards: number }[];
+  instruction: string;
+}
+
+export interface StyleConsolidateResult {
+  duplicates: { a: string; b: string; similarity: number; a_statement: string; b_statement: string }[];
+  kind_conflicts: { avoid: string; prefer: string; note: string }[];
+  stale_rules: { id: string; statement: string; created_at: string }[];
+  narrowing_proposals: {
+    id: string;
+    statement: string;
+    overridden: number;
+    allowed_here: number;
+    firm_never: number;
+    exempt_section_types: string[];
+    suggestion: string;
+  }[];
+  candidates_awaiting_scope: { id: string; statement: string; scope: string; project_id: string | null }[];
+}
+
+export interface StyleBaselinesResult {
+  ok: boolean;
+  papers_scanned: number;
+  baselines: { journal_id: string; section_type: string; samples: number; papers: number }[];
+}
+
+/** 分节稿 content_json.style_check（保存时文风体检快照） */
+export interface StyleCheckSnapshot {
+  warnings?: string[];
+  hints?: string[];
+  triggered_rule_ids?: string[];
+  warned_rule_ids?: string[];
+  overridden_rule_ids?: string[];
+  baseline?: string | null;
+  checked_at?: string;
+}
+
+export interface SectionRevisionResponse {
+  ok: boolean;
+  artifact: { id: string; version: number; status: string; warnings: string[]; created_at: string };
+  gate_skipped: boolean;
+  style_learning: { revision_pairs: number; before_artifact_id: string | null } | null;
+}
+
+export const styleApi = {
+  listRules: (params: { status?: string; scope_level?: string; origin?: string; journal_id?: string; project_id?: string; q?: string; limit?: number } = {}) =>
+    api.get<{ count: number; rules: StyleRuleListItem[] }>(`/style-rules${qs(params)}`),
+  getRule: (id: string) => api.get<StyleRuleDetail>(`/style-rules/${encodeURIComponent(id)}`),
+  createRule: (body: StyleRuleCreateInput) =>
+    api.post<{ ok: boolean; rule: StyleRuleSummary; corpus_evidence: StyleCorpusEvidence; conflict_cases: StyleConflictCase[]; next_step: string }>(
+      '/style-rules',
+      body,
+    ),
+  reviewRule: (id: string, body: { action: StyleReviewAction; note?: string; patch?: StyleRulePatch }) =>
+    api.post<{ ok: boolean; rule: StyleRuleSummary }>(`/style-rules/${encodeURIComponent(id)}/review`, body),
+  conflicts: (id: string, params: { limit?: number; include_adjudicated?: boolean; journal_id?: string; section_type?: string } = {}) =>
+    api.get<StyleConflictResponse>(
+      `/style-rules/${encodeURIComponent(id)}/conflicts${qs({
+        limit: params.limit,
+        include_adjudicated: params.include_adjudicated ? 'true' : undefined,
+        journal_id: params.journal_id,
+        section_type: params.section_type,
+      })}`,
+    ),
+  adjudicate: (id: string, body: StyleAdjudicationInput) =>
+    api.post<{ ok: boolean; adjudication_id: string; rule: StyleRuleSummary; hints: string[] }>(
+      `/style-rules/${encodeURIComponent(id)}/adjudications`,
+      body,
+    ),
+  digest: (projectId?: string) => api.get<StyleMemoryDigest>(`/style-memory/digest${qs({ project_id: projectId })}`),
+  consolidate: () => api.get<StyleConsolidateResult>('/style-memory/consolidate'),
+  recomputeBaselines: (journalId?: string | null) => api.post<StyleBaselinesResult>('/style-memory/baselines', { journal_id: journalId ?? null }),
+  listExemplars: (params: { rule_id?: string; project_id?: string; status?: string; limit?: number } = {}) =>
+    api.get<{ items: StyleExemplar[] }>(`/style-exemplars${qs(params)}`),
+  curateExemplar: (
+    id: string,
+    body: { status?: 'candidate' | 'gold' | 'rejected'; diagnosis?: string; before_skeleton?: string; after_skeleton?: string; rule_id?: string },
+  ) => api.post<{ ok: boolean; exemplar: StyleExemplar | null }>(`/style-exemplars/${encodeURIComponent(id)}`, body),
+  saveSectionRevision: (projectId: string, sectionKey: string, body: { content_md: string; base_artifact_id?: string | null; approve?: boolean }) =>
+    api.post<SectionRevisionResponse>(`/projects/${encodeURIComponent(projectId)}/sections/${encodeURIComponent(sectionKey)}/revision`, body),
+};
 

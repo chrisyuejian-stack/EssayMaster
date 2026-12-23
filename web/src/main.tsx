@@ -13,6 +13,7 @@ import { Projects } from './pages/Projects';
 import { Search } from './pages/Search';
 import { Settings } from './pages/Settings';
 import { Sources } from './pages/Sources';
+import { StyleRules } from './pages/StyleRules';
 import { Taxonomy } from './pages/Taxonomy';
 import { Upload } from './pages/Upload';
 import './styles.css';
@@ -22,6 +23,7 @@ const NAV: [string, string][] = [
   ['/upload', '上传论文'],
   ['/papers', '论文库'],
   ['/projects', '写作项目'],
+  ['/style-rules', '行文规则'],
   ['/search', '全文检索'],
   ['/journals', '期刊'],
   ['/sources', '信源与引源'],
@@ -55,6 +57,7 @@ function App() {
   else if (path === '/papers') page = <Papers query={query} />;
   else if (projectMatch) page = <ProjectDetail id={projectMatch[1]!} />;
   else if (path === '/projects') page = <Projects />;
+  else if (path === '/style-rules') page = <StyleRules />;
   else if (path === '/search') page = <Search query={query} />;
   else if (path === '/journals') page = <Journals />;
   else if (path === '/sources') page = <Sources />;

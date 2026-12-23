@@ -11,6 +11,7 @@ import {
 } from '../shared/constants';
 import {
   countAcademicWords,
+  detectCitationHygieneWarnings,
   detectDraftStyleWarnings,
   detectStyleCardCopyOverlaps,
   parseEvidenceCitationMarkers,
@@ -281,6 +282,8 @@ export interface RunManuscriptLintInput {
   evidence: LintEvidenceLite[];
   trusted_sources?: TrustedSourceRow[];
   style_cards: { id: string; original_excerpt: string }[];
+  /** P5：按章节预先由行文记忆仲裁层算好的文风体检（提供时取代旧版内置套话检测，避免重复计数） */
+  style_evaluations?: Record<string, LintStyleEvaluation>;
   core_concepts: string[];
   journal: {
     name: string | null;
@@ -290,6 +293,14 @@ export interface RunManuscriptLintInput {
     taboos: string | null;
     citation_mode: ResolvedCitationMode;
   };
+}
+
+export interface LintStyleEvaluation {
+  warnings: string[];
+  hints: string[];
+  metrics: Record<string, unknown>;
+  baseline_summary: string | null;
+  triggered_rule_ids: string[];
 }
 
 export interface ManuscriptLintResult {
@@ -325,6 +336,17 @@ export interface ManuscriptLintResult {
     cited_codes: string[];
   }[];
   term_consistency: TermConsistencyReport;
+  /** P5：逐章文风对照（草稿指标 vs 目标期刊同章节基线 + 命中规则） */
+  style_comparison?: {
+    section_key: string;
+    heading: string;
+    section_type: string;
+    metrics: Record<string, unknown>;
+    baseline: string | null;
+    warnings: string[];
+    hints: string[];
+    triggered_rule_ids: string[];
+  }[];
   issues: LintIssue[];
   report_md: string;
 }
@@ -540,7 +562,16 @@ export function runDeterministicManuscriptLint(input: RunManuscriptLintInput): M
     }
 
     // 4. 去 AI 腔、机械段首（含跨节首尾段衔接）与学术散文排版检查
-    for (const w of detectDraftStyleWarnings(md)) {
+    const styleEval = input.style_evaluations?.[sec.section_key];
+    if (styleEval) {
+      for (const w of styleEval.warnings) {
+        issues.push({ severity: 'warning', category: 'de_ai_style', code: 'style_rule', section_key: sec.section_key, message: `章节「${sec.heading}」：${w}` });
+      }
+      for (const h of styleEval.hints) {
+        issues.push({ severity: 'info', category: 'de_ai_style', code: 'style_hint', section_key: sec.section_key, message: `章节「${sec.heading}」：${h}` });
+      }
+    }
+    for (const w of styleEval ? detectCitationHygieneWarnings(md) : detectDraftStyleWarnings(md)) {
       const isBareCite = w.includes('脚注号') || w.includes('作者年份') || w.includes('长直接引语');
       issues.push({
         severity: 'warning',
@@ -953,6 +984,25 @@ export function runDeterministicManuscriptLint(input: RunManuscriptLintInput): M
     citation_mode: input.journal.citation_mode,
     section_breakdown: sectionBreakdown,
     term_consistency: termConsistency,
+    ...(input.style_evaluations
+      ? {
+          style_comparison: input.sections
+            .filter((sec) => input.style_evaluations![sec.section_key])
+            .map((sec) => {
+              const e = input.style_evaluations![sec.section_key]!;
+              return {
+                section_key: sec.section_key,
+                heading: sec.heading,
+                section_type: sec.section_type,
+                metrics: e.metrics,
+                baseline: e.baseline_summary,
+                warnings: e.warnings,
+                hints: e.hints,
+                triggered_rule_ids: e.triggered_rule_ids,
+              };
+            }),
+        }
+      : {}),
     issues,
     report_md: reportMd,
   };

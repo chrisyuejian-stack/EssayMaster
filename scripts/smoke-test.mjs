@@ -241,7 +241,7 @@ check(tok.token?.startsWith('em_'), '创建静态令牌');
 const list = await mcp(tok.token, 'tools/list', {});
 const names = (list.json.result?.tools ?? []).map((t) => t.name);
 check(
-  names.length === 52 &&
+  names.length === 63 &&
     [
       'create_writing_project',
       'get_project_state',
@@ -267,6 +267,17 @@ check(
       'analyze_citation_sources',
       'save_citation_patterns',
       'query_citation_patterns',
+      'propose_style_rule',
+      'review_style_rule',
+      'list_style_rules',
+      'get_style_conflict_cases',
+      'record_style_adjudication',
+      'get_style_guidance',
+      'suggest_rewrites',
+      'record_user_revision',
+      'curate_style_exemplar',
+      'consolidate_style_memory',
+      'refresh_style_baselines',
     ].every((n) => names.includes(n)),
   `tools/list（${names.length}）: ${names.join(', ')}`,
   list.json,
@@ -896,6 +907,41 @@ const mdResp = await fetch(`${BASE}/api/projects/${wpId}/exports/${assembled.art
 });
 const mdText = await mdResp.text();
 check(mdResp.status === 200 && mdText.includes('【内容提要】') && mdText.includes('[^1]:'), 'REST 下载 .md 成稿全文');
+
+console.log('— P5 作者行文记忆 × 库内文法协同');
+const smGuide = await call(tok.token, 'get_reading_guide', { stage: 'style_memory' });
+check(smGuide.json.result?.content?.[0]?.text?.includes('record_style_adjudication'), 'get_reading_guide("style_memory")');
+
+const propRule = toolJson(
+  await call(tok.token, 'propose_style_rule', {
+    statement: '引言不用“本文将从……层面展开”的元叙事句式，直接由经验困惑引出问题',
+    rule_kind: 'avoid',
+    scope_level: 'project',
+    project_id: wpId,
+    detector: { type: 'builtin', id: 'meta_narration' },
+    origin: 'user_correction',
+    user_quote: '冒烟测试：引言少用元叙事铺垫',
+    model: 'smoke-model',
+    session_id: ss.session_id,
+  }),
+);
+check(propRule.rule?.id?.startsWith('sr_') && propRule.rule?.status === 'candidate', 'propose_style_rule 创建候选行文规则并核验库内证据', propRule);
+
+const restRules = await api('GET', '/api/style-rules?status=live');
+check(restRules.status === 200 && restRules.json?.count >= 5, 'REST GET /api/style-rules（内置 + 候选规则）', restRules.json?.count);
+
+const revSec = await api('POST', `/api/projects/${wpId}/sections/s1_intro/revision`, {
+  content_md:
+    '在大国竞争加剧的区域秩序中，东南亚国家在防务合作与产业链嵌入上的双轨指数维持在高位 [[E2]]。正如相关商榷所言，“需要指出的是，本文并非否认制度约束的独立效用，而是强调其作用受制于安全认知边界。” [[E1]] 由此引出的问题是：执政联盟内部利益分化如何塑形这一认知边界？',
+  approve: true,
+});
+check(
+  revSec.status === 200 && revSec.json?.artifact?.status === 'approved' && revSec.json?.style_learning?.revision_pairs >= 1,
+  'REST POST /api/projects/:id/sections/:key/revision（在线改写 + 自动差分改写对）',
+  revSec.json,
+);
+
+await api('POST', `/api/style-rules/${propRule.rule.id}/review`, { action: 'reject', note: '冒烟测试清理' });
 
 check((await api('PATCH', `/api/projects/${wpId}`, { status: 'archived' })).status === 200, 'REST PATCH 归档冒烟项目');
 

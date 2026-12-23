@@ -12,12 +12,14 @@ import {
 } from '../../../src/shared/constants';
 import {
   api,
+  styleApi,
   type EvidenceListResponse,
   type ManuscriptLintResponse,
   type ProjectArtifactFull,
   type ProjectAttachmentItem,
   type ProjectExternalScanSummary,
   type ProjectStateResponse,
+  type StyleCheckSnapshot,
 } from '../api';
 import { fmtSize, fmtTime, inputValue, Loading, TableScroll, useAsync } from '../components/ui';
 
@@ -263,9 +265,61 @@ function StagesTab({
   const [reviewNote, setReviewNote] = useState('');
   const [busy, setBusy] = useState(false);
   const [reviewErr, setReviewErr] = useState<string | null>(null);
+  const [editingDraft, setEditingDraft] = useState(false);
+  const [draftText, setDraftText] = useState('');
+  const [revisionMsg, setRevisionMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    setEditingDraft(false);
+    setReviewErr(null);
+  }, [defaultId]);
+
+  const startEditDraft = (art: ProjectArtifactFull) => {
+    setDraftText(art.content_md);
+    setReviewErr(null);
+    setRevisionMsg(null);
+    setEditingDraft(true);
+  };
+
+  const handleSaveRevision = async (art: ProjectArtifactFull, approve: boolean) => {
+    if (!art.section_key) return;
+    setReviewErr(null);
+    setRevisionMsg(null);
+    if (draftText.trim().length < 20) {
+      setReviewErr('分节稿正文不能少于 20 个字。');
+      return;
+    }
+    if (draftText.trim() === art.content_md.trim()) {
+      setReviewErr('改写内容与当前底稿完全相同。');
+      return;
+    }
+    setBusy(true);
+    try {
+      const res = await styleApi.saveSectionRevision(projectId, art.section_key, {
+        content_md: draftText,
+        base_artifact_id: art.id,
+        approve,
+      });
+      const pairs = res.style_learning?.revision_pairs ?? 0;
+      const statusLabel = ARTIFACT_STATUS_LABELS[res.artifact.status as keyof typeof ARTIFACT_STATUS_LABELS] ?? res.artifact.status;
+      setRevisionMsg(
+        `已保存为你署名的 v${res.artifact.version}（${statusLabel}）${
+          pairs > 0 ? `，自动差分提取 ${pairs} 组改写对${approve ? '并升级为范例' : '（认可后自动升级为范例）'}` : ''
+        }。`,
+      );
+      setEditingDraft(false);
+      onSelectArtifact(res.artifact.id);
+      await onReload();
+    } catch (e) {
+      setReviewErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const handleReview = async (art: ProjectArtifactFull, decision: 'approve' | 'reject') => {
     setReviewErr(null);
+    setRevisionMsg(null);
     let overwrite = false;
     if (art.status === 'approved') {
       if (!confirm('该版本已处于「已认可」状态，确定要覆盖审核结论吗？')) return;
@@ -304,6 +358,9 @@ function StagesTab({
       setBusy(false);
     }
   };
+
+  const styleCheck =
+    artReq.data?.kind === 'section_draft' ? (artReq.data.content_json?.style_check as StyleCheckSnapshot | undefined) : undefined;
 
   return (
     <div class="grid cols-2">
@@ -376,6 +433,7 @@ function StagesTab({
                     <th>预算</th>
                     <th>证据/缺口</th>
                     <th>当前版本</th>
+                    <th>历史</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -407,6 +465,18 @@ function StagesTab({
                           <span class="muted small">未撰写</span>
                         )}
                       </td>
+                      <td class="small">
+                        {s.versions.map((v) => (
+                          <button
+                            key={v.id}
+                            class="link"
+                            style={{ marginRight: '6px', fontWeight: defaultId === v.id ? 700 : 400 }}
+                            onClick={() => onSelectArtifact(v.id)}
+                          >
+                            v{v.version}
+                          </button>
+                        ))}
+                      </td>
                     </tr>
                   ))}
                 </tbody>
@@ -432,9 +502,23 @@ function StagesTab({
                   <span class={`badge ${artReq.data.status}`}>
                     {ARTIFACT_STATUS_LABELS[artReq.data.status as keyof typeof ARTIFACT_STATUS_LABELS] ?? artReq.data.status}
                   </span>
+                  {artReq.data.kind === 'section_draft' && (
+                    <span class={`badge ${artReq.data.created_by === 'user' ? 'user' : 'ai'}`}>
+                      {artReq.data.created_by === 'user' ? '你亲手改写' : 'AI 起草'}
+                    </span>
+                  )}
                 </div>
-                <span class="muted small">{fmtTime(artReq.data.created_at)}</span>
+                <div class="row">
+                  {artReq.data.kind === 'section_draft' && artReq.data.section_key && !editingDraft && (
+                    <button class="small" disabled={busy} onClick={() => startEditDraft(artReq.data!)}>
+                      在线改写本节
+                    </button>
+                  )}
+                  <span class="muted small">{fmtTime(artReq.data.created_at)}</span>
+                </div>
               </div>
+
+              {revisionMsg && <div class="notice small">{revisionMsg}</div>}
 
               {artReq.data.warnings.length > 0 && (
                 <div class="notice small">
@@ -447,30 +531,100 @@ function StagesTab({
                 </div>
               )}
 
+              {styleCheck && <StyleCheckBlock check={styleCheck} />}
+
               {reviewErr && <div class="error small" style={{ marginBottom: '8px' }}>{reviewErr}</div>}
 
-              <div class="row" style={{ marginBottom: '10px' }}>
-                <input
-                  class="grow"
-                  placeholder="可选：填写审阅意见或确认批注…"
-                  value={reviewNote}
-                  onInput={(e) => setReviewNote(inputValue(e))}
-                />
-                <button class="primary" disabled={busy} onClick={() => void handleReview(artReq.data!, 'approve')}>
-                  认可通过
-                </button>
-                <button class="danger" disabled={busy} onClick={() => void handleReview(artReq.data!, 'reject')}>
-                  驳回
-                </button>
-              </div>
+              {editingDraft ? (
+                <div style={{ marginTop: '8px' }}>
+                  <div class="muted small" style={{ marginBottom: '6px' }}>
+                    直接修改正文（请保留已核验的 <span class="mono">[[E..]]</span> 引注标记）。保存后生成由你署名的新版本，并自动与当前底稿做句级差分，沉淀为行文记忆改写对。
+                  </div>
+                  <textarea
+                    value={draftText}
+                    onInput={(e) => setDraftText(inputValue(e))}
+                    style={{ width: '100%', minHeight: '340px', fontFamily: 'inherit', lineHeight: 1.65 }}
+                  />
+                  <div class="row" style={{ marginTop: '8px', justifyContent: 'flex-end' }}>
+                    <button disabled={busy} onClick={() => setEditingDraft(false)}>
+                      取消
+                    </button>
+                    <button disabled={busy} onClick={() => void handleSaveRevision(artReq.data!, false)}>
+                      {busy ? '保存中…' : '仅保存草稿'}
+                    </button>
+                    <button class="primary" disabled={busy} onClick={() => void handleSaveRevision(artReq.data!, true)}>
+                      {busy ? '保存中…' : '保存并认可通过'}
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <>
+                  <div class="row" style={{ marginBottom: '10px' }}>
+                    <input
+                      class="grow"
+                      placeholder="可选：填写审阅意见或确认批注…"
+                      value={reviewNote}
+                      onInput={(e) => setReviewNote(inputValue(e))}
+                    />
+                    <button class="primary" disabled={busy} onClick={() => void handleReview(artReq.data!, 'approve')}>
+                      认可通过
+                    </button>
+                    <button class="danger" disabled={busy} onClick={() => void handleReview(artReq.data!, 'reject')}>
+                      驳回
+                    </button>
+                  </div>
 
-              <div class="pagetext">{artReq.data.content_md}</div>
+                  <div class="pagetext">{artReq.data.content_md}</div>
+                </>
+              )}
             </div>
           ) : (
             <div class="muted small">点击左侧任意产物或分节稿查看全文。</div>
           )}
         </Loading>
       </div>
+    </div>
+  );
+}
+
+function StyleCheckBlock({ check }: { check: StyleCheckSnapshot }) {
+  const warnings = check.warnings ?? [];
+  const hints = check.hints ?? [];
+  const overrides = check.overridden_rule_ids ?? [];
+  const clean = warnings.length === 0 && hints.length === 0;
+  return (
+    <div class="case-item small" style={{ marginBottom: '10px', background: '#fafaf7' }}>
+      <div class="row between" style={{ marginBottom: '4px' }}>
+        <div class="row">
+          <strong>文风体检</strong>
+          {clean ? (
+            <span class="badge ok">未触发告警或提示</span>
+          ) : (
+            <>
+              {warnings.length > 0 && <span class="badge warn">告警 {warnings.length}</span>}
+              {hints.length > 0 && <span class="badge">提示 {hints.length}</span>}
+            </>
+          )}
+          {overrides.length > 0 && <span class="badge">声明豁免 {overrides.length}</span>}
+        </div>
+        <a href="#/style-rules" class="small">
+          管理行文规则与冲突裁决 →
+        </a>
+      </div>
+      {check.baseline && (
+        <div class="muted" style={{ marginBottom: clean ? 0 : '4px' }}>
+          同刊同章节语料基线：{check.baseline}
+        </div>
+      )}
+      {hints.length > 0 && (
+        <ul style={{ margin: '4px 0 0 18px', padding: 0 }}>
+          {hints.map((h, i) => (
+            <li key={i} class="muted">
+              {h}
+            </li>
+          ))}
+        </ul>
+      )}
     </div>
   );
 }

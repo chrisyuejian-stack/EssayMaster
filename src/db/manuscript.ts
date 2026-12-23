@@ -10,6 +10,7 @@ import {
   runDeterministicManuscriptLint,
   type LintEvidenceLite,
   type LintSectionInput,
+  type LintStyleEvaluation,
   type ManuscriptLintResult,
 } from '../domain/manuscript-lint';
 import type { Actor, Env } from '../env';
@@ -32,6 +33,7 @@ import {
   type WritingProjectRow,
 } from './projects';
 import { listTrustedSources } from './sources';
+import { evaluateDraftStyle } from './style-memory';
 import { DomainValidationError } from './theory';
 import type { ExternalBibliography } from './writing';
 
@@ -346,7 +348,32 @@ export async function lintManuscript(
     approved_sections_only: opts.approved_sections_only ?? false,
   });
 
+  // P5：逐章经行文记忆仲裁层体检（与分节简报、保存体检同一引擎）
+  const styleEvaluations: Record<string, LintStyleEvaluation> = {};
+  for (const sec of ctx.sections) {
+    if (!sec.content_md.trim()) continue;
+    const artJson = sec.artifact_id
+      ? parseJson<Record<string, unknown>>(
+          (await db.prepare('SELECT content_json FROM project_artifacts WHERE id = ?').bind(sec.artifact_id).first<{ content_json: string }>())?.content_json,
+          {},
+        )
+      : {};
+    const ev = await evaluateDraftStyle(db, {
+      md: sec.content_md,
+      ctx: { journal_id: project.target_journal_ids[0] ?? null, section_type: sec.section_type, language: ctx.journal?.language ?? 'zh', project_id: project.id },
+      style_overrides: (artJson.style_overrides as { rule_id: string; reason: string }[] | undefined) ?? [],
+    });
+    styleEvaluations[sec.section_key] = {
+      warnings: ev.warnings,
+      hints: ev.hints,
+      metrics: ev.metrics as unknown as Record<string, unknown>,
+      baseline_summary: ev.baseline_summary,
+      triggered_rule_ids: ev.triggered_rule_ids,
+    };
+  }
+
   return runDeterministicManuscriptLint({
+    style_evaluations: styleEvaluations,
     front_matter: {
       title: ctx.manuscriptTitle,
       abstract_zh: project.abstract_zh,

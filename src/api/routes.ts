@@ -109,9 +109,32 @@ import {
   getWritingProject,
   listWritingProjects,
   reviewProjectArtifact,
+  saveUserSectionRevision,
   updateWritingProject,
 } from '../db/projects';
 import { getSectionBrief } from '../db/section-brief';
+import {
+  computeJournalStyleMetrics,
+  consolidateStyleMemory,
+  curateStyleExemplar,
+  getStyleConflictCases,
+  getStyleRule,
+  listStyleAdjudications,
+  listStyleExemplars,
+  listStyleRules,
+  proposeStyleRule,
+  recordStyleAdjudication,
+  reviewStyleRule,
+  STYLE_REVIEW_ACTIONS,
+  STYLE_RULE_KINDS,
+  STYLE_RULE_ORIGINS,
+  STYLE_RULE_STATUSES,
+  STYLE_SCOPE_LEVELS,
+  STYLE_VERDICTS,
+  styleMemoryDigest,
+  summarizeRule,
+} from '../db/style-memory';
+import { BUILTIN_DETECTOR_IDS } from '../domain/style-detectors';
 import {
   analyzeEmpiricalCitations,
   createTrustedSource,
@@ -865,6 +888,45 @@ api.get('/projects/:id/sections/:sectionKey/brief', async (c) => {
   return c.json(await getSectionBrief(c.env.DB, c.req.param('id'), c.req.param('sectionKey')));
 });
 
+// Jasmine 在后台亲手修改分节稿：生成由她署名的新版本，自动差分为改写正反例
+api.post('/projects/:id/sections/:sectionKey/revision', async (c) => {
+  const sectionKey = c.req.param('sectionKey');
+  if (!/^[a-z0-9_-]{1,40}$/.test(sectionKey)) return bad(c, 'invalid_section_key');
+  const body = await parseBody(
+    c,
+    z.object({
+      content_md: z.string().min(20).max(120000),
+      base_artifact_id: z.string().trim().max(64).nullable().optional(),
+      approve: z.boolean().optional(),
+    }),
+  );
+  if (body instanceof Response) return body;
+  if (!(await getWritingProject(c.env.DB, c.req.param('id')))) return bad(c, 'not_found', 404);
+  const res = await saveUserSectionRevision(
+    c.env.DB,
+    {
+      project_id: c.req.param('id'),
+      section_key: sectionKey,
+      content_md: body.content_md,
+      base_artifact_id: body.base_artifact_id ?? null,
+      approve: body.approve === true,
+    },
+    USER,
+  );
+  return c.json({
+    ok: true,
+    artifact: {
+      id: res.artifact.id,
+      version: res.artifact.version,
+      status: res.artifact.status,
+      warnings: res.artifact.warnings,
+      created_at: res.artifact.created_at,
+    },
+    gate_skipped: res.gate_skipped,
+    style_learning: res.style_learning,
+  });
+});
+
 api.get('/projects/:id/lint', async (c) => {
   const styleRaw = c.req.query('citation_style');
   if (styleRaw && !(CITATION_EXPORT_STYLES as readonly string[]).includes(styleRaw)) {
@@ -1037,6 +1099,191 @@ api.get('/journals/:id/citation-stats', async (c) => {
     listCitationPatterns(c.env.DB, { journal_id: journal.id, limit: 100 }),
   ]);
   return c.json({ journal, empirical, patterns });
+});
+
+// ---------------------------------------------------------------------------
+// P5 作者行文记忆 × 库内文法协同
+// ---------------------------------------------------------------------------
+
+const styleDetectorSchema = z.union([
+  z.object({ type: z.literal('builtin'), id: z.enum(BUILTIN_DETECTOR_IDS), params: z.record(z.string(), z.unknown()).optional() }),
+  z.object({
+    type: z.literal('regex'),
+    pattern: z.string().min(1).max(400),
+    flags: z.string().max(4).optional(),
+    label: z.string().max(60).optional(),
+  }),
+]);
+
+const styleRuleCreateSchema = z.object({
+  statement: z.string().trim().min(6).max(400),
+  rule_kind: z.enum(STYLE_RULE_KINDS),
+  scope_level: z.enum(STYLE_SCOPE_LEVELS),
+  journal_id: z.string().trim().max(64).nullable().optional(),
+  section_type: z.enum(SECTION_TYPES).nullable().optional(),
+  language: z.enum(['zh', 'en']).nullable().optional(),
+  project_id: z.string().trim().max(64).nullable().optional(),
+  rationale: z.string().trim().max(2000).nullable().optional(),
+  applies_when: z.string().trim().max(1000).nullable().optional(),
+  exceptions: z.string().trim().max(1000).nullable().optional(),
+  detector: styleDetectorSchema.nullable().optional(),
+  severity: z.enum(['hint', 'warn']).optional(),
+  origin: z.enum(['user_correction', 'user_edit', 'user_endorsement', 'journal_profile', 'corpus_mined']).default('user_correction'),
+  user_quote: z.string().trim().max(4000).nullable().optional(),
+  activate: z.boolean().optional(),
+});
+
+const styleRulePatchSchema = z.object({
+  statement: z.string().trim().min(6).max(400).optional(),
+  rationale: z.string().trim().max(2000).nullable().optional(),
+  applies_when: z.string().trim().max(1000).nullable().optional(),
+  exceptions: z.string().trim().max(1000).nullable().optional(),
+  scope_level: z.enum(STYLE_SCOPE_LEVELS).optional(),
+  journal_id: z.string().trim().max(64).nullable().optional(),
+  section_type: z.enum(SECTION_TYPES).nullable().optional(),
+  language: z.enum(['zh', 'en']).nullable().optional(),
+  severity: z.enum(['hint', 'warn']).optional(),
+  exempt_section_types: z.array(z.enum(SECTION_TYPES)).max(9).optional(),
+  detector: styleDetectorSchema.nullable().optional(),
+});
+
+api.get('/style-rules', async (c) => {
+  const q = c.req.query();
+  const parsed = z
+    .object({
+      status: z.enum(['live', 'all', ...STYLE_RULE_STATUSES]).optional(),
+      scope_level: z.enum(STYLE_SCOPE_LEVELS).optional(),
+      origin: z.enum(STYLE_RULE_ORIGINS).optional(),
+    })
+    .safeParse({ status: q.status || undefined, scope_level: q.scope_level || undefined, origin: q.origin || undefined });
+  if (!parsed.success) return bad(c, 'validation_failed', 400, { issues: parsed.error.issues });
+  return c.json(
+    await listStyleRules(c.env.DB, {
+      ...parsed.data,
+      journal_id: q.journal_id || undefined,
+      project_id: q.project_id || undefined,
+      q: q.q || undefined,
+      limit: q.limit ? Number(q.limit) : 200,
+    }),
+  );
+});
+
+api.post('/style-rules', async (c) => {
+  const body = await parseBody(c, styleRuleCreateSchema);
+  if (body instanceof Response) return body;
+  const res = await proposeStyleRule(c.env.DB, USER, { ...body, detector: body.detector ?? null });
+  return c.json({ ok: true, ...res });
+});
+
+api.get('/style-rules/:id', async (c) => {
+  const rule = await getStyleRule(c.env.DB, c.req.param('id'));
+  if (!rule) return bad(c, 'not_found', 404);
+  const [adjudications, exemplars] = await Promise.all([
+    listStyleAdjudications(c.env.DB, rule.id),
+    listStyleExemplars(c.env.DB, { rule_id: rule.id, limit: 50 }),
+  ]);
+  return c.json({ rule: summarizeRule(rule), rationale: rule.rationale, review_note: rule.review_note, adjudications, exemplars });
+});
+
+api.post('/style-rules/:id/review', async (c) => {
+  const body = await parseBody(
+    c,
+    z.object({
+      action: z.enum(STYLE_REVIEW_ACTIONS),
+      note: z.string().trim().max(2000).optional(),
+      patch: styleRulePatchSchema.optional(),
+    }),
+  );
+  if (body instanceof Response) return body;
+  const res = await reviewStyleRule(c.env.DB, USER, {
+    rule_id: c.req.param('id'),
+    action: body.action,
+    user_confirmation: body.note || null,
+    patch: body.patch,
+  });
+  return c.json({ ok: true, ...res });
+});
+
+api.get('/style-rules/:id/conflicts', async (c) => {
+  const q = c.req.query();
+  const sec = z.enum(SECTION_TYPES).optional().safeParse(q.section_type || undefined);
+  if (!sec.success) return bad(c, 'invalid_section_type');
+  const limit = Number(q.limit ?? 6);
+  return c.json(
+    await getStyleConflictCases(c.env.DB, c.req.param('id'), {
+      limit: Number.isFinite(limit) ? limit : 6,
+      include_adjudicated: q.include_adjudicated === 'true',
+      journal_id: q.journal_id || null,
+      section_type: sec.data ?? null,
+    }),
+  );
+});
+
+api.post('/style-rules/:id/adjudications', async (c) => {
+  const body = await parseBody(
+    c,
+    z.object({
+      case_kind: z.enum(['card', 'corpus_passage', 'draft_sentence']),
+      card_id: z.string().trim().max(64).nullable().optional(),
+      paper_id: z.string().trim().max(64).nullable().optional(),
+      artifact_id: z.string().trim().max(64).nullable().optional(),
+      pdf_page: z.number().int().min(1).nullable().optional(),
+      printed_page: z.string().trim().max(20).nullable().optional(),
+      section_type: z.enum(SECTION_TYPES).nullable().optional(),
+      excerpt: z.string().trim().min(2).max(1200),
+      context_before: z.string().max(600).nullable().optional(),
+      context_after: z.string().max(600).nullable().optional(),
+      verdict: z.enum(STYLE_VERDICTS),
+      user_reason: z.string().trim().min(2).max(2000),
+      learned_condition: z.string().trim().max(500).nullable().optional(),
+      applies_to_section_type: z.enum(SECTION_TYPES).nullable().optional(),
+    }),
+  );
+  if (body instanceof Response) return body;
+  const res = await recordStyleAdjudication(c.env.DB, USER, { ...body, rule_id: c.req.param('id') });
+  return c.json({ ok: true, ...res });
+});
+
+api.get('/style-memory/digest', async (c) =>
+  c.json(await styleMemoryDigest(c.env.DB, { project_id: c.req.query('project_id') || null })),
+);
+
+api.get('/style-memory/consolidate', async (c) => c.json(await consolidateStyleMemory(c.env.DB)));
+
+api.post('/style-memory/baselines', async (c) => {
+  const body = await parseBody(c, z.object({ journal_id: z.string().trim().max(64).nullable().optional() }));
+  if (body instanceof Response) return body;
+  return c.json({ ok: true, ...(await computeJournalStyleMetrics(c.env.DB, { journal_id: body.journal_id ?? null })) });
+});
+
+api.get('/style-exemplars', async (c) => {
+  const q = c.req.query();
+  const status = z.enum(['candidate', 'gold', 'rejected']).optional().safeParse(q.status || undefined);
+  if (!status.success) return bad(c, 'invalid_status');
+  return c.json({
+    items: await listStyleExemplars(c.env.DB, {
+      rule_id: q.rule_id || undefined,
+      project_id: q.project_id || undefined,
+      status: status.data,
+      limit: q.limit ? Number(q.limit) : 50,
+    }),
+  });
+});
+
+api.post('/style-exemplars/:id', async (c) => {
+  const body = await parseBody(
+    c,
+    z.object({
+      status: z.enum(['candidate', 'gold', 'rejected']).optional(),
+      diagnosis: z.string().trim().max(400).optional(),
+      before_skeleton: z.string().trim().max(600).optional(),
+      after_skeleton: z.string().trim().max(600).optional(),
+      rule_id: z.string().trim().max(64).optional(),
+    }),
+  );
+  if (body instanceof Response) return body;
+  const res = await curateStyleExemplar(c.env.DB, USER, { ...body, exemplar_id: c.req.param('id') });
+  return c.json({ ok: true, ...res });
 });
 
 // ---------------------------------------------------------------------------

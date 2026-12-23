@@ -430,6 +430,16 @@ export const sectionDraftContentSchema = z
     word_count: z.number().int().min(1).max(60000).optional(),
     transition_to_next: z.string().trim().max(1500).optional().describe('与下一节的逻辑承接说明'),
     open_issues: strList(12).default([]).describe('本节仍待补充的材料或需 Jasmine 拍板处'),
+    style_overrides: z
+      .array(
+        z.object({
+          rule_id: z.string().trim().min(3).max(60),
+          reason: z.string().trim().min(4).max(400).describe('为何此处保留该写法（如“三类政策工具的实质比较”）'),
+        }),
+      )
+      .max(20)
+      .optional()
+      .describe('对某条行文规则的有理由豁免；体检不再告警，认可后计入规则的豁免统计'),
   })
   .loose();
 

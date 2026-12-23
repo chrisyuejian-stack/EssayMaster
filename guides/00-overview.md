@@ -30,13 +30,13 @@
 
 ## 二、标准会话流程
 
-1. `start_session`：声明本次目标，读取上次会话遗留的 `open_questions`，简明复述后进入任务。
+1. `start_session`：声明本次目标，读取上次会话遗留的 `open_questions` 与 `style_memory_digest`（当前生效的行文规则、待确认候选与待裁决冲突），简明复述后进入任务。
 2. `corpus_overview` / `list_papers`：确认待处理队列（支持批量推进，如“一次 10 篇”）。
 3. 对每篇论文依次执行：
    - `get_paper_dossier` 查看现有题录、初筛草稿、标签与历史笔记；
    - 按阶段拉取 `get_reading_guide("triage")` → `get_reading_guide("theory")` → `get_reading_guide("style")`，配合 `read_paper_pages(include_footnotes=true)` 通读全文与页下注（每次 ≤10 页）；
-   - 连续完成 `save_triage` + `tag_paper` → `save_theory_model` → `save_style_cards`（修正任何校验失败或专名残留 `warnings`）→ `add_note(target_type="paper", author="ai", kind="insight")` 写入五模块深度审读长笔记。
-4. 用户在对话中给出的任何学术判断、纠偏、批评或投递偏好，立即用 `add_note(author="user")` **保留原话**。
+   - 连续完成 `save_triage` + `tag_paper` → `save_theory_model` → `save_style_cards`（修正任何校验失败或专名残留 `warnings`）→ `add_note(target_type="paper", author="ai", kind="insight")` 写入五模块深度审读长笔记；批量精读收尾可调 `refresh_style_baselines` 更新各「期刊 × 章节」文风基线。
+4. 用户在对话中给出的任何学术判断、纠偏、批评或投递偏好，立即用 `add_note(author="user")` **保留原话**；凡涉及句式、章法或“去 AI 味”的行文意见，传 `style_feedback=true` 并拉取 `get_reading_guide("style_memory")` 沉淀规则与处理库内冲突。
 5. `end_session`：写入本轮成果总结、用户的学术裁决（`decisions`）与下次待办（`open_questions`）。
 
 ---

@@ -10,6 +10,7 @@ import projectArgumentGuide from '../../guides/62-project-argument.md';
 import projectOutlineGuide from '../../guides/63-project-outline.md';
 import projectDraftingGuide from '../../guides/64-project-evidence-drafting.md';
 import projectReviewGuide from '../../guides/65-project-review-export.md';
+import styleMemoryGuide from '../../guides/66-style-memory.md';
 
 export const GUIDE_STAGES = [
   'overview',
@@ -24,6 +25,7 @@ export const GUIDE_STAGES = [
   'project_outline',
   'project_drafting',
   'project_review',
+  'style_memory',
 ] as const;
 export type GuideStage = (typeof GUIDE_STAGES)[number];
 
@@ -40,5 +42,6 @@ export const GUIDES: Record<GuideStage, string> = {
   project_outline: projectOutlineGuide,
   project_drafting: projectDraftingGuide,
   project_review: projectReviewGuide,
+  style_memory: styleMemoryGuide,
 };
 

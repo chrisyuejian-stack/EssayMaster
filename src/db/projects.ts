@@ -1,6 +1,6 @@
 import {
   countAcademicWords,
-  detectDraftStyleWarnings,
+  detectCitationHygieneWarnings,
   detectStyleCardCopyOverlaps,
   parseEvidenceCitationMarkers,
 } from '../domain/draft-checks';
@@ -23,6 +23,7 @@ import { activityStmt } from './activity';
 import { getJournal, getJournalProfileBundle } from './journals';
 import { lintManuscript } from './manuscript';
 import { listCitationPatterns, listTrustedSources, summarizeProjectExternalScan } from './sources';
+import { evaluateDraftStyle, markRulesTriggered, mineRevisionPairs, onSectionDraftReviewed } from './style-memory';
 import { DomainValidationError } from './theory';
 
 // ---------------------------------------------------------------------------
@@ -478,6 +479,8 @@ export interface SaveArtifactInput {
   extra_warnings?: string[];
   /** 用户直接写入已认可新版本并取代当前 approved 时须显式授权 */
   overwrite_approved?: boolean;
+  /** 用户写入时的状态（默认 approved；后台在线编辑分节稿“仅保存”时为 draft） */
+  user_status?: 'draft' | 'approved';
 }
 
 const TEMPLATE_PHRASES = ['值得注意的是', '总而言之', '综上所述', '不难发现', '众所周知', '毋庸置疑', '在当今世界'];
@@ -708,8 +711,26 @@ async function validateArtifactContent(
       }
     }
 
-    // 5. 去 AI 腔、机械段首与裸引注检查
-    warnings.push(...detectDraftStyleWarnings(md));
+    // 5. 引注卫生（诚信层）
+    warnings.push(...detectCitationHygieneWarnings(md));
+
+    // 6. 文风体检：经行文记忆仲裁层统一判定（与分节简报、统稿体检同一引擎）
+    const styleEval = await evaluateDraftStyle(db, {
+      md,
+      ctx: { journal_id: primaryJid, section_type: secType, language: 'zh', project_id: project.id },
+      style_overrides: (content.style_overrides as { rule_id: string; reason: string }[] | undefined) ?? [],
+    });
+    warnings.push(...styleEval.warnings);
+    content.style_check = {
+      warnings: styleEval.warnings,
+      hints: styleEval.hints,
+      triggered_rule_ids: styleEval.triggered_rule_ids,
+      warned_rule_ids: styleEval.warned_rule_ids,
+      overridden_rule_ids: styleEval.overridden_rule_ids,
+      metrics: styleEval.metrics,
+      baseline: styleEval.baseline_summary,
+      checked_at: nowIso(),
+    };
     return { content, warnings };
   }
 
@@ -824,7 +845,7 @@ export async function saveProjectArtifact(db: D1Database, input: SaveArtifactInp
     .first<{ v: number }>();
   const version = next?.v ?? 1;
   const id = newId('pa');
-  const status: ArtifactStatus = actor.actor === 'user' ? 'approved' : 'draft';
+  const status: ArtifactStatus = actor.actor === 'user' ? (input.user_status ?? 'approved') : 'draft';
   const currentApproved = await getEffectiveArtifact(db, project.id, input.kind, sectionKey, { approvedOnly: true });
   if (status === 'approved' && currentApproved && !input.overwrite_approved) {
     throw new DomainValidationError(
@@ -883,7 +904,77 @@ export async function saveProjectArtifact(db: D1Database, input: SaveArtifactInp
     }),
   );
   await db.batch(stmts);
-  return { artifact: (await getArtifact(db, id))!, gate_skipped: gateSkipped, created: true };
+  let styleLearning: { revision_pairs: number; before_artifact_id: string | null } | null = null;
+  if (input.kind === 'section_draft') {
+    const check = content.style_check as { triggered_rule_ids?: string[] } | undefined;
+    await markRulesTriggered(db, check?.triggered_rule_ids ?? []);
+    const secType = (await readOutlineSectionsLite(db, project.id))?.find((s) => s.section_key === sectionKey)?.section_type ?? null;
+    const mined = await mineRevisionPairs(
+      db,
+      actor,
+      { project_id: project.id, after_artifact_id: id, section_type: secType, journal_id: project.target_journal_ids[0] ?? null },
+      { session_id: input.session_id ?? null },
+    );
+    styleLearning = { revision_pairs: mined.pairs, before_artifact_id: mined.before_artifact_id };
+    if (status === 'approved') {
+      await onSectionDraftReviewed(db, { id, project_id: project.id, content_json: content }, 'approve');
+    }
+  }
+  return { artifact: (await getArtifact(db, id))!, gate_skipped: gateSkipped, created: true, style_learning: styleLearning };
+}
+
+export interface UserRevisionInput {
+  project_id: string;
+  section_key: string;
+  content_md: string;
+  /** 以哪一版为底稿（默认该节最新版本） */
+  base_artifact_id?: string | null;
+  /** 同时认可该版本（后台“保存并认可”或 Jasmine 在对话中明确表态） */
+  approve?: boolean;
+  session_id?: string | null;
+}
+
+/**
+ * Jasmine 亲手改写的分节稿（后台在线编辑或对话中粘贴）：
+ * 以底稿的结构化字段为基础生成 created_by='user' 的新版本，自动差分出改写正反例，作为最强的学习信号。
+ */
+export async function saveUserSectionRevision(db: D1Database, input: UserRevisionInput, actor: Actor) {
+  const project = await getWritingProject(db, input.project_id);
+  if (!project) throw new DomainValidationError('not_found', `写作项目 ${input.project_id} 不存在。`);
+  const base = input.base_artifact_id
+    ? await getArtifact(db, input.base_artifact_id)
+    : await db
+        .prepare(
+          `SELECT * FROM project_artifacts WHERE project_id = ? AND kind = 'section_draft' AND coalesce(section_key, '') = ? AND status != 'rejected'
+           ORDER BY version DESC LIMIT 1`,
+        )
+        .bind(project.id, input.section_key)
+        .first<RawArtifact>()
+        .then((r) => (r ? toArtifact(r) : null));
+  if (!base || base.kind !== 'section_draft' || base.project_id !== project.id || base.section_key !== input.section_key) {
+    throw new DomainValidationError('not_found', `章节 ${input.section_key} 尚无可作为底稿的分节稿。`);
+  }
+  if (base.content_md.trim() === input.content_md.trim()) {
+    throw new DomainValidationError('no_change', '改写内容与底稿完全相同。');
+  }
+  const json: Record<string, unknown> = { ...base.content_json };
+  delete json.style_check;
+  delete json.word_count;
+  const userActor: Actor = { actor: 'user', client: actor.client, model: null };
+  return saveProjectArtifact(
+    db,
+    {
+      project_id: project.id,
+      kind: 'section_draft',
+      section_key: input.section_key,
+      content_md: input.content_md,
+      content_json: json,
+      session_id: input.session_id ?? null,
+      user_status: input.approve ? 'approved' : 'draft',
+      overwrite_approved: Boolean(input.approve),
+    },
+    userActor,
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -989,6 +1080,9 @@ export async function reviewProjectArtifact(db: D1Database, id: string, input: R
     }),
   );
   await db.batch(stmts);
+  if (art.kind === 'section_draft') {
+    await onSectionDraftReviewed(db, { id: art.id, project_id: art.project_id, content_json: art.content_json }, input.decision);
+  }
   return { artifact: (await getArtifact(db, id))!, project_stage: stage };
 }
 
