@@ -1750,6 +1750,32 @@ export async function listStyleExemplars(db: D1Database, q: { rule_id?: string; 
   return results;
 }
 
+/** MCP 整理正反例时不回传库内原句，避免跨项目原文经客户端扩散。 */
+export function styleExemplarWithoutRawText(row: Record<string, unknown>) {
+  const { before_text: _before, after_text: _after, ...rest } = row;
+  return { ...rest, raw_text_omitted: true };
+}
+
+/**
+ * 刚登记的亲手改写差分对：客户端已提交本节全文，需要对照句级改写归纳病因。
+ * 仍去掉与本次诊断无关的内部字段。
+ */
+export function styleExemplarForMcpRevision(row: Record<string, unknown>) {
+  return {
+    id: row.id,
+    rule_id: row.rule_id ?? null,
+    project_id: row.project_id ?? null,
+    section_type: row.section_type ?? null,
+    before_text: row.before_text,
+    after_text: row.after_text,
+    before_skeleton: row.before_skeleton ?? null,
+    after_skeleton: row.after_skeleton ?? null,
+    diagnosis: row.diagnosis ?? null,
+    author_of_after: row.author_of_after,
+    status: row.status,
+  };
+}
+
 export interface CurateExemplarInput {
   exemplar_id?: string | null;
   /** 新建时必填 */

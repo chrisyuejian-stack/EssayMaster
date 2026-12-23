@@ -5,7 +5,8 @@ import {
   parseEvidenceCitationMarkers,
 } from '../domain/draft-checks';
 import type { Actor } from '../env';
-import { clip, newId, nowIso, parseJson } from '../lib/util';
+import { confirmationBindingPayload, validateRelayedUserConfirmation, type ConfirmationSource } from '../domain/user-confirmation';
+import { clip, newId, nowIso, parseJson, sha256Hex } from '../lib/util';
 import { ARTIFACT_CONTENT_SCHEMAS, type ProjectFrontMatterPatch, type ProjectPreferences } from '../schemas';
 import {
   ARTIFACT_GATES,
@@ -963,6 +964,10 @@ export interface UserRevisionInput {
   /** 取代当前已认可版本时须显式授权 */
   overwrite_approved?: boolean;
   session_id?: string | null;
+  /** MCP 转录的原话；后台会话路径可不填 */
+  user_confirmation?: string | null;
+  /** admin_session 可由服务器核验登录态；client_relayed 只表示客户端声称已获原话 */
+  confirmation_source?: ConfirmationSource | null;
 }
 
 /**
@@ -988,11 +993,33 @@ export async function saveUserSectionRevision(db: D1Database, input: UserRevisio
   if (base.content_md.trim() === input.content_md.trim()) {
     throw new DomainValidationError('no_change', '改写内容与底稿完全相同。');
   }
+  const source: ConfirmationSource | null =
+    input.confirmation_source ?? (input.user_confirmation ? 'client_relayed' : actor.client === 'web' ? 'admin_session' : null);
+  let confirmationText: string | null = input.user_confirmation?.trim() || null;
+  if (source === 'client_relayed') {
+    const checked = validateRelayedUserConfirmation(confirmationText);
+    if (!checked.ok) throw new DomainValidationError('confirmation_required', checked.reason ?? '确认原话不合法。');
+    confirmationText = checked.text;
+  }
   const json: Record<string, unknown> = { ...base.content_json };
   delete json.style_check;
   delete json.word_count;
+  const bound = confirmationText ? await sha256Hex(confirmationBindingPayload(input.content_md, confirmationText)) : await sha256Hex(input.content_md.trim());
+  if (source) {
+    json.user_revision_confirmation = {
+      source,
+      server_verified: source === 'admin_session',
+      client_relayed: source === 'client_relayed',
+      text: confirmationText,
+      bound_sha256: bound,
+      note:
+        source === 'admin_session'
+          ? '本次改写来自已登录的后台会话，服务器可核验管理员在场。'
+          : '确认串由 MCP 客户端转述。服务器只校验其非空、非占位符，并把它绑定到本次改写正文；不能证明 Jasmine 确实说过这句话。',
+    };
+  }
   const userActor: Actor = { actor: 'user', client: actor.client, model: null };
-  return saveProjectArtifact(
+  const saved = await saveProjectArtifact(
     db,
     {
       project_id: project.id,
@@ -1007,6 +1034,16 @@ export async function saveUserSectionRevision(db: D1Database, input: UserRevisio
     },
     userActor,
   );
+  if (source) {
+    await activityStmt(db, userActor, {
+      action: 'update',
+      entity_type: 'project_artifact',
+      entity_id: saved.artifact.id,
+      summary: `亲手改写确认（${source}${source === 'client_relayed' ? '，未经服务器人证' : ''}）｜${clip(confirmationText ?? '后台会话', 80)}`,
+      diff: { confirmation_source: source, bound_sha256: bound, server_verified: source === 'admin_session' },
+    }).run();
+  }
+  return saved;
 }
 
 // ---------------------------------------------------------------------------
