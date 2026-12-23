@@ -119,7 +119,7 @@ function density(hits: number, chars: number): number {
 /** 顿号并列片段：返回每段并列及其条目。 */
 export function findEnumerations(text: string): { span: string; index: number; items: string[] }[] {
   const out: { span: string; index: number; items: string[] }[] = [];
-  const re = /(?:[\u4e00-\u9fffA-Za-z0-9“”]{1,12}、)+[\u4e00-\u9fffA-Za-z0-9“”]{1,14}/g;
+  const re = /(?:[\u4e00-\u9fffA-Za-z0-9“”]{1,15}、)+[\u4e00-\u9fffA-Za-z0-9“”]{1,18}/g;
   for (const m of text.matchAll(re)) {
     const raw = m[0];
     const parts = raw.split('、');
@@ -226,6 +226,12 @@ function runBuiltin(id: BuiltinDetectorId, text: string, params: Record<string, 
       }
       break;
     }
+  }
+  const minInWindow = typeof params.min_in_window === 'number' ? params.min_in_window : 1;
+  const windowChars = typeof params.window_chars === 'number' ? params.window_chars : 320;
+  if (minInWindow > 1 && hits.length > 0) {
+    const sorted = [...hits].sort((a, b) => a.index - b.index);
+    return sorted.filter((h) => sorted.filter((o) => Math.abs(o.index - h.index) <= windowChars).length >= minInWindow);
   }
   return hits;
 }

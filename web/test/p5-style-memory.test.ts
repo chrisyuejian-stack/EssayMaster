@@ -393,6 +393,24 @@ describe('P5 行文记忆 × 库内文法协同', () => {
 
     expect(runDetector({ type: 'builtin', id: 'numbered_enumeration', params: { loose: true } }, '特朗普第一任期与第二任期的政策差异').hits).toHaveLength(0);
     expect(runDetector({ type: 'builtin', id: 'abstract_parallel' }, '区分议程宣示、组织安排、资源投入和任务交付。').hits.length).toBe(1);
+
+    // Jasmine 裁决校准：单处有实质指涉的并列（如 1A/1B/1C）放行，连续多次高频排比并列（如 CODEX_V1）告警
+    const clusteredSpec = { type: 'builtin' as const, id: 'abstract_parallel' as const, params: { min_in_window: 2, window_chars: 320 } };
+    expect(
+      runDetector(
+        clusteredSpec,
+        '展望未来，太空算力竞争将超越单项技术优劣之争，演变为战略牵引能力、产业组织能力、资本动员能力与规则塑造能力的综合较量。',
+      ).hits,
+    ).toHaveLength(0);
+    expect(
+      runDetector(
+        clusteredSpec,
+        '该“概要”说明了特朗普政府太空战略将在建立有弹性的太空架构、强化太空威慑与作战能力、增强太空基础能力与结构和培育有利的国内外环境四个支柱基础上，实现确立太空领导地位、壮大太空工业基础、维持太空军事霸权三个目标。',
+      ).hits,
+    ).toHaveLength(0);
+    expect(runDetector(clusteredSpec, CODEX_V1).hits.length).toBeGreaterThanOrEqual(4);
+    expect(runDetector(clusteredSpec, CODEX_V2).hits).toHaveLength(0);
+
     const pairs = diffSentences('甲方案涉及任务、主体和工具。乙句不变。', '甲方案着眼于既有科研任务。乙句不变。');
     expect(pairs.length).toBe(1);
     expect(pairs[0]!.after).toContain('既有科研任务');
