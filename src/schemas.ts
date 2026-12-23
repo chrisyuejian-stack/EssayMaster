@@ -434,7 +434,7 @@ export const sectionDraftContentSchema = z
       .array(
         z.object({
           rule_id: z.string().trim().min(3).max(60),
-          reason: z.string().trim().min(4).max(400).describe('为何此处保留该写法（如“三类政策工具的实质比较”）'),
+          reason: z.string().trim().min(8).max(400).describe('为何此处保留该写法（如“三类政策工具的实质比较”）'),
         }),
       )
       .max(20)

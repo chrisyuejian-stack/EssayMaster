@@ -21,10 +21,12 @@ import {
   normalizeForStyle,
   parseDetector,
   runDetector,
+  validateRegexDetector,
   type DetectorSpec,
   type StyleBaseline,
   type StyleMetricSample,
 } from '../domain/style-detectors';
+import { detectSkeletonFactLeaks } from '../domain/excerpt';
 import { activityStmt } from './activity';
 import { findJournalByName } from './journals';
 import { DomainValidationError } from './theory';
@@ -83,6 +85,43 @@ const CARD_SIGNAL_WEIGHTS: Record<string, number> = {
   in_rejected_draft: -1,
   rewritten_away: -2,
 };
+
+/** D1 单语句最多 100 个绑定参数；动态 IN 列表按 80 切片。 */
+export const D1_IN_CHUNK = 80;
+const STYLE_OVERRIDE_REASON_MIN = 8;
+const STYLE_OVERRIDE_FIRM_REASON_MIN = 16;
+const PERFUNCTORY_OVERRIDE_RE = /^(ok|okay|yes|y|好|可以|行|嗯|哦|是|通过|同意)[.!。！]?$/i;
+
+function chunkIds(ids: string[], size = D1_IN_CHUNK): string[][] {
+  const out: string[][] = [];
+  for (let i = 0; i < ids.length; i += size) out.push(ids.slice(i, i + size));
+  return out;
+}
+
+async function queryInChunks<T>(db: D1Database, ids: string[], sqlForPh: (ph: string) => string): Promise<T[]> {
+  const out: T[] = [];
+  for (const chunk of chunkIds(ids)) {
+    const ph = chunk.map(() => '?').join(',');
+    const { results } = await db.prepare(sqlForPh(ph)).bind(...chunk).all<T>();
+    out.push(...results);
+  }
+  return out;
+}
+
+export function isPerfunctoryOverrideReason(reason: string): boolean {
+  const t = reason.trim();
+  return t.length < STYLE_OVERRIDE_REASON_MIN || PERFUNCTORY_OVERRIDE_RE.test(t);
+}
+
+function requireSafeDetector(spec: DetectorSpec | null | undefined): DetectorSpec | null {
+  if (!spec) return null;
+  const parsed = parseDetector(spec);
+  if (!parsed) {
+    const why = spec.type === 'regex' ? validateRegexDetector(spec.pattern, spec.flags) : null;
+    throw new DomainValidationError('invalid_detector', why || '检测器格式不合法：应为 {type:"builtin", id} 或安全的 {type:"regex", pattern}。');
+  }
+  return parsed;
+}
 
 export interface StyleRuleRow {
   id: string;
@@ -725,7 +764,7 @@ export async function proposeStyleRule(db: D1Database, actor: Actor, input: Prop
     applies_when: input.applies_when ?? null,
     exceptions: input.exceptions ?? null,
     exempt_section_types: [],
-    detector: input.detector ? parseDetector(input.detector) : null,
+    detector: input.detector ? requireSafeDetector(input.detector) : null,
     severity: input.severity ?? 'warn',
     origin: input.origin,
     user_quote: input.user_quote ?? null,
@@ -751,7 +790,7 @@ export async function proposeStyleRule(db: D1Database, actor: Actor, input: Prop
     review_note: null,
   };
   if (input.detector && !draftRule.detector) {
-    throw new DomainValidationError('invalid_detector', '检测器格式不合法：应为 {type:"builtin", id} 或 {type:"regex", pattern}。');
+    throw new DomainValidationError('invalid_detector', '检测器格式不合法：应为 {type:"builtin", id} 或安全的 {type:"regex", pattern}。');
   }
   const cards = await loadCardsForScan(db, draftRule.language ?? 'zh');
   const { evidence, triggered } = await computeCorpusEvidence(db, draftRule, cards);
@@ -853,7 +892,7 @@ export async function reviewStyleRule(db: D1Database, actor: Actor, input: Revie
     language: p.language !== undefined ? p.language : rule.language,
     severity: p.severity ?? rule.severity,
     exempt_section_types: p.exempt_section_types ?? rule.exempt_section_types,
-    detector: p.detector !== undefined ? (p.detector ? parseDetector(p.detector) : null) : rule.detector,
+    detector: p.detector !== undefined ? (p.detector ? requireSafeDetector(p.detector) : null) : rule.detector,
   };
   validateScope(next.scope_level, { journal_id: next.journal_id, section_type: next.section_type, project_id: rule.project_id });
   const statusMap: Record<StyleReviewAction, StyleRuleStatus> = {
@@ -871,7 +910,12 @@ export async function reviewStyleRule(db: D1Database, actor: Actor, input: Revie
     next.journal_id !== rule.journal_id ||
     next.section_type !== rule.section_type ||
     next.exceptions !== rule.exceptions ||
-    next.applies_when !== rule.applies_when;
+    next.applies_when !== rule.applies_when ||
+    next.language !== rule.language ||
+    next.severity !== rule.severity ||
+    next.rationale !== rule.rationale ||
+    JSON.stringify(next.exempt_section_types) !== JSON.stringify(rule.exempt_section_types) ||
+    JSON.stringify(next.detector) !== JSON.stringify(rule.detector);
   await db.batch([
     db
       .prepare(
@@ -907,7 +951,9 @@ export async function reviewStyleRule(db: D1Database, actor: Actor, input: Revie
     }),
   ]);
   let saved = (await getStyleRule(db, rule.id))!;
-  if (changedContent || p.detector !== undefined) {
+  if (status === 'rejected' || status === 'retired') {
+    await db.prepare('DELETE FROM style_rule_card_links WHERE rule_id = ?').bind(rule.id).run();
+  } else if (changedContent || p.detector !== undefined) {
     const cards = await loadCardsForScan(db, saved.language ?? 'zh');
     const { evidence, triggered } = await computeCorpusEvidence(db, saved, cards);
     await db.prepare('UPDATE style_rules SET corpus_evidence = ? WHERE id = ?').bind(JSON.stringify(evidence), rule.id).run();
@@ -943,11 +989,31 @@ export function suppressionFor(firmNever: number, allowed: number): 0 | 1 | 2 {
   return 0;
 }
 
+async function recountAdjudicationStats(db: D1Database, ruleId: string): Promise<{ allowed: number; disallowed: number; never: number }> {
+  const { results } = await db
+    .prepare('SELECT card_id, excerpt, verdict FROM style_rule_adjudications WHERE rule_id = ?')
+    .bind(ruleId)
+    .all<{ card_id: string | null; excerpt: string; verdict: StyleVerdict }>();
+  const allowed = new Set<string>();
+  const disallowed = new Set<string>();
+  const never = new Set<string>();
+  for (const row of results) {
+    const key = row.card_id || `ex:${row.excerpt}`;
+    if (row.verdict === 'allowed_here') allowed.add(key);
+    else if (row.verdict === 'disallowed_here') disallowed.add(key);
+    else if (row.verdict === 'never') never.add(key);
+  }
+  return { allowed: allowed.size, disallowed: disallowed.size, never: never.size };
+}
+
 /** 机制 7：记录 Jasmine 对一个冲突样本的裁决，更新豁免章节、计数与抑制等级。 */
 export async function recordStyleAdjudication(db: D1Database, actor: Actor, input: RecordAdjudicationInput, meta: WriteMeta = {}) {
   const rule = await requireRule(db, input.rule_id);
   const reason = input.user_reason.trim();
   if (reason.length < 2) throw new DomainValidationError('quote_required', '裁决必须记录 Jasmine 的原话（user_reason）。');
+  if (input.case_kind === 'card' && !input.card_id) {
+    throw new DomainValidationError('invalid_content', '卡片裁决必须提供 card_id。');
+  }
   let paperId = input.paper_id ?? null;
   let sectionType = input.section_type ?? null;
   let pdfPage = input.pdf_page ?? null;
@@ -957,54 +1023,94 @@ export async function recordStyleAdjudication(db: D1Database, actor: Actor, inpu
       .bind(input.card_id)
       .first<{ id: string; paper_id: string; section_type: string; excerpt_pdf_page: number }>();
     if (!c) throw new DomainValidationError('not_found', `文法卡 ${input.card_id} 不存在。`);
+    if (paperId && paperId !== c.paper_id) {
+      throw new DomainValidationError('id_mismatch', `card_id 与 paper_id 不一致：卡片属于 ${c.paper_id}。`);
+    }
     paperId = c.paper_id;
     sectionType = sectionType ?? (c.section_type as SectionType);
     pdfPage = pdfPage ?? c.excerpt_pdf_page;
+  } else if (paperId) {
+    const p = await db.prepare('SELECT id FROM papers WHERE id = ?').bind(paperId).first();
+    if (!p) throw new DomainValidationError('not_found', `论文 ${paperId} 不存在。`);
   }
-  const id = newId('sra');
+  if (input.artifact_id) {
+    const art = await db
+      .prepare('SELECT id, project_id FROM project_artifacts WHERE id = ?')
+      .bind(input.artifact_id)
+      .first<{ id: string; project_id: string }>();
+    if (!art) throw new DomainValidationError('not_found', `产物 ${input.artifact_id} 不存在。`);
+    if (rule.project_id && art.project_id !== rule.project_id) {
+      throw new DomainValidationError('id_mismatch', 'artifact_id 不属于该规则的来源项目。');
+    }
+  }
+  const existing = input.card_id
+    ? await db
+        .prepare('SELECT id, verdict FROM style_rule_adjudications WHERE rule_id = ? AND card_id = ? ORDER BY created_at DESC LIMIT 1')
+        .bind(rule.id, input.card_id)
+        .first<{ id: string; verdict: string }>()
+    : await db
+        .prepare('SELECT id, verdict FROM style_rule_adjudications WHERE rule_id = ? AND card_id IS NULL AND excerpt = ? ORDER BY created_at DESC LIMIT 1')
+        .bind(rule.id, clip(input.excerpt, 1200))
+        .first<{ id: string; verdict: string }>();
+  const id = existing?.id ?? newId('sra');
   const now = nowIso();
   const exempt = new Set(rule.exempt_section_types);
   if (input.verdict === 'allowed_here' && input.applies_to_section_type) exempt.add(input.applies_to_section_type);
-  const allowed = rule.allowed_count + (input.verdict === 'allowed_here' ? 1 : 0);
-  const disallowed = rule.disallowed_count + (input.verdict === 'disallowed_here' ? 1 : 0);
-  const never = rule.firm_never_count + (input.verdict === 'never' ? 1 : 0);
-  const fixed = rule.fixed_count + (input.verdict === 'allowed_here' ? 0 : 1);
-  const level = suppressionFor(never, allowed);
   const stmts: D1PreparedStatement[] = [
-    db
-      .prepare(
-        `INSERT INTO style_rule_adjudications (id, rule_id, case_kind, card_id, paper_id, artifact_id, pdf_page, printed_page, section_type, excerpt,
+    existing
+      ? db
+          .prepare(
+            `UPDATE style_rule_adjudications SET case_kind = ?, paper_id = ?, artifact_id = ?, pdf_page = ?, printed_page = ?, section_type = ?,
+               excerpt = ?, context_before = ?, context_after = ?, verdict = ?, user_reason = ?, learned_condition = ?, applies_to_section_type = ?,
+               client = ?, model = ?, session_id = ? WHERE id = ?`,
+          )
+          .bind(
+            input.case_kind,
+            paperId,
+            input.artifact_id ?? null,
+            pdfPage,
+            input.printed_page ?? null,
+            sectionType,
+            clip(input.excerpt, 1200),
+            input.context_before ? clip(input.context_before, 600) : null,
+            input.context_after ? clip(input.context_after, 600) : null,
+            input.verdict,
+            reason,
+            input.learned_condition ?? null,
+            input.applies_to_section_type ?? null,
+            actor.client,
+            actor.model ?? null,
+            meta.session_id ?? null,
+            id,
+          )
+      : db
+          .prepare(
+            `INSERT INTO style_rule_adjudications (id, rule_id, case_kind, card_id, paper_id, artifact_id, pdf_page, printed_page, section_type, excerpt,
            context_before, context_after, verdict, user_reason, learned_condition, applies_to_section_type, client, model, session_id, created_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .bind(
-        id,
-        rule.id,
-        input.case_kind,
-        input.card_id ?? null,
-        paperId,
-        input.artifact_id ?? null,
-        pdfPage,
-        input.printed_page ?? null,
-        sectionType,
-        clip(input.excerpt, 1200),
-        input.context_before ? clip(input.context_before, 600) : null,
-        input.context_after ? clip(input.context_after, 600) : null,
-        input.verdict,
-        reason,
-        input.learned_condition ?? null,
-        input.applies_to_section_type ?? null,
-        actor.client,
-        actor.model ?? null,
-        meta.session_id ?? null,
-        now,
-      ),
-    db
-      .prepare(
-        `UPDATE style_rules SET allowed_count = ?, disallowed_count = ?, firm_never_count = ?, fixed_count = ?, suppression_level = ?,
-           exempt_section_types = ?, updated_at = ? WHERE id = ?`,
-      )
-      .bind(allowed, disallowed, never, fixed, level, JSON.stringify([...exempt]), now, rule.id),
+          )
+          .bind(
+            id,
+            rule.id,
+            input.case_kind,
+            input.card_id ?? null,
+            paperId,
+            input.artifact_id ?? null,
+            pdfPage,
+            input.printed_page ?? null,
+            sectionType,
+            clip(input.excerpt, 1200),
+            input.context_before ? clip(input.context_before, 600) : null,
+            input.context_after ? clip(input.context_after, 600) : null,
+            input.verdict,
+            reason,
+            input.learned_condition ?? null,
+            input.applies_to_section_type ?? null,
+            actor.client,
+            actor.model ?? null,
+            meta.session_id ?? null,
+            now,
+          ),
     activityStmt(db, actor, {
       action: 'style_adjudication',
       entity_type: 'style_rule',
@@ -1024,6 +1130,17 @@ export async function recordStyleAdjudication(db: D1Database, actor: Actor, inpu
     );
   }
   await db.batch(stmts);
+  const counts = await recountAdjudicationStats(db, rule.id);
+  const allowed = counts.allowed;
+  const never = counts.never;
+  const level = suppressionFor(never, allowed);
+  await db
+    .prepare(
+      `UPDATE style_rules SET allowed_count = ?, disallowed_count = ?, firm_never_count = ?, suppression_level = ?,
+         exempt_section_types = ?, updated_at = ? WHERE id = ?`,
+    )
+    .bind(allowed, counts.disallowed, never, level, JSON.stringify([...exempt]), now, rule.id)
+    .run();
   const saved = (await getStyleRule(db, rule.id))!;
   const hints: string[] = [];
   if (level === 2 && rule.suppression_level < 2) {
@@ -1066,20 +1183,21 @@ export async function listStyleRules(
   const linkCounts = new Map<string, { tension: number; exemplifies: number; exception: number }>();
   const adjCounts = new Map<string, number>();
   if (ids.length) {
-    const ph = ids.map(() => '?').join(',');
-    const { results: lk } = await db
-      .prepare(`SELECT rule_id, relation, count(*) AS n FROM style_rule_card_links WHERE rule_id IN (${ph}) GROUP BY rule_id, relation`)
-      .bind(...ids)
-      .all<{ rule_id: string; relation: 'tension' | 'exemplifies' | 'exception'; n: number }>();
+    const lk = await queryInChunks<{ rule_id: string; relation: 'tension' | 'exemplifies' | 'exception'; n: number }>(
+      db,
+      ids,
+      (ph) => `SELECT rule_id, relation, count(*) AS n FROM style_rule_card_links WHERE rule_id IN (${ph}) GROUP BY rule_id, relation`,
+    );
     for (const l of lk) {
       const c = linkCounts.get(l.rule_id) ?? { tension: 0, exemplifies: 0, exception: 0 };
       c[l.relation] = l.n;
       linkCounts.set(l.rule_id, c);
     }
-    const { results: ad } = await db
-      .prepare(`SELECT rule_id, count(*) AS n FROM style_rule_adjudications WHERE rule_id IN (${ph}) GROUP BY rule_id`)
-      .bind(...ids)
-      .all<{ rule_id: string; n: number }>();
+    const ad = await queryInChunks<{ rule_id: string; n: number }>(
+      db,
+      ids,
+      (ph) => `SELECT rule_id, count(*) AS n FROM style_rule_adjudications WHERE rule_id IN (${ph}) GROUP BY rule_id`,
+    );
     for (const a of ad) adjCounts.set(a.rule_id, a.n);
   }
   return {
@@ -1121,12 +1239,12 @@ export async function annotateCards(db: D1Database, cardIds: string[], applicabl
   const ids = [...new Set(cardIds)].slice(0, 200);
   for (const id of ids) out.set(id, { tension: [], exemplifies: [], exceptions: [], preference_score: 0, excluded: false });
   if (!ids.length) return out;
-  const ph = ids.map(() => '?').join(',');
   const ruleById = new Map(applicable.map((a) => [a.rule.id, a]));
-  const { results: links } = await db
-    .prepare(`SELECT rule_id, card_id, relation, note FROM style_rule_card_links WHERE card_id IN (${ph})`)
-    .bind(...ids)
-    .all<{ rule_id: string; card_id: string; relation: string; note: string | null }>();
+  const links = await queryInChunks<{ rule_id: string; card_id: string; relation: string; note: string | null }>(
+    db,
+    ids,
+    (ph) => `SELECT rule_id, card_id, relation, note FROM style_rule_card_links WHERE card_id IN (${ph})`,
+  );
   for (const l of links) {
     const a = ruleById.get(l.rule_id);
     const ann = out.get(l.card_id);
@@ -1144,10 +1262,11 @@ export async function annotateCards(db: D1Database, cardIds: string[], applicabl
     } else if (l.relation === 'exemplifies') ann.exemplifies.push({ rule_id: a.rule.id, statement: a.rule.statement });
     else ann.exceptions.push({ rule_id: a.rule.id, statement: a.rule.statement, note: l.note });
   }
-  const { results: sig } = await db
-    .prepare(`SELECT card_id, outcome, count(*) AS n FROM style_card_signals WHERE card_id IN (${ph}) GROUP BY card_id, outcome`)
-    .bind(...ids)
-    .all<{ card_id: string; outcome: string; n: number }>();
+  const sig = await queryInChunks<{ card_id: string; outcome: string; n: number }>(
+    db,
+    ids,
+    (ph) => `SELECT card_id, outcome, count(*) AS n FROM style_card_signals WHERE card_id IN (${ph}) GROUP BY card_id, outcome`,
+  );
   for (const s of sig) {
     const ann = out.get(s.card_id);
     if (ann) ann.preference_score += (CARD_SIGNAL_WEIGHTS[s.outcome] ?? 0) * s.n;
@@ -1290,6 +1409,7 @@ export async function resolveStylePack(db: D1Database, ctx: StyleContext, opts: 
       if (e.rule_id && !ruleIds.includes(e.rule_id) && !same) continue;
       // 跨项目只注入去事实化骨架，避免把别的项目的事实带进本稿；同项目候选例也可用
       if (!same && (e.status !== 'gold' || !e.before_skeleton || !e.after_skeleton)) continue;
+      if (!same && (detectSkeletonFactLeaks(e.before_skeleton!).length || detectSkeletonFactLeaks(e.after_skeleton!).length)) continue;
       exemplars.push({
         id: e.id,
         diagnosis: e.diagnosis,
@@ -1348,7 +1468,34 @@ export async function evaluateDraftStyle(
   const text = normalizeForStyle(input.md);
   const applicable = await resolveApplicableRules(db, input.ctx);
   const baseline = await getJournalStyleBaseline(db, input.ctx.journal_id, input.ctx.section_type);
-  const overrides = new Map((input.style_overrides ?? []).map((o) => [o.rule_id, o.reason]));
+  const applicableById = new Map(applicable.map((a) => [a.rule.id, a]));
+  const overrides = new Map<string, string>();
+  const rejectedOverrides: string[] = [];
+  let firmOverrideCount = 0;
+  for (const o of input.style_overrides ?? []) {
+    const rule = applicableById.get(o.rule_id)?.rule;
+    const reason = (o.reason ?? '').trim();
+    if (!rule) {
+      rejectedOverrides.push(`豁免未生效：规则 ${o.rule_id} 不存在或不适用于本节。`);
+      continue;
+    }
+    if (isPerfunctoryOverrideReason(reason)) {
+      rejectedOverrides.push(`豁免未生效：规则 ${o.rule_id} 的理由过短或流于形式。`);
+      continue;
+    }
+    if (rule.suppression_level >= 2) {
+      if (reason.length < STYLE_OVERRIDE_FIRM_REASON_MIN) {
+        rejectedOverrides.push(`豁免未生效：抑制等级 2 的规则 ${o.rule_id} 须写明不少于 ${STYLE_OVERRIDE_FIRM_REASON_MIN} 字的实质理由。`);
+        continue;
+      }
+      firmOverrideCount++;
+      if (firmOverrideCount > 1) {
+        rejectedOverrides.push(`豁免未生效：不得一次性批量豁免多条抑制等级 2 的规则（${o.rule_id}）。`);
+        continue;
+      }
+    }
+    overrides.set(o.rule_id, reason);
+  }
   let calibCards: { original_excerpt: string }[] | null = null;
   const items: StyleCheckItem[] = [];
   for (const a of applicable) {
@@ -1398,9 +1545,12 @@ export async function evaluateDraftStyle(
     });
   }
   const warnings: string[] = [];
-  const hints: string[] = [];
+  const hints: string[] = [...rejectedOverrides];
   for (const it of items) {
-    if (it.overridden_reason) continue;
+    if (it.overridden_reason) {
+      hints.push(`【已声明豁免·${it.rule_id}】${it.statement}。理由：${clip(it.overridden_reason, 80)}`);
+      continue;
+    }
     const tag = it.origin.startsWith('user_') ? '你的行文规则' : it.origin === 'system_builtin' ? '内置检测' : ORIGIN_LABELS[it.origin];
     const firm = it.suppression_level >= 2 ? '（Jasmine 已多次明确否定此写法）' : '';
     const msg = `【${tag}·${it.rule_id}】${it.statement}${firm}。命中：「${clip(it.hits[0] ?? '', 60)}」${it.hits.length > 1 ? ` 等 ${it.hits.length} 处` : ''}${it.calibrated ? `；${it.calibrated}` : ''}`;
@@ -1437,8 +1587,7 @@ export async function recordCardSignals(
 ): Promise<number> {
   const ids = [...new Set(cardIds.filter(Boolean))].slice(0, 50);
   if (!ids.length) return 0;
-  const ph = ids.map(() => '?').join(',');
-  const { results } = await db.prepare(`SELECT id FROM style_cards WHERE id IN (${ph})`).bind(...ids).all<{ id: string }>();
+  const results = await queryInChunks<{ id: string }>(db, ids, (ph) => `SELECT id FROM style_cards WHERE id IN (${ph})`);
   const now = nowIso();
   if (!results.length) return 0;
   await db.batch(
@@ -1466,18 +1615,39 @@ interface ArtifactLite {
 export async function mineRevisionPairs(
   db: D1Database,
   actor: Actor,
-  input: { project_id: string; after_artifact_id: string; section_type?: string | null; journal_id?: string | null; rule_id?: string | null },
+  input: {
+    project_id: string;
+    after_artifact_id: string;
+    before_artifact_id?: string | null;
+    section_type?: string | null;
+    journal_id?: string | null;
+    rule_id?: string | null;
+  },
   meta: WriteMeta = {},
 ): Promise<{ pairs: number; before_artifact_id: string | null }> {
   const after = await db.prepare('SELECT * FROM project_artifacts WHERE id = ?').bind(input.after_artifact_id).first<ArtifactLite>();
-  if (!after || after.version <= 1) return { pairs: 0, before_artifact_id: null };
-  const before = await db
-    .prepare(
-      `SELECT * FROM project_artifacts WHERE project_id = ? AND kind = 'section_draft' AND coalesce(section_key, '') = ? AND version < ?
-       ORDER BY version DESC LIMIT 1`,
-    )
-    .bind(after.project_id, after.section_key ?? '', after.version)
-    .first<ArtifactLite>();
+  if (!after) return { pairs: 0, before_artifact_id: null };
+  let before: ArtifactLite | null = null;
+  if (input.before_artifact_id) {
+    before = await db.prepare('SELECT * FROM project_artifacts WHERE id = ?').bind(input.before_artifact_id).first<ArtifactLite>();
+    if (
+      !before ||
+      before.project_id !== after.project_id ||
+      (before.section_key ?? '') !== (after.section_key ?? '') ||
+      before.id === after.id
+    ) {
+      throw new DomainValidationError('invalid_base', 'base_artifact_id 必须是同一项目同一章节的另一版分节稿。');
+    }
+  } else {
+    if (after.version <= 1) return { pairs: 0, before_artifact_id: null };
+    before = await db
+      .prepare(
+        `SELECT * FROM project_artifacts WHERE project_id = ? AND kind = 'section_draft' AND coalesce(section_key, '') = ? AND version < ?
+         ORDER BY version DESC LIMIT 1`,
+      )
+      .bind(after.project_id, after.section_key ?? '', after.version)
+      .first<ArtifactLite>();
+  }
   if (!before) return { pairs: 0, before_artifact_id: null };
   const pairs = diffSentences(before.content_md, after.content_md, 6).filter((p) => p.similarity < 0.95);
   const now = nowIso();
@@ -1524,7 +1694,10 @@ export async function onSectionDraftReviewed(
   art: { id: string; project_id: string; content_json: Record<string, unknown> },
   decision: 'approve' | 'reject',
 ): Promise<void> {
-  const refCards = ((art.content_json.style_card_ids_referenced as string[] | undefined) ?? []).filter(Boolean);
+  const fresh = await db.prepare('SELECT content_json FROM project_artifacts WHERE id = ?').bind(art.id).first<{ content_json: string }>();
+  const contentJson = fresh ? parseJson<Record<string, unknown>>(fresh.content_json, art.content_json) : art.content_json;
+  if (decision === 'approve' && contentJson.style_learning_applied === true) return;
+  const refCards = ((contentJson.style_card_ids_referenced as string[] | undefined) ?? []).filter(Boolean);
   const now = nowIso();
   if (decision === 'approve') {
     await recordCardSignals(db, refCards, 'in_approved_draft', { project_id: art.project_id, artifact_id: art.id });
@@ -1535,7 +1708,7 @@ export async function onSectionDraftReviewed(
       )
       .bind(now, art.id)
       .run();
-    const check = art.content_json.style_check as { warned_rule_ids?: string[]; overridden_rule_ids?: string[] } | undefined;
+    const check = contentJson.style_check as { warned_rule_ids?: string[]; overridden_rule_ids?: string[] } | undefined;
     const overridden = [...new Set([...(check?.overridden_rule_ids ?? []), ...(check?.warned_rule_ids ?? [])])];
     // 带告警或带豁免仍获认可 → 规则 overridden + 1（机制 6）
     if (overridden.length) {
@@ -1555,6 +1728,10 @@ export async function onSectionDraftReviewed(
     if (fixed.length) {
       await db.batch(fixed.map((id) => db.prepare('UPDATE style_rules SET fixed_count = fixed_count + 1, updated_at = ? WHERE id = ?').bind(now, id)));
     }
+    await db
+      .prepare('UPDATE project_artifacts SET content_json = ?, updated_at = ? WHERE id = ?')
+      .bind(JSON.stringify({ ...contentJson, style_learning_applied: true }), now, art.id)
+      .run();
   } else {
     await recordCardSignals(db, refCards, 'in_rejected_draft', { project_id: art.project_id, artifact_id: art.id });
   }
@@ -1593,14 +1770,21 @@ export async function curateStyleExemplar(db: D1Database, actor: Actor, input: C
   const now = nowIso();
   const skeletonCheck = (s: string | null | undefined) => {
     if (!s) return;
-    if (/\d{4}年|[A-Z]{2,}|《[^》]+》/.test(s)) {
-      throw new DomainValidationError('skeleton_not_defactualized', `骨架「${clip(s, 40)}」仍含年份、机构缩写或书名，跨项目注入前须去事实化（以……代替具体事实）。`);
+    const leaks = detectSkeletonFactLeaks(s);
+    if (leaks.length) {
+      throw new DomainValidationError(
+        'skeleton_not_defactualized',
+        `骨架「${clip(s, 40)}」仍含具体事实${leaks.slice(0, 3).join('；')}，跨项目注入前须去事实化（以……代替具体事实）。`,
+      );
     }
   };
   skeletonCheck(input.before_skeleton);
   skeletonCheck(input.after_skeleton);
-  if (input.status === 'gold' && actor.actor === 'ai' && input.author_of_after === 'user') {
-    // 允许：Jasmine 亲手改写的句子由 AI 代为登记
+  if (actor.actor === 'ai' && input.status === 'gold') {
+    throw new DomainValidationError('approval_required', '正反例升为 gold 须待对应分节稿经 Jasmine 认可，AI 不得直接标定。');
+  }
+  if (actor.actor === 'ai' && input.author_of_after === 'user') {
+    throw new DomainValidationError('identity_forbidden', 'AI 不得把正反例作者标为 user；亲手改写须走 record_user_revision。');
   }
   if (input.exemplar_id) {
     const cur = await db.prepare('SELECT id FROM style_exemplars WHERE id = ?').bind(input.exemplar_id).first();

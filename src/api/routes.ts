@@ -898,6 +898,7 @@ api.post('/projects/:id/sections/:sectionKey/revision', async (c) => {
       content_md: z.string().min(20).max(120000),
       base_artifact_id: z.string().trim().max(64).nullable().optional(),
       approve: z.boolean().optional(),
+      overwrite_approved: z.boolean().optional(),
     }),
   );
   if (body instanceof Response) return body;
@@ -910,6 +911,7 @@ api.post('/projects/:id/sections/:sectionKey/revision', async (c) => {
       content_md: body.content_md,
       base_artifact_id: body.base_artifact_id ?? null,
       approve: body.approve === true,
+      overwrite_approved: body.overwrite_approved === true,
     },
     USER,
   );
@@ -1109,8 +1111,8 @@ const styleDetectorSchema = z.union([
   z.object({ type: z.literal('builtin'), id: z.enum(BUILTIN_DETECTOR_IDS), params: z.record(z.string(), z.unknown()).optional() }),
   z.object({
     type: z.literal('regex'),
-    pattern: z.string().min(1).max(400),
-    flags: z.string().max(4).optional(),
+    pattern: z.string().min(1).max(200),
+    flags: z.string().max(4).regex(/^[imsu]*$/).optional(),
     label: z.string().max(60).optional(),
   }),
 ]);

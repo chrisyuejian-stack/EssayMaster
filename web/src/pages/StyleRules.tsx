@@ -1,4 +1,4 @@
-import { useState } from 'preact/hooks';
+import { useEffect, useState } from 'preact/hooks';
 import { SECTION_LABELS, SECTION_TYPES, type SectionType } from '../../../src/shared/constants';
 import {
   api,
@@ -748,6 +748,7 @@ function RuleCard({
 
       {editMode && (
         <RuleEditForm
+          key={`${rule.id}-${rule.version}-${rule.updated_at}`}
           rule={rule}
           mode={editMode}
           note={note}
@@ -799,6 +800,17 @@ function RuleEditForm({
   const [exempt, setExempt] = useState<string[]>(rule.exempt_section_types);
   const [saving, setSaving] = useState(false);
   const [err, setErr] = useState<string | null>(null);
+
+  useEffect(() => {
+    setStatement(rule.statement);
+    setAppliesWhen(rule.applies_when ?? '');
+    setExceptions(rule.exceptions ?? '');
+    setLevel(rule.scope_level);
+    setJournalId(rule.journal_id ?? '');
+    setSectionType(rule.section_type ?? '');
+    setSeverity(rule.severity);
+    setExempt(rule.exempt_section_types);
+  }, [rule.id, rule.version, rule.updated_at, rule.statement, rule.applies_when, rule.exceptions, rule.scope_level, rule.journal_id, rule.section_type, rule.severity, rule.exempt_section_types]);
 
   const levels = SCOPE_ORDER.filter((l) => l !== 'project' || Boolean(rule.project_id));
 

@@ -5,6 +5,14 @@
  * 作用域、库内同章节卡片与期刊语料基线决定。文风检测永远不作硬性阻断。
  */
 
+/** 单次扫描文本上限，避免超长草稿把 Worker CPU 耗在检测器上。 */
+export const MAX_DETECTOR_SCAN_CHARS = 80_000;
+/** 用户正则模式上限（短于历史 400，降低灾难回溯面）。 */
+export const MAX_REGEX_PATTERN_CHARS = 200;
+const MAX_REGEX_QUANTIFIER = 40;
+const MAX_DETECTOR_HITS = 200;
+const SAFE_REGEX_FLAGS = /^[imsu]*$/;
+
 export const BUILTIN_DETECTOR_IDS = [
   'cliche_phrases',
   'shouxian_qici',
@@ -227,13 +235,86 @@ function runBuiltin(id: BuiltinDetectorId, text: string, params: Record<string, 
       break;
     }
   }
+  const capped = hits.length > MAX_DETECTOR_HITS ? hits.slice(0, MAX_DETECTOR_HITS) : hits;
   const minInWindow = typeof params.min_in_window === 'number' ? params.min_in_window : 1;
   const windowChars = typeof params.window_chars === 'number' ? params.window_chars : 320;
-  if (minInWindow > 1 && hits.length > 0) {
-    const sorted = [...hits].sort((a, b) => a.index - b.index);
+  if (minInWindow > 1 && capped.length > 0) {
+    const sorted = [...capped].sort((a, b) => a.index - b.index);
     return sorted.filter((h) => sorted.filter((o) => Math.abs(o.index - h.index) <= windowChars).length >= minInWindow);
   }
-  return hits;
+  return capped;
+}
+
+function stripRegexLiterals(pattern: string): string {
+  let out = '';
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i]!;
+    if (ch === '\\') {
+      out += '  ';
+      i++;
+      continue;
+    }
+    if (ch === '[') {
+      out += ' ';
+      i++;
+      while (i < pattern.length && pattern[i] !== ']') {
+        if (pattern[i] === '\\') i++;
+        out += ' ';
+        i++;
+      }
+      out += ' ';
+      continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+
+/** 量化分组内部再含量词，典型如 (a+)+ / (a*)*。 */
+export function hasNestedQuantifier(pattern: string): boolean {
+  const src = stripRegexLiterals(pattern);
+  const stack: boolean[] = [false];
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i]!;
+    if (ch === '(') {
+      stack.push(false);
+      continue;
+    }
+    if (ch === ')') {
+      const innerQuantified = stack.pop() ?? false;
+      if (!stack.length) stack.push(false);
+      const next = src[i + 1];
+      const groupQuantified = next === '*' || next === '+' || next === '?' || next === '{';
+      if (innerQuantified && groupQuantified) return true;
+      if (innerQuantified) stack[stack.length - 1] = true;
+      continue;
+    }
+    if (ch === '*' || ch === '+' || ch === '{') {
+      stack[stack.length - 1] = true;
+    }
+  }
+  return false;
+}
+
+export function validateRegexDetector(pattern: string, flags?: string): string | null {
+  if (!pattern || !pattern.trim()) return '正则模式不能为空。';
+  if (pattern.length > MAX_REGEX_PATTERN_CHARS) return `正则模式不得超过 ${MAX_REGEX_PATTERN_CHARS} 个字符。`;
+  if (flags != null && flags !== '') {
+    if (flags.length > 4 || !SAFE_REGEX_FLAGS.test(flags)) return '正则 flags 仅允许 i/m/s/u。';
+  }
+  if (/\\[1-9]/.test(pattern) || /\\k</.test(pattern)) return '正则不得使用反向引用。';
+  for (const m of pattern.matchAll(/\{(\d+)(?:,(\d*))?\}/g)) {
+    const lo = Number(m[1]);
+    const hi = m[2] === undefined || m[2] === '' ? lo : Number(m[2]);
+    if (lo > MAX_REGEX_QUANTIFIER || hi > MAX_REGEX_QUANTIFIER) return `正则重复次数不得超过 ${MAX_REGEX_QUANTIFIER}。`;
+  }
+  if (hasNestedQuantifier(pattern)) return '正则不得使用嵌套量词（如 (a+)+）。';
+  try {
+    new RegExp(pattern, flags ?? '');
+  } catch {
+    return '正则模式无法编译。';
+  }
+  return null;
 }
 
 export function parseDetector(raw: unknown): DetectorSpec | null {
@@ -251,27 +332,31 @@ export function parseDetector(raw: unknown): DetectorSpec | null {
   if (o.type === 'builtin' && typeof o.id === 'string' && (BUILTIN_DETECTOR_IDS as readonly string[]).includes(o.id)) {
     return { type: 'builtin', id: o.id as BuiltinDetectorId, params: (o.params as Record<string, unknown>) ?? {} };
   }
-  if (o.type === 'regex' && typeof o.pattern === 'string' && o.pattern.length > 0 && o.pattern.length <= 400) {
-    return { type: 'regex', pattern: o.pattern, flags: typeof o.flags === 'string' ? o.flags : undefined, label: typeof o.label === 'string' ? o.label : undefined };
+  if (o.type === 'regex' && typeof o.pattern === 'string' && o.pattern.length > 0) {
+    const flags = typeof o.flags === 'string' ? o.flags : undefined;
+    if (validateRegexDetector(o.pattern, flags)) return null;
+    return { type: 'regex', pattern: o.pattern, flags, label: typeof o.label === 'string' ? o.label : undefined };
   }
   return null;
 }
 
 /** 运行一个检测器；文本应为正文（可先经 normalizeForStyle）。 */
 export function runDetector(spec: DetectorSpec, text: string): DetectorResult {
-  const chars = countChars(text);
+  const scanned = text.length > MAX_DETECTOR_SCAN_CHARS ? text.slice(0, MAX_DETECTOR_SCAN_CHARS) : text;
+  const chars = countChars(scanned);
   let hits: DetectorHit[] = [];
   if (spec.type === 'builtin') {
-    hits = runBuiltin(spec.id, text, spec.params ?? {});
+    hits = runBuiltin(spec.id, scanned, spec.params ?? {});
   } else {
     try {
-      const flags = (spec.flags ?? '').replace(/[^imsu]/g, '');
+      if (validateRegexDetector(spec.pattern, spec.flags)) return { hits: [], density: 0, chars };
+      const flags = spec.flags ?? '';
       const re = new RegExp(spec.pattern, `${flags}g`);
       let n = 0;
-      for (const m of text.matchAll(re)) {
+      for (const m of scanned.matchAll(re)) {
         if (!m[0]) continue;
-        hits.push({ excerpt: sentenceAt(text, m.index ?? 0), index: m.index ?? 0, match: m[0] });
-        if (++n >= 200) break;
+        hits.push({ excerpt: sentenceAt(scanned, m.index ?? 0), index: m.index ?? 0, match: m[0] });
+        if (++n >= MAX_DETECTOR_HITS) break;
       }
     } catch {
       hits = [];

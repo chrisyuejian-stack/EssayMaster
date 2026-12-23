@@ -934,6 +934,7 @@ const revSec = await api('POST', `/api/projects/${wpId}/sections/s1_intro/revisi
   content_md:
     '在大国竞争加剧的区域秩序中，东南亚国家在防务合作与产业链嵌入上的双轨指数维持在高位 [[E2]]。正如相关商榷所言，“需要指出的是，本文并非否认制度约束的独立效用，而是强调其作用受制于安全认知边界。” [[E1]] 由此引出的问题是：执政联盟内部利益分化如何塑形这一认知边界？',
   approve: true,
+  overwrite_approved: true,
 });
 check(
   revSec.status === 200 && revSec.json?.artifact?.status === 'approved' && revSec.json?.style_learning?.revision_pairs >= 1,

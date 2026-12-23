@@ -1007,6 +1007,7 @@ export interface StyleCheckSnapshot {
   triggered_rule_ids?: string[];
   warned_rule_ids?: string[];
   overridden_rule_ids?: string[];
+  overridden?: { rule_id: string; reason: string | null; statement: string }[];
   baseline?: string | null;
   checked_at?: string;
 }
@@ -1052,7 +1053,7 @@ export const styleApi = {
     id: string,
     body: { status?: 'candidate' | 'gold' | 'rejected'; diagnosis?: string; before_skeleton?: string; after_skeleton?: string; rule_id?: string },
   ) => api.post<{ ok: boolean; exemplar: StyleExemplar | null }>(`/style-exemplars/${encodeURIComponent(id)}`, body),
-  saveSectionRevision: (projectId: string, sectionKey: string, body: { content_md: string; base_artifact_id?: string | null; approve?: boolean }) =>
+  saveSectionRevision: (projectId: string, sectionKey: string, body: { content_md: string; base_artifact_id?: string | null; approve?: boolean; overwrite_approved?: boolean }) =>
     api.post<SectionRevisionResponse>(`/projects/${encodeURIComponent(projectId)}/sections/${encodeURIComponent(sectionKey)}/revision`, body),
 };
 
