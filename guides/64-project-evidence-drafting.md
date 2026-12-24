@@ -64,10 +64,10 @@ S4「期刊化结构（outline）」获 Jasmine 认可后，不得直接提笔�
 ### 3. 提交、修订、行文沉淀与逐节认可
 
 1. 起草完成后调用 `save_project_artifact(project_id, kind="section_draft", section_key="...", content_md, content_json)`。
-2. 若返回 `warnings`（如疑似照搬文法卡、行文规则告警、直接引语挂了转述编号、字数严重超标），**先调用 `save_project_artifact(..., artifact_id=刚生成的草稿ID)` 原地修正干净**，再呈现给 Jasmine。
+2. 若返回 `warnings`（如疑似照搬文法卡、行文规则告警、直接引语挂了转述编号、字数严重偏离预算），或修订稿返回了 `depth_retention` 静默保深提示（检测到较上一版丢失了核心学理概念、竞争性解释排他命题、证据/条件边界或文号/引注标记，不以字数增减做判断），**先调用 `save_project_artifact(..., artifact_id=刚生成的草稿ID)` 原地修正补齐**，再向 Jasmine 呈现干净正文（严禁把内部保深自检清单贴到对话里烦扰她）。
 3. 向 Jasmine 展示该节全文（或核心段落 + 结构与证据对照说明：实测字数、使用了哪些 `[[E..]]`、有哪些 `open_issues`）。
 4. **必经人在回路与行文学习闭环**：
-   - 她对句式/文风提出批评（如“并列短语太多”“引言不该这么交代方法”）→ 调 `get_reading_guide("style_memory")`：先 `add_note(author="user", style_feedback=true, project_id=...)` 保留原话，再用 `propose_style_rule` 沉淀为“情境 + 用法 + 例外”候选规则（若与库内卡片冲突，必调 `get_style_conflict_cases` 摆出库内上下文与页码请她裁决 `record_style_adjudication`），同时修订本节草稿；
+   - 她对句式/文风提出批评（如“并列短语太多”“引言不该这么交代方法”）→ 调 `get_reading_guide("style_memory")`：先 `add_note(author="user", style_feedback=true, project_id=...)` 保留原话，再用 `propose_style_rule` 沉淀为“情境 + 用法 + 例外”候选规则（若与库内卡片冲突，必调 `get_style_conflict_cases` 摆出库内上下文与页码请她裁决 `record_style_adjudication`）；改写本节时务必调用 `suggest_rewrites(text=..., project_id=..., section_key=...)` 自动回挂本项目的题卡谜题、论证框架、本节 `[[E..]]` 证据精确命题与原刊语域原句，做到换句法不降学术深度；
    - 她直接粘贴了自己亲手改写的本节正文 → 调用 `record_user_revision(project_id, section_key, content_md, approve=...)`，保存为由她署名的新版本并自动差分沉淀改写正反例；
    - 她明确表态认可该节后 → 调用 `review_project_artifact(artifact_id=..., decision="approve", user_confirmation=她的原话)`，再按 `next_step` 进入下一节。
    - 当大纲全部章节均获 `approved` 后，项目自动推进到 `review`（S7 统稿审校阶段）。

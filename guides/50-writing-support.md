@@ -42,10 +42,10 @@
 
 ### 工作流 3：目标期刊语域对齐、行文记忆协同与去 AI 味深度润色（对应 Prompt `de-ai-polisher`）
 当 Jasmine 给出一段初稿要求按某期刊风格润色、“去 AI 味”，或批评某处句式时：
-1. 调用 `get_style_guidance(journal=..., section_type=..., project_id=...)` 与 `get_journal_profile(journal=...)`，同时读取目标期刊的 `taboos`、同章节语料基线、**Jasmine 已生效的行文规则与改写正反例**。
-2. 调用 `suggest_rewrites(text=..., journal=..., section_type=..., project_id=...)`（或配合 `fetch_style_cards(..., project_id=...)`）：服务器会自动诊断触发规则的句子，并返回**不与 Jasmine 规则冲突的目标期刊同章节句法骨架卡**与她认可过的同类改写范例。
-3. **保留作者全部原创论点、概念与经验事实**，仅重构句法组织与学术语域：
-   - 拆掉生硬的“首先/其次/此外”列表感、三项以上抽象名词并列堆砌与空泛元叙事铺垫句，以具体行为体和因果递进复句推进；
-   - 将武断的全称判断收束为带边界限定的克制学术表达（必要时将补充辨析下沉为 `footnote_debate` 风格的页下注建议）；
-   - 输出润色稿后，用 2–3 条简明批注向 Jasmine 说明修改所依据的目标期刊语域习惯与她的行文规则。
+1. 调用 `get_style_guidance(journal=..., section_type=..., project_id=...)` 与 `get_journal_profile(journal=...)`，读取目标期刊的 `taboos`、同章节语料基线、**Jasmine 已生效的行文规则与改写正反例**。
+2. 调用 `suggest_rewrites(text=..., journal=..., section_type=..., project_id=..., section_key=...)`（写作项目内必传 `project_id` 与 `section_key`）：服务器自动诊断触发规则的句子，回挂项目的实质学术底座与 `[[E..]]` 证据精确命题，并返回**不与 Jasmine 规则冲突的目标期刊同章节句法骨架卡**及供对齐学术语域密度的原刊原句 `reference_only_excerpt`。
+3. **静默守住实质学术深度（换句法不降维，不以篇幅长短论深浅）**：
+   - 拆掉高频连续抽象并列、“首先/其次/此外”列表感与空泛元叙事铺垫句，但**严禁删改中介传导机制（`X → M → Y`）、竞争性解释排他句（“不能仅由……解释”）、证据效力/条件边界句（“尚不足以证明……”“取决于……”）以及一手文献的技术/法律精确限定**；
+   - 参照 `reference_only_excerpt` 的概念密度组织“带让步/条件限定从句 + 专业概念主干 + 强因果谓语”的厚重学术复句，绝不把学术复句削成浅白口水短句；
+   - 内部完成核对（可传 `candidate_rewrite` 自检）后直接输出干净润色正文，**严禁在对话中向 Jasmine 贴“保留要素自检清单”**。
 4. 若 Jasmine 在对话中提出了新的行文要求或纠偏，按 `get_reading_guide("style_memory")` 执行 `add_note(author="user", style_feedback=true)` + `propose_style_rule`；与库内卡片冲突时必调 `get_style_conflict_cases` 摆出库内上下文与页码请她逐案裁决。

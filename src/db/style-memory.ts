@@ -18,6 +18,9 @@ import {
   computeStyleMetrics,
   countChars,
   diffSentences,
+  diffSubstantiveDepth,
+  extractAnchorTermsFromTexts,
+  extractSubstantiveMarkers,
   normalizeForStyle,
   parseDetector,
   runDetector,
@@ -25,6 +28,8 @@ import {
   type DetectorSpec,
   type StyleBaseline,
   type StyleMetricSample,
+  type SubstantiveDepthDiff,
+  type SubstantiveMarkers,
 } from '../domain/style-detectors';
 import { detectSkeletonFactLeaks } from '../domain/excerpt';
 import { activityStmt } from './activity';
@@ -2036,33 +2041,309 @@ export async function computeJournalStyleMetrics(db: D1Database, opts: { journal
 }
 
 // ---------------------------------------------------------------------------
+// 项目学术底座加载、局部改写学术锚点回挂与深度防坍缩静默校验
+// ---------------------------------------------------------------------------
+
+function collectPaperIdsBounded(v: unknown, out: Set<string>, key = '', depth = 0): void {
+  if (depth > 5 || out.size >= 30 || v == null) return;
+  if (Array.isArray(v)) {
+    for (const x of v) {
+      if (typeof x === 'string' && /paper_ids?$/.test(key)) out.add(x);
+      else collectPaperIdsBounded(x, out, key, depth + 1);
+    }
+  } else if (typeof v === 'object') {
+    for (const [k, x] of Object.entries(v as Record<string, unknown>)) {
+      collectPaperIdsBounded(x, out, k, depth + 1);
+    }
+  } else if (typeof v === 'string' && /paper_id$/.test(key)) {
+    out.add(v);
+  }
+}
+
+function collectStringsBounded(v: unknown, out: string[], depth = 0): void {
+  if (depth > 4 || out.length >= 60 || v == null) return;
+  if (typeof v === 'string') {
+    if (v.trim().length >= 3) out.push(v.trim());
+  } else if (Array.isArray(v)) {
+    for (const x of v) collectStringsBounded(x, out, depth + 1);
+  } else if (typeof v === 'object') {
+    for (const [k, x] of Object.entries(v as Record<string, unknown>)) {
+      if (k === 'style_check' || k === 'user_revision_confirmation') continue;
+      collectStringsBounded(x, out, depth + 1);
+    }
+  }
+}
+
+export interface ProjectAcademicAnchors {
+  section_plan: {
+    section_key: string;
+    heading: string;
+    section_type: SectionType | null;
+    purpose: string | null;
+    moves: string[];
+  } | null;
+  topic_card: {
+    title: unknown;
+    research_question: unknown;
+    puzzle: unknown;
+    causal_chain: unknown;
+  } | null;
+  argument: {
+    core_argument: unknown;
+    mechanism: unknown;
+    competing_explanations: unknown;
+    scope_conditions: unknown;
+  } | null;
+  cited_or_section_evidence: {
+    code: string;
+    kind: string;
+    exact_quote_verified: boolean;
+    claim_or_summary: string;
+    excerpt: string | null;
+    source_citation: string | null;
+    printed_page: string | null;
+    note: string | null;
+  }[];
+  linked_theory_models: {
+    paper_id: string;
+    paper_title: string;
+    label: string;
+    paradigm: string | null;
+    dependent_var: string | null;
+    mechanism_summary: string[];
+    scope_conditions: string | null;
+  }[];
+  concept_pool: string[];
+}
+
+async function fetchEffectiveProjectArtifactJson(db: D1Database, projectId: string, kind: string): Promise<Record<string, unknown> | null> {
+  const row = await db
+    .prepare(
+      `SELECT content_json FROM project_artifacts
+       WHERE project_id = ? AND kind = ? AND status NOT IN ('rejected', 'superseded')
+       ORDER BY CASE status WHEN 'approved' THEN 0 ELSE 1 END, version DESC LIMIT 1`,
+    )
+    .bind(projectId, kind)
+    .first<{ content_json: string }>();
+  return row ? parseJson<Record<string, unknown>>(row.content_json, {}) : null;
+}
+
+/** 加载写作项目的学术硬核底座（题卡谜题、论证框架、本节证据精确命题、关联理论模型与核心学理术语池）。 */
+export async function loadProjectAcademicAnchors(
+  db: D1Database,
+  projectId: string,
+  opts: { section_key?: string | null; text?: string | null } = {},
+): Promise<ProjectAcademicAnchors> {
+  const [topicJson, argJson, outlineJson] = await Promise.all([
+    fetchEffectiveProjectArtifactJson(db, projectId, 'topic_card'),
+    fetchEffectiveProjectArtifactJson(db, projectId, 'argument'),
+    fetchEffectiveProjectArtifactJson(db, projectId, 'outline'),
+  ]);
+
+  let sectionPlan: ProjectAcademicAnchors['section_plan'] = null;
+  if (opts.section_key && outlineJson && Array.isArray(outlineJson.sections)) {
+    const found = (outlineJson.sections as Record<string, unknown>[]).find((s) => s.section_key === opts.section_key);
+    if (found) {
+      const rawSt = typeof found.section_type === 'string' ? found.section_type : '';
+      sectionPlan = {
+        section_key: String(found.section_key),
+        heading: String(found.heading ?? ''),
+        section_type: (SECTION_TYPES as readonly string[]).includes(rawSt) ? (rawSt as SectionType) : null,
+        purpose: typeof found.purpose === 'string' ? found.purpose : null,
+        moves: Array.isArray(found.moves) ? found.moves.map(String) : [],
+      };
+    }
+  }
+
+  const citedCodes = new Set<string>();
+  if (opts.text) {
+    for (const m of opts.text.matchAll(/\[\[([^\]]+)\]\]/g)) {
+      for (const em of m[1]!.matchAll(/\bE\d+\b/g)) citedCodes.add(em[0]);
+    }
+  }
+
+  const { results: rawEv } = await db
+    .prepare(
+      `SELECT code, kind, section_key, paper_id, printed_page, exact_quote_verified, claim_or_summary, excerpt, source_citation, note
+       FROM evidence_items
+       WHERE project_id = ? AND status != 'needs_user'
+       ORDER BY id ASC LIMIT 80`,
+    )
+    .bind(projectId)
+    .all<{
+      code: string;
+      kind: string;
+      section_key: string | null;
+      paper_id: string | null;
+      printed_page: string | null;
+      exact_quote_verified: number;
+      claim_or_summary: string;
+      excerpt: string | null;
+      source_citation: string | null;
+      note: string | null;
+    }>();
+
+  const pickedEv = rawEv
+    .filter((e) => citedCodes.has(e.code) || (opts.section_key && (e.section_key === opts.section_key || e.section_key === null)) || !opts.section_key)
+    .sort((a, b) => (citedCodes.has(a.code) ? 0 : 1) - (citedCodes.has(b.code) ? 0 : 1))
+    .slice(0, 10);
+
+  const paperIds = new Set<string>();
+  if (topicJson) collectPaperIdsBounded(topicJson, paperIds);
+  if (argJson) collectPaperIdsBounded(argJson, paperIds);
+  for (const e of pickedEv) if (e.paper_id) paperIds.add(e.paper_id);
+
+  const theoryModels: ProjectAcademicAnchors['linked_theory_models'] = [];
+  if (paperIds.size > 0) {
+    const ids = [...paperIds].slice(0, 25);
+    const { results: tmRows } = await db
+      .prepare(
+        `SELECT tm.paper_id, p.title AS paper_title, tm.label, tt.name AS paradigm,
+                tm.dependent_var, tm.independent_vars, tm.mechanism_chain, tm.scope_conditions
+         FROM theory_models tm
+         JOIN papers p ON p.id = tm.paper_id
+         LEFT JOIN taxonomy_terms tt ON tt.id = tm.paradigm_term_id
+         WHERE tm.review_status != 'rejected' AND tm.paper_id IN (${ids.map(() => '?').join(',')})
+         LIMIT 6`,
+      )
+      .bind(...ids)
+      .all<{
+        paper_id: string;
+        paper_title: string;
+        label: string;
+        paradigm: string | null;
+        dependent_var: string | null;
+        independent_vars: string;
+        mechanism_chain: string;
+        scope_conditions: string | null;
+      }>();
+    for (const r of tmRows) {
+      const steps = parseJson<{ step?: string; description?: string }[]>(r.mechanism_chain, []);
+      theoryModels.push({
+        paper_id: r.paper_id,
+        paper_title: r.paper_title,
+        label: r.label,
+        paradigm: r.paradigm,
+        dependent_var: r.dependent_var,
+        mechanism_summary: steps.map((s) => `${s.step ?? ''}：${clip(s.description ?? '', 120)}`),
+        scope_conditions: r.scope_conditions,
+      });
+    }
+  }
+
+  const conceptSources: string[] = [];
+  if (topicJson) collectStringsBounded(topicJson, conceptSources);
+  if (argJson) collectStringsBounded(argJson, conceptSources);
+  if (sectionPlan?.purpose) conceptSources.push(sectionPlan.purpose);
+  for (const e of pickedEv) conceptSources.push(e.claim_or_summary);
+  for (const tm of theoryModels) {
+    conceptSources.push(tm.label);
+    if (tm.paradigm) conceptSources.push(tm.paradigm);
+    if (tm.dependent_var) conceptSources.push(tm.dependent_var);
+    conceptSources.push(...tm.mechanism_summary);
+  }
+
+  return {
+    section_plan: sectionPlan,
+    topic_card: topicJson
+      ? {
+          title: topicJson.title ?? null,
+          research_question: topicJson.research_question ?? null,
+          puzzle: topicJson.puzzle ?? null,
+          causal_chain: topicJson.causal_chain ?? null,
+        }
+      : null,
+    argument: argJson
+      ? {
+          core_argument: argJson.core_argument ?? null,
+          mechanism: argJson.mechanism ?? null,
+          competing_explanations: argJson.competing_explanations ?? null,
+          scope_conditions: argJson.scope_conditions ?? null,
+        }
+      : null,
+    cited_or_section_evidence: pickedEv.map((e) => ({
+      code: e.code,
+      kind: e.kind,
+      exact_quote_verified: Boolean(e.exact_quote_verified),
+      claim_or_summary: e.claim_or_summary,
+      excerpt: e.excerpt,
+      source_citation: e.source_citation,
+      printed_page: e.printed_page,
+      note: e.note,
+    })),
+    linked_theory_models: theoryModels,
+    concept_pool: extractAnchorTermsFromTexts(conceptSources),
+  };
+}
+
+/** 分节稿改写前后的实质学术深度守恒静默核查（不考核字数/篇幅，只核对证据、学理概念、文号限定与排他/边界命题）。 */
+export async function checkProjectDepthRetention(
+  db: D1Database,
+  projectId: string,
+  beforeMd: string,
+  afterMd: string,
+  opts: { section_key?: string | null } = {},
+): Promise<SubstantiveDepthDiff> {
+  const anchors = await loadProjectAcademicAnchors(db, projectId, { section_key: opts.section_key ?? null, text: beforeMd });
+  return diffSubstantiveDepth(beforeMd, afterMd, anchors.concept_pool);
+}
+
+// ---------------------------------------------------------------------------
 // 库内改写建议（suggest_rewrites）
 // ---------------------------------------------------------------------------
 
+const SILENT_NON_DEGRADATION_RULES = [
+  '1. 不压扁中介机制：保留 X → M → Y 的中间传导环节（如制度筛选、资源配置或权限衔接），严禁缩句为“X 对 Y 有影响”的浅白因果。',
+  '2. 不抹除排他与边界命题：原段中的竞争性解释排除句（如“不能仅由……解释”“并非……而是……”）与证据效力/条件限定句（如“尚不足以证明……”“取决于……”）必须保留核心命题张力。',
+  '3. 不泛化专业概念与一手事实颗粒度：保留库内理论概念与法案/许可的精确技术法律限定（如具体授权范围、文号、分析概念界定），严禁替换为日常上位泛词。',
+  '4. 不把厚重学术复句切碎成口水短句：消除连续排比清单与模板套话，但保留“带让步/条件/范围限定从句 + 专业概念主干 + 强因果谓语”的核心期刊学术书面语质感（参照 journal_paths 中的 reference_only_excerpt 语域密度）。',
+  '5. 静默强制执行：以上核对在内部完成后直接向 Jasmine 输出干净改写正文，严禁在对话中附“已保留概念清单”或自检汇报刷屏。',
+];
+
 export async function suggestRewrites(
   db: D1Database,
-  input: { text: string; journal?: string | null; journal_id?: string | null; section_type?: SectionType | null; language?: 'zh' | 'en' | null; project_id?: string | null },
+  input: {
+    text: string;
+    journal?: string | null;
+    journal_id?: string | null;
+    section_type?: SectionType | null;
+    section_key?: string | null;
+    language?: 'zh' | 'en' | null;
+    project_id?: string | null;
+    candidate_rewrite?: string | null;
+  },
 ) {
   const text = input.text.trim();
   if (countChars(text) < 10) throw new DomainValidationError('invalid_content', '请提供至少一句完整的待改文字。');
   let journalId = input.journal_id ?? null;
   if (!journalId && input.journal) journalId = (await resolveJournalId(db, input.journal, null)).id;
-  if (!journalId && input.project_id) {
-    const p = await db.prepare('SELECT target_journal_ids FROM writing_projects WHERE id = ?').bind(input.project_id).first<{ target_journal_ids: string }>();
-    journalId = parseJson<string[]>(p?.target_journal_ids, [])[0] ?? null;
+
+  let projectAnchors: ProjectAcademicAnchors | null = null;
+  if (input.project_id) {
+    const p = await db.prepare('SELECT id, target_journal_ids FROM writing_projects WHERE id = ?').bind(input.project_id).first<{ id: string; target_journal_ids: string }>();
+    if (!p) throw new DomainValidationError('not_found', `写作项目 ${input.project_id} 不存在。`);
+    if (!journalId) journalId = parseJson<string[]>(p.target_journal_ids, [])[0] ?? null;
+    projectAnchors = await loadProjectAcademicAnchors(db, p.id, { section_key: input.section_key ?? null, text });
   }
-  const ctx: StyleContext = { journal_id: journalId, section_type: input.section_type ?? null, language: input.language ?? 'zh', project_id: input.project_id ?? null };
+
+  const resolvedSectionType: SectionType | null = input.section_type ?? projectAnchors?.section_plan?.section_type ?? null;
+  const ctx: StyleContext = {
+    journal_id: journalId,
+    section_type: resolvedSectionType,
+    language: input.language ?? 'zh',
+    project_id: input.project_id ?? null,
+  };
   const evaluation = await evaluateDraftStyle(db, { md: text, ctx });
   const applicable = await resolveApplicableRules(db, ctx);
 
-  // 目标期刊同章节的推进路径（优先已认可、无张力、偏好分高的卡片）
+  // 目标期刊同章节的推进路径（优先已认可、无张力、偏好分高的卡片，附原刊语域原句供对齐学术书面语厚度）
   const where = ["sc.review_status != 'rejected'"];
   const binds: unknown[] = [];
   if (journalId) (where.push('sc.journal_id = ?'), binds.push(journalId));
   if (ctx.section_type) (where.push('sc.section_type = ?'), binds.push(ctx.section_type));
   const { results: cards } = await db
     .prepare(
-      `SELECT sc.id, sc.abstract_skeleton, sc.connectors, sc.usage_notes, sc.excerpt_pdf_page, sc.review_status, t.name AS move_name,
+      `SELECT sc.id, sc.abstract_skeleton, sc.original_excerpt, sc.connectors, sc.usage_notes, sc.excerpt_pdf_page, sc.review_status, t.name AS move_name,
               p.title AS paper_title, p.pub_year, pg.printed_page, j.name_zh AS journal
        FROM style_cards sc JOIN papers p ON p.id = sc.paper_id LEFT JOIN journals j ON j.id = sc.journal_id
        LEFT JOIN taxonomy_terms t ON t.id = sc.move_term_id
@@ -2074,6 +2355,7 @@ export async function suggestRewrites(
     .all<{
       id: string;
       abstract_skeleton: string;
+      original_excerpt: string;
       connectors: string;
       usage_notes: string | null;
       excerpt_pdf_page: number;
@@ -2100,8 +2382,16 @@ export async function suggestRewrites(
     rhetorical_move: string | null;
     path: string;
     connectors: string[];
+    usage_notes: string | null;
     source: string;
     tension: string[];
+    reference_only_excerpt: {
+      do_not_copy: true;
+      register_note: string;
+      text: string;
+      source_paper: string;
+      printed_page: string | null;
+    };
   }[] = [];
   for (const { c, a } of scored) {
     const mv = c.move_name ?? c.id;
@@ -2112,11 +2402,37 @@ export async function suggestRewrites(
       rhetorical_move: c.move_name,
       path: c.abstract_skeleton,
       connectors: parseJson<string[]>(c.connectors, []),
+      usage_notes: c.usage_notes,
       source: `${c.journal ? `《${c.journal}》` : ''}${c.paper_title}${c.pub_year ? `（${c.pub_year}）` : ''}，${c.printed_page ? `第${c.printed_page}页` : `PDF 第${c.excerpt_pdf_page}页`}`,
       tension: a.tension.map((t) => t.guidance),
+      reference_only_excerpt: {
+        do_not_copy: true,
+        register_note: '专供对齐目标期刊学术书面语的概念密度与单主干复句力度，严禁照搬其中具体事实或连续超过10字的原句。',
+        text: c.original_excerpt,
+        source_paper: c.paper_title,
+        printed_page: c.printed_page,
+      },
     });
     if (paths.length >= 3) break;
   }
+
+  const conceptPool = projectAnchors?.concept_pool ?? [];
+  const sourcePassageLocks: SubstantiveMarkers = extractSubstantiveMarkers(text, conceptPool);
+  let candidateCheck: {
+    style_warnings: string[];
+    style_hints: string[];
+    depth_retention: SubstantiveDepthDiff;
+  } | null = null;
+  if (input.candidate_rewrite?.trim()) {
+    const candEval = await evaluateDraftStyle(db, { md: input.candidate_rewrite, ctx });
+    const depth = diffSubstantiveDepth(text, input.candidate_rewrite, conceptPool);
+    candidateCheck = {
+      style_warnings: candEval.warnings,
+      style_hints: candEval.hints,
+      depth_retention: depth,
+    };
+  }
+
   const pack = await resolveStylePack(db, ctx, { max_rules: 8, max_exemplars: 3 });
   return {
     diagnosis: {
@@ -2125,11 +2441,25 @@ export async function suggestRewrites(
       metrics: evaluation.metrics,
       baseline: evaluation.baseline_summary,
     },
+    academic_anchors: {
+      source_passage_locks: sourcePassageLocks,
+      project_anchors: projectAnchors
+        ? {
+            section_plan: projectAnchors.section_plan,
+            topic_card: projectAnchors.topic_card,
+            argument: projectAnchors.argument,
+            cited_or_section_evidence: projectAnchors.cited_or_section_evidence,
+            linked_theory_models: projectAnchors.linked_theory_models,
+          }
+        : null,
+      non_degradation_rules: SILENT_NON_DEGRADATION_RULES,
+    },
+    ...(candidateCheck ? { candidate_check: candidateCheck } : {}),
     journal_paths: paths,
     your_exemplars: pack.exemplars,
     applicable_rules: pack.rules,
     instruction:
-      '按诊断逐条改写：每版改写稿注明借鉴了哪条推进路径（卡片编号）与哪组正反例；只学推进骨架，不照抄卡片原句与史实；给出 1–2 版供 Jasmine 选择。若她对某条诊断不认同，请调用 get_style_conflict_cases 把库内同类写法与上下文给她看，再用 record_style_adjudication 记录她的裁决。',
+      '静默执行「先锁核、后换骨」：内部对照 academic_anchors 保留原段全部核心学理概念、精确技术/法律限定、中介传导环节及排他/证据边界命题，参照 journal_paths 的句法骨架与 reference_only_excerpt 学术语域密度重组复句（严禁照搬卡片事实或把学术复句削成浅白口水短句）；在对话中直接输出干净改写正文，不要向 Jasmine 贴自检核对清单。若她不认同某条文风诊断，调用 get_style_conflict_cases 展示库内原文上下文并记录裁决。',
   };
 }
 

@@ -111,9 +111,9 @@ async function seed(db: D1Database) {
 }
 
 describe('P5 残余加固：v0.9.2', () => {
-  it('SERVER_VERSION 升至 0.9.2，且 63 个 MCP 工具名与 record_user_revision 参数保持兼容', () => {
+  it('SERVER_VERSION >= 0.9.2，且 63 个 MCP 工具名与 record_user_revision 参数保持兼容', () => {
     const src = readFileSync(join(ROOT, 'src/mcp/server.ts'), 'utf8');
-    expect(src).toContain("export const SERVER_VERSION = '0.9.2'");
+    expect(src).toMatch(/export const SERVER_VERSION = '0\.9\.[2-9]'/);
     expect(src).toContain("user_confirmation: z.string().trim().max(2000).optional()");
     expect(src).toContain('confirmation_source: \'client_relayed\'');
     const names = [...src.matchAll(/server\.registerTool\(\s*'([^']+)'/g)].map((m) => m[1]);

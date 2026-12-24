@@ -759,3 +759,221 @@ export function diffSentences(before: string, after: string, limit = 6): Sentenc
     .sort((x, y) => x.similarity - y.similarity)
     .slice(0, limit);
 }
+
+// ---------------------------------------------------------------------------
+// 实质学术深度锚点提取与改写防坍缩比对（不考核字数/篇幅涨跌，只核对学理要素守恒）
+// ---------------------------------------------------------------------------
+
+const CONCEPT_STOPWORDS = new Set([
+  '本文',
+  '本研究',
+  '研究',
+  '问题',
+  '分析',
+  '政策',
+  '国家',
+  '政府',
+  '美国',
+  '中国',
+  '世界',
+  '国际',
+  '影响',
+  '作用',
+  '发展',
+  '情况',
+  '方面',
+  '过程',
+  '基础',
+  '主要',
+  '相关',
+  '既有',
+  '现有',
+  '已有',
+  '不同',
+  '重要',
+  '核心',
+  '具体',
+  '关键',
+  '进一步',
+  '一定',
+  '可能',
+  '探讨',
+  '考察',
+  '讨论',
+  '提出',
+  '指出',
+  '认为',
+  '表明',
+  '显示',
+  '揭示',
+]);
+
+const RULING_OUT_PATTERNS: RegExp[] = [
+  /(?:不能|难以|无法|不足以|不可)(?:仅|单|简单|单纯|只)?(?:由|归因于|归结为|用|靠|以|凭)[^。；！？\n]{2,48}(?:加以)?(?:解释|说明|概括|理解)?/g,
+  /并非(?:单纯|简单|仅|只是)?[^。；！？\n]{2,48}而是[^。；！？\n]{2,48}/g,
+  /(?:避免|切忌|不能)以[^。；！？\n]{2,36}(?:概括|替代|等同于)[^。；！？\n]{2,36}/g,
+  /(?:不等于|不同于|区别于|而非(?:仅|单纯)?)[^。；！？，\n]{2,30}/g,
+];
+
+const BOUNDARY_PATTERNS: RegExp[] = [
+  /(?:尚不足以|不能据此|并不意味着|不代表|不能替代|不足以证明|不能直接推出)[^。；！？\n]{2,48}/g,
+  /(?:在何种条件下|唯有在|只有在|取决于|受制于)[^。；！？\n]{2,48}/g,
+];
+
+const DESIGNATOR_RE =
+  /(?:\b\d+\s*(?:U\.S\.C\.|C\.F\.R\.)\s*§?\s*\d[\w.-]{0,16}\b|\bPub\.\s*L\.\s*\d[\w.-]{1,16}\b|\b(?:DA|EO|FCC|GAO|NDAA|NSS|FY|OMB|NSPD|SPD|UN|A|S|H\.R\.)[-/\s]?\d[\w./-]{1,18}\b)/g;
+
+/**
+ * 从项目题卡、论证框架与关联理论模型的结构化文本中提炼候选核心学理术语池（3–12 字），
+ * 供改写前后对比“原稿已展开的本项目核心概念是否被缩句抹平”。
+ */
+export function extractAnchorTermsFromTexts(sources: (string | null | undefined)[]): string[] {
+  const candidates = new Set<string>();
+  for (const raw of sources) {
+    if (!raw) continue;
+    for (const qm of raw.matchAll(/[“「]([^”」\n]{2,14})[”」]/g)) {
+      const term = qm[1]!.trim();
+      if (!/[，。；：？！]/.test(term) && !CONCEPT_STOPWORDS.has(term)) candidates.add(term);
+    }
+    const cleaned = raw
+      .replace(/^[A-Za-z0-9一二三四五六七八九十]+[：:.、\s]+/gm, ' ')
+      .replace(/【[^】]{1,20}】/g, ' ');
+    const chunks = cleaned.split(
+      /[，。；：？！、（）()【】[\]“”‘’《》\s/／|—\-→+]+|以及|及其|或者|如何|为何|是否|关于|围绕|针对|通过|依托|基于|结合|对于|置于|纳入|作为|从而|进而|推动|塑造|影响|决定|导致|(?<=[\u4e00-\u9fff]{2})(?:与|和|及)(?=[\u4e00-\u9fff]{2})/,
+    );
+    for (const c of chunks) {
+      const t = c
+        .replace(/^(?:的|了|着|与|和|及|在|对|从|向|把|将|被|揭示|强调|关注|聚焦|围绕|涉及)+/, '')
+        .replace(/(?:的(?:变化|变迁|演进|调整|差异|联系|关系|逻辑|过程|问题|影响|作用)|等|了|着|的)+$/, '')
+        .trim();
+      if (/^[\u4e00-\u9fff]{4,10}$/.test(t) && !CONCEPT_STOPWORDS.has(t)) {
+        candidates.add(t);
+      }
+    }
+  }
+  const list = [...candidates].sort((a, b) => b.length - a.length);
+  return list.slice(0, 80);
+}
+
+export interface SubstantiveMarkers {
+  evidence_codes: string[];
+  matched_concepts: string[];
+  quoted_concepts: string[];
+  designators: string[];
+  ruling_out_clauses: string[];
+  boundary_clauses: string[];
+}
+
+function collectPatternMatches(text: string, patterns: RegExp[]): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const re of patterns) {
+    const local = new RegExp(re.source, re.flags);
+    for (const m of text.matchAll(local)) {
+      const s = m[0].trim();
+      if (s.length < 4 || seen.has(s)) continue;
+      seen.add(s);
+      out.push(s);
+    }
+  }
+  return out;
+}
+
+/** 提取一段学术正文中的实质学术锚点（引证编号、核心概念、法案/文号、排他解释与条件边界）。 */
+export function extractSubstantiveMarkers(md: string, projectConceptPool: string[] = []): SubstantiveMarkers {
+  const evidenceSet = new Set<string>();
+  for (const m of md.matchAll(/\[\[([^\]]+)\]\]/g)) {
+    for (const em of m[1]!.matchAll(/\bE\d+\b/g)) evidenceSet.add(em[0]);
+  }
+  if (evidenceSet.size === 0) {
+    for (const fm of md.matchAll(/\[\^(\d+)\]/g)) evidenceSet.add(`^${fm[1]}`);
+  }
+
+  const plain = normalizeForStyle(md);
+  const quotedSet = new Set<string>();
+  for (const qm of plain.matchAll(/“([^”\n]{2,14})”/g)) {
+    const q = qm[1]!.trim();
+    if (!/[，。；：？！]/.test(q) && !CONCEPT_STOPWORDS.has(q)) quotedSet.add(q);
+  }
+
+  const matched: string[] = [];
+  for (const term of projectConceptPool) {
+    if (term.length < 3) continue;
+    if (plain.includes(term) && !matched.some((longer) => longer.includes(term))) {
+      matched.push(term);
+    }
+  }
+
+  const designators = [...new Set([...md.matchAll(DESIGNATOR_RE)].map((m) => m[0].replace(/\s+/g, ' ').trim()))];
+  return {
+    evidence_codes: [...evidenceSet],
+    matched_concepts: matched.slice(0, 20),
+    quoted_concepts: [...quotedSet].slice(0, 12),
+    designators: designators.slice(0, 12),
+    ruling_out_clauses: collectPatternMatches(plain, RULING_OUT_PATTERNS).slice(0, 8),
+    boundary_clauses: collectPatternMatches(plain, BOUNDARY_PATTERNS).slice(0, 8),
+  };
+}
+
+export interface SubstantiveDepthDiff {
+  preserved: boolean;
+  dropped_evidence_codes: string[];
+  dropped_concepts: string[];
+  dropped_designators: string[];
+  dropped_ruling_out: string[];
+  dropped_boundaries: string[];
+  /** 仅返回给 AI 做内部静默自查，不在前台打扰用户，也不计入阻断或篇幅考核 */
+  silent_advisories: string[];
+}
+
+/**
+ * 对比改写前后的实质学术深度守恒（零字数/句长考核）：
+ * 只检查原稿已落纸的证据挂接、项目核心学理概念、精确文号限定、排他张力与边界命题是否被缩句抹掉。
+ */
+export function diffSubstantiveDepth(beforeMd: string, afterMd: string, projectConceptPool: string[] = []): SubstantiveDepthDiff {
+  const before = extractSubstantiveMarkers(beforeMd, projectConceptPool);
+  const after = extractSubstantiveMarkers(afterMd, projectConceptPool);
+  const afterPlain = normalizeForStyle(afterMd);
+
+  const afterEv = new Set(after.evidence_codes);
+  const droppedEv = before.evidence_codes.filter((c) => !afterEv.has(c));
+
+  const conceptCandidates = [...new Set([...before.matched_concepts, ...before.quoted_concepts])];
+  const droppedConcepts = conceptCandidates.filter((term) => !afterPlain.includes(term)).slice(0, 8);
+
+  const droppedDesignators = before.designators.filter((d) => !afterMd.includes(d) && !afterPlain.includes(d.replace(/\s+/g, ''))).slice(0, 6);
+
+  const droppedRulingOut = before.ruling_out_clauses.length > 0 && after.ruling_out_clauses.length === 0 ? before.ruling_out_clauses.slice(0, 3) : [];
+  const droppedBoundaries = before.boundary_clauses.length > 0 && after.boundary_clauses.length === 0 ? before.boundary_clauses.slice(0, 3) : [];
+
+  const silent_advisories: string[] = [];
+  if (droppedEv.length > 0) {
+    silent_advisories.push(`改写后漏掉了原稿已挂接的引证标记：${droppedEv.join('、')}。`);
+  }
+  if (droppedConcepts.length > 0) {
+    silent_advisories.push(`原稿中的核心概念/特定界定词在新稿中消失（疑似被白话上位词泛化）：${droppedConcepts.map((c) => `「${c}」`).join('、')}。`);
+  }
+  if (droppedDesignators.length > 0) {
+    silent_advisories.push(`原稿中的精确法案/文号标识在新稿中丢失：${droppedDesignators.join('、')}。`);
+  }
+  if (droppedRulingOut.length > 0) {
+    silent_advisories.push(
+      `原稿中的排他性理论张力/概念区分命题在新稿中被整层抹平（原句含：${droppedRulingOut.map((s) => `「${s.slice(0, 36)}」`).join('；')}）。`,
+    );
+  }
+  if (droppedBoundaries.length > 0) {
+    silent_advisories.push(
+      `原稿中的条件性传导/证据效力边界限定在新稿中全部消失（原句含：${droppedBoundaries.map((s) => `「${s.slice(0, 36)}」`).join('；')}）。`,
+    );
+  }
+
+  return {
+    preserved: silent_advisories.length === 0,
+    dropped_evidence_codes: droppedEv,
+    dropped_concepts: droppedConcepts,
+    dropped_designators: droppedDesignators,
+    dropped_ruling_out: droppedRulingOut,
+    dropped_boundaries: droppedBoundaries,
+    silent_advisories,
+  };
+}

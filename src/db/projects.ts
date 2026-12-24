@@ -24,7 +24,14 @@ import { activityStmt } from './activity';
 import { getJournal, getJournalProfileBundle } from './journals';
 import { lintManuscript } from './manuscript';
 import { listCitationPatterns, listTrustedSources, summarizeProjectExternalScan } from './sources';
-import { evaluateDraftStyle, markRulesTriggered, mineRevisionPairs, onSectionDraftReviewed } from './style-memory';
+import {
+  checkProjectDepthRetention,
+  evaluateDraftStyle,
+  markRulesTriggered,
+  mineRevisionPairs,
+  onSectionDraftReviewed,
+} from './style-memory';
+import type { SubstantiveDepthDiff } from '../domain/style-detectors';
 import { DomainValidationError } from './theory';
 
 // ---------------------------------------------------------------------------
@@ -831,6 +838,25 @@ export async function saveProjectArtifact(db: D1Database, input: SaveArtifactInp
     if (input.kind === 'landscape') {
       await assertLandscapeExternalScan(db, project.id, input);
     }
+    let depthRetention: SubstantiveDepthDiff | null = null;
+    if (input.kind === 'section_draft') {
+      const priorVer =
+        cur.version > 1
+          ? await db
+              .prepare(
+                `SELECT content_md FROM project_artifacts
+                 WHERE project_id = ? AND kind = 'section_draft' AND coalesce(section_key, '') = ? AND version < ? AND status != 'rejected'
+                 ORDER BY version DESC LIMIT 1`,
+              )
+              .bind(project.id, sectionKey ?? '', cur.version)
+              .first<{ content_md: string }>()
+          : null;
+      const baselineMd = priorVer?.content_md ?? cur.content_md;
+      depthRetention = await checkProjectDepthRetention(db, project.id, baselineMd, input.content_md, { section_key: sectionKey });
+      if (content.style_check && typeof content.style_check === 'object') {
+        (content.style_check as Record<string, unknown>).depth_retention = depthRetention;
+      }
+    }
     await db.batch([
       db
         .prepare(
@@ -845,7 +871,7 @@ export async function saveProjectArtifact(db: D1Database, input: SaveArtifactInp
         summary: `${project.title}｜${ARTIFACT_KIND_LABELS[input.kind]}${sectionKey ? `(${sectionKey})` : ''} v${cur.version}（原地修订草稿）`,
       }),
     ]);
-    return { artifact: (await getArtifact(db, cur.id))!, gate_skipped: false, created: false };
+    return { artifact: (await getArtifact(db, cur.id))!, gate_skipped: false, created: false, depth_retention: depthRetention };
   }
 
   // 门禁
@@ -880,6 +906,26 @@ export async function saveProjectArtifact(db: D1Database, input: SaveArtifactInp
   const targetStage = ARTIFACT_STAGE[input.kind];
   const newStage = stageIdx(targetStage) > stageIdx(project.current_stage) ? targetStage : project.current_stage;
   const gateSkipped = !gate.open && Boolean(skip);
+
+  let depthRetention: SubstantiveDepthDiff | null = null;
+  if (input.kind === 'section_draft' && version > 1) {
+    const prevBase = input.base_artifact_id
+      ? await getArtifact(db, input.base_artifact_id)
+      : await db
+          .prepare(
+            `SELECT content_md FROM project_artifacts
+             WHERE project_id = ? AND kind = 'section_draft' AND coalesce(section_key, '') = ? AND status != 'rejected'
+             ORDER BY version DESC LIMIT 1`,
+          )
+          .bind(project.id, sectionKey ?? '')
+          .first<{ content_md: string }>();
+    if (prevBase?.content_md) {
+      depthRetention = await checkProjectDepthRetention(db, project.id, prevBase.content_md, input.content_md, { section_key: sectionKey });
+      if (content.style_check && typeof content.style_check === 'object') {
+        (content.style_check as Record<string, unknown>).depth_retention = depthRetention;
+      }
+    }
+  }
 
   const stmts: D1PreparedStatement[] = [];
   if (status === 'approved' && currentApproved) {
@@ -950,7 +996,13 @@ export async function saveProjectArtifact(db: D1Database, input: SaveArtifactInp
       await onSectionDraftReviewed(db, { id, project_id: project.id, content_json: content }, 'approve');
     }
   }
-  return { artifact: (await getArtifact(db, id))!, gate_skipped: gateSkipped, created: true, style_learning: styleLearning };
+  return {
+    artifact: (await getArtifact(db, id))!,
+    gate_skipped: gateSkipped,
+    created: true,
+    style_learning: styleLearning,
+    depth_retention: depthRetention,
+  };
 }
 
 export interface UserRevisionInput {

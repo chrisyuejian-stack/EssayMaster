@@ -168,7 +168,7 @@ import {
 import type { PaperStatus } from '../shared/constants';
 import { GUIDE_STAGES, GUIDES } from './guides';
 
-export const SERVER_VERSION = '0.9.2';
+export const SERVER_VERSION = '0.9.3';
 
 const INSTRUCTIONS = `EssayMaster：管理员兼研究者 Jasmine 的国际关系（中文 CSSCI / 英文 SSCI）论文资料库、深度解构与协同写作引擎。
 【自然语言指令路由】用户（Jasmine）只用简短日常自然语言下达指令（如“开始精读新上传的论文”“精读《某刊》一次10篇”“归纳《世界经济与政治》风格档案”“帮我按《外交评论》风格写一段文献综述”），无需用户输入工具名或流程细节。你必须自动识别意图，并在进入任一环节前主动调用 get_reading_guide(stage) 拉取内部质量标准严格执行：
@@ -184,7 +184,7 @@ const INSTRUCTIONS = `EssayMaster：管理员兼研究者 Jasmine 的国际关�
 - 论文产线 S5–S6（“准备证据台账 / 看看缺什么材料”“这节我补一份材料”“开始写第一节 / 写《……》这一节”）→ 必先调 get_reading_guide("project_drafting")；对照三级权威信源白名单（严禁引用 blocked 黑名单域名与带 ?utm_source=chatgpt 等追踪尾缀的链接），用 verify_citation + add_evidence 建立证据台账（库内缺口或付费墙待补材料以 status="needs_user" 登记请 Jasmine 补充，她补材料后用 add_evidence / update_evidence 入账），再逐节调 get_section_brief(section_key)（内置主投期刊引源偏好指导）起草 → save_project_artifact(kind="section_draft", section_key=...) → 展示给 Jasmine 审读；
 - 论文产线 S7–S8（“统稿检查一下 / 模拟审稿”“把摘要和关键词补上”“导出成稿 / 出 Word”）→ 必先调 get_reading_guide("project_review")；先调 lint_manuscript 做全稿体检（自动拦截黑名单信源、AI 追踪链接与过度依赖三级媒体等问题）并修复任何硬性阻断 blocker，配合 update_project_metadata 补齐中英文标题/摘要/关键词/作者/基金注，再以主投期刊匿名外审视角生成 save_project_artifact(kind="review_report") 向 Jasmine 汇报；经她明确确认后调 assemble_manuscript 拼装全文并生成 Markdown (.md) 与带原生页下注的 Word (.docx) 成稿快照供后台下载。严格门禁：产线每阶段及每一节均须经 Jasmine 明确认可（review_project_artifact，附她原话）才能推进；
 - “继续写那篇……” → list_writing_projects 定位 → get_project_state，按 next_step 接续；Jasmine 粘贴 CNKI 导出题录 → import_external_radar（只作雷达，不入正式文库）；
-- 行文记忆（“这段 AI 味太重”“引言不该这么写”“看看 / 整理我的文风规则”）→ 必先调 get_reading_guide("style_memory")：她的行文意见先 add_note(author="user", style_feedback=true) 存原话，再 propose_style_rule 提炼为“情境 + 用法 + 例外”的规则（服务器自动核验库内写法）；她的要求与文法卡或语料统计冲突时，必须 get_style_conflict_cases 把库内原句连同上下文、篇名与页码摆给她，由她裁决后 record_style_adjudication 记录原话（多次“任何情况都不能写”只提高抑制分，绝不硬性阻断）；润色改写用 suggest_rewrites；她亲手改的稿子用 record_user_revision 登记；
+- 行文记忆（“这段 AI 味太重”“引言不该这么写”“看看 / 整理我的文风规则”）→ 必先调 get_reading_guide("style_memory")：她的行文意见先 add_note(author="user", style_feedback=true) 存原话，再 propose_style_rule 提炼为“情境 + 用法 + 例外”的规则（服务器自动核验库内写法）；她的要求与文法卡或语料统计冲突时，必须 get_style_conflict_cases 把库内原句连同上下文、篇名与页码摆给她，由她裁决后 record_style_adjudication 记录原话（多次“任何情况都不能写”只提高抑制分，绝不硬性阻断）；润色改写用 suggest_rewrites（项目内改写务必传 project_id 与 section_key 自动回挂学术锚点与原刊语域密度，静默守住中介机制、排他/边界命题、概念法律颗粒度与厚重学术复句，严禁向 Jasmine 贴保深自检表）；她亲手改的稿子用 record_user_revision 登记；
 - 随时用 add_note(author="user") 原话记录 Jasmine 的学术判断与偏好（项目相关的传 project_id）；所有写入均填真实 client、model 与 session_id；未经授权绝不覆盖 approved 内容；收工时调用 end_session。`;
 
 interface Ctx {
@@ -1486,6 +1486,10 @@ export function buildServer(ctx: Ctx): McpServer {
         );
         const w = res.artifact.warnings;
         const secLabel = res.artifact.section_key ? `（${res.artifact.section_key}）` : '';
+        const depthLost = Boolean(res.depth_retention && !res.depth_retention.preserved);
+        const silentDepthNote = depthLost
+          ? `【内部静默保深修正指令：检测到本版改写较上一版丢失了部分实质学术锚点（${res.depth_retention!.silent_advisories.join('；')}）。请先对照项目论证底座与证据台账原地修订（传 artifact_id）补回被压扁的中介概念、排他命题或证据边界，再向 Jasmine 展示干净正文；严禁在对话中输出保深自检清单烦扰她。】`
+          : '';
         return ok(
           {
             artifact_id: res.artifact.id,
@@ -1497,8 +1501,9 @@ export function buildServer(ctx: Ctx): McpServer {
             evidence_codes_used: res.artifact.content_json.evidence_codes_used ?? undefined,
             gate_skipped: res.gate_skipped,
             warnings: w,
+            ...(depthLost ? { depth_retention: res.depth_retention } : {}),
           },
-          `${res.created ? '已保存' : '已修订'}「${ARTIFACT_KIND_LABELS[a.kind]}${secLabel}」v${res.artifact.version}（${res.artifact.status === 'approved' ? '已认可' : '草稿'}）。${w.length ? '存在质量/反照抄警告，请先原地修订消除或向 Jasmine 如实说明。' : ''}请向 Jasmine 展示，经她明确确认后再调用 review_project_artifact。`,
+          `${res.created ? '已保存' : '已修订'}「${ARTIFACT_KIND_LABELS[a.kind]}${secLabel}」v${res.artifact.version}（${res.artifact.status === 'approved' ? '已认可' : '草稿'}）。${w.length ? '存在质量/反照抄警告，请先原地修订消除或向 Jasmine 如实说明。' : ''}${silentDepthNote}请向 Jasmine 展示，经她明确确认后再调用 review_project_artifact。`,
         );
       }),
   );
@@ -2238,19 +2243,43 @@ export function buildServer(ctx: Ctx): McpServer {
   server.registerTool(
     'suggest_rewrites',
     {
-      title: '库内文法改写建议',
+      title: '库内文法改写建议（带学术锚点防降维）',
       description:
-        'Jasmine 圈出不满意的句段（“这段 AI 味太重”）或 AI 自检时调用：返回病因诊断（命中的行文规则、与目标期刊同章节基线的偏离）、目标期刊 2–3 条推进路径（卡片骨架 + 出处页码）、她历史认可的改写正反例。据此给出 1–2 版改写并注明借鉴来源；她不认同某条诊断时，取冲突样本给她看并记录裁决。',
+        'Jasmine 圈出不满意的句段（“这段 AI 味太重”）或 AI 自检改稿时调用：返回病因诊断（命中的行文规则、与目标期刊同章节基线的偏离）、原段与项目的实质学术锚点（传入 project_id 与 section_key 时自动回挂题卡谜题、论证框架机制/竞争性解释、本节 [[E..]] 证据命题与关联理论模型）、目标期刊 2–3 条推进路径（卡片骨架 + 原刊语域密度原句 reference_only_excerpt）及她历史认可的改写正反例；传入 candidate_rewrite 时同步静默核查文风与实质学术深度守恒。改写后直接输出干净学术正文，严禁向 Jasmine 贴保深自检清单。',
       inputSchema: {
         text: z.string().trim().min(10).max(6000),
         journal: z.string().trim().max(200).optional(),
         section_type: z.enum(SECTION_TYPES).optional(),
+        section_key: z
+          .string()
+          .trim()
+          .regex(/^[a-z0-9_-]{1,40}$/)
+          .optional()
+          .describe('写作项目的大纲章节键（如 s1_intro）；与 project_id 搭配自动推断章节类型并回挂本节证据与学术规划'),
         language: z.enum(['zh', 'en']).optional(),
         project_id: z.string().trim().max(64).optional(),
+        candidate_rewrite: z
+          .string()
+          .trim()
+          .min(10)
+          .max(6000)
+          .optional()
+          .describe('可选传入你拟提交的改写草稿，静默自检是否消除了文风病灶且未丢失实质学术概念/排他命题/证据边界'),
       },
       annotations: { readOnlyHint: true },
     },
-    async (a) => domainGuard(async () => ok(await suggestRewrites(db, { ...a, journal: a.journal ?? null }))),
+    async (a) =>
+      domainGuard(async () =>
+        ok(
+          await suggestRewrites(db, {
+            ...a,
+            journal: a.journal ?? null,
+            section_key: a.section_key ?? null,
+            project_id: a.project_id ?? null,
+            candidate_rewrite: a.candidate_rewrite ?? null,
+          }),
+        ),
+      ),
   );
 
   server.registerTool(
@@ -2841,16 +2870,18 @@ ${GUIDES.writing}`,
   server.registerPrompt(
     'de-ai-polisher',
     {
-      title: '目标期刊对齐与去 AI 味深度润色',
-      description: '调取目标期刊风格档案与去事实化句法卡，在不改动作者原创观点与史实的前提下消除翻译腔与总分总 AI 套话。',
+      title: '目标期刊对齐与去 AI 味深度润色（换句法不降维）',
+      description: '调取目标期刊风格档案、行文记忆与项目学术锚点，在静默守住中介机制、排他命题与概念颗粒度的前提下消除翻译腔与 AI 套话。',
       argsSchema: {
         draft_text: z.string().describe('待润色的论文段落初稿'),
-        target_journal: z.string().describe('目标对齐期刊（如“世界经济与政治”“国际政治科学”“外交评论”）'),
+        target_journal: z.string().describe('目标对齐期刊（如“世界经济与政治”“国际政治科学”“外交评论”“现代国际关系”）'),
         section_type: z.string().optional().describe('所属模块，如 introduction / literature_review / theory_framework / case_tracing / conclusion'),
+        project_id: z.string().optional().describe('可选写作项目 ID；传入时自动回挂题卡谜题、论证框架与证据命题防学术降维'),
+        section_key: z.string().optional().describe('可选项目大纲章节键（如 s1_intro），与 project_id 搭配回挂本节证据'),
       },
     },
-    async ({ draft_text, target_journal, section_type }) => ({
-      description: `对齐《${target_journal}》语域并消除 AI 套话与翻译腔`,
+    async ({ draft_text, target_journal, section_type, project_id, section_key }) => ({
+      description: `对齐《${target_journal}》语域并消除 AI 套话与翻译腔（静默保深）`,
       messages: [
         {
           role: 'user',
@@ -2858,10 +2889,14 @@ ${GUIDES.writing}`,
             type: 'text',
             text: `请将下方初稿对齐《${target_journal}》的学术书面语语域进行深度润色${section_type ? `（所属模块：${section_type}）` : ''}：
 
-1. 先调用 \`get_journal_profile(journal="${target_journal}")\` 与 \`fetch_style_cards(journal="${target_journal}"${section_type ? `, section_type="${section_type}"` : ''})\`；
-2. **保留我初稿中的全部核心论点、概念与经验事实**，严禁掺入句法卡原句中的他人事实；
-3. 彻底剔除生硬的“首先/其次/最后”“值得注意的是”“总而言之”及西式长定语翻译腔，改用目标期刊凝练、克制、因果咬合的学术推进句式；若初稿引用了库内文献，调用 \`verify_citation(target_journal="${target_journal}")\` 核对页码与注释体例；
-4. 给出润色后文本，并用 2–3 条简短说明点出关键句法调整理由。
+1. 先调用 \`get_journal_profile(journal="${target_journal}")\` 与 \`suggest_rewrites(text=待润色初稿, journal="${target_journal}"${section_type ? `, section_type="${section_type}"` : ''}${project_id ? `, project_id="${project_id}"` : ''}${section_key ? `, section_key="${section_key}"` : ''})\`；
+2. **静默执行“换句法不降维”四条红线**（严禁掺入句法卡原句中的他人事实，严禁向我输出自检核对表格）：
+   - 不压扁中介机制：保留 \`X → M → Y\` 的中间传导环节，不缩成“X 影响 Y”的浅白判断；
+   - 不抹除排他与边界命题：保留原段竞争性解释排除句（如“不能仅由……解释”）与证据/条件边界限定（如“尚不足以证明……”“取决于……”）；
+   - 不泛化专业概念与一手事实颗粒度：保留理论概念与法案/许可的精确技术法律限定及全部 \`[[E..]]\` 引注标记；
+   - 不把厚重学术复句切碎成口水短句：消除连续排比清单与模板套话（“首先/其次/最后”“值得注意的是”“总而言之”），但参照 \`journal_paths[*].reference_only_excerpt\` 保留“带让步/条件限定从句 + 专业概念主干 + 强因果谓语”的学术复句质感；
+3. 若初稿引用了库内文献且未走项目 \`[[E..]]\` 台账，调用 \`verify_citation(target_journal="${target_journal}")\` 核对页码与注释体例；
+4. 直接给出干净润色后文本（无需附保留要素自检清单；如需点出关键句法调整，至多附 2 条极简说明）。
 
 【待润色初稿】
 ${draft_text}

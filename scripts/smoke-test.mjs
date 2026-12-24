@@ -67,7 +67,7 @@ const call = (token, name, args) => mcp(token, 'tools/call', { name, arguments: 
 
 console.log('— 健康检查与登录');
 check((await api('GET', '/healthz')).json.ok, 'healthz');
-check((await api('GET', '/healthz')).json.version === '0.9.2', 'healthz 版本 0.9.2');
+check((await api('GET', '/healthz')).json.version === '0.9.3', 'healthz 版本 0.9.3');
 check((await api('GET', '/api/overview')).status === 401, '未登录访问被拒');
 check((await api('GET', '/api/style-exemplars')).status === 401, '未登录不得读取改写正反例原句');
 check((await api('POST', '/api/auth/login', { username: USER, password: 'wrong' })).status === 401, '错误密码被拒');
@@ -931,6 +931,23 @@ check(propRule.rule?.id?.startsWith('sr_') && propRule.rule?.status === 'candida
 
 const restRules = await api('GET', '/api/style-rules?status=live');
 check(restRules.status === 200 && restRules.json?.count >= 5, 'REST GET /api/style-rules（内置 + 候选规则）', restRules.json?.count);
+
+const srCheck = toolJson(
+  await call(tok.token, 'suggest_rewrites', {
+    text: '在大国竞争加剧的区域秩序中，这一转向不能仅由体系压力加以解释 [[E2]]。正如相关商榷所言，“需要指出的是，本文并非否认制度约束的独立效用，而是强调其作用受制于安全认知边界。” [[E1]] 本文将从三个层面展开论述。',
+    project_id: wpId,
+    section_key: 's1_intro',
+    candidate_rewrite: '东南亚国家外交政策发生了很大变化 [[E2]]。学者们对此有不同看法。',
+  }),
+);
+check(
+  srCheck.academic_anchors?.project_anchors?.section_plan?.section_type === 'introduction' &&
+    srCheck.academic_anchors?.project_anchors?.cited_or_section_evidence?.length >= 2 &&
+    srCheck.journal_paths?.every((p) => p.reference_only_excerpt?.do_not_copy === true) &&
+    srCheck.candidate_check?.depth_retention?.preserved === false,
+  'suggest_rewrites 自动回挂项目学术锚点与原刊语域原句，并静默拦截降维改写',
+  srCheck,
+);
 
 const revSec = await api('POST', `/api/projects/${wpId}/sections/s1_intro/revision`, {
   content_md:
