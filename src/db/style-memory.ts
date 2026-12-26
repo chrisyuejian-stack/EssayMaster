@@ -559,6 +559,7 @@ export async function getStyleConflictCases(
   const jFocus = opts.journal_id ?? rule.journal_id;
   const sFocus = opts.section_type ?? rule.section_type;
   const hits = cards
+    .filter((c) => (!jFocus || c.journal_id === jFocus) && (!sFocus || c.section_type === sFocus))
     .filter((c) => cardTriggers(rule.detector!, c))
     .filter((c) => opts.include_adjudicated || !adjudicatedCards.has(c.id));
   const score = (c: CardScanRow) =>
@@ -602,24 +603,53 @@ export async function getStyleConflictCases(
     });
   }
 
-  // 卡片样本不足时，从作用域期刊的已精读正文补正文段落样本
+  // 卡片样本不足时，从作用域期刊的已精读正文补正文段落样本（若限定了章节则严格按 section_outline 页码范围抽取）
   if (cases.length < limit && jFocus) {
     const { results: pages } = await db
       .prepare(
-        `SELECT pg.paper_id, pg.pdf_page, pg.printed_page, pg.body_text, p.title, j.name_zh AS journal
-         FROM paper_pages pg JOIN papers p ON p.id = pg.paper_id LEFT JOIN journals j ON j.id = p.journal_id
+        `SELECT pg.paper_id, pg.pdf_page, pg.printed_page, pg.body_text, p.title, j.name_zh AS journal, pa.section_outline
+         FROM paper_pages pg
+         JOIN papers p ON p.id = pg.paper_id
+         LEFT JOIN journals j ON j.id = p.journal_id
+         LEFT JOIN paper_analysis pa ON pa.paper_id = p.id
          WHERE p.journal_id = ? AND p.status IN ('theory_done', 'style_done', 'reviewed') AND pg.quality = 'ok'
          ORDER BY p.id, pg.pdf_page LIMIT 400`,
       )
       .bind(jFocus)
-      .all<{ paper_id: string; pdf_page: number; printed_page: string | null; body_text: string; title: string; journal: string | null }>();
+      .all<{
+        paper_id: string;
+        pdf_page: number;
+        printed_page: string | null;
+        body_text: string;
+        title: string;
+        journal: string | null;
+        section_outline: string | null;
+      }>();
     const usedPapers = new Set(cases.map((c) => c.paper_id));
     for (const pg of pages) {
       if (cases.length >= limit) break;
       if (usedPapers.has(pg.paper_id)) continue;
+      if (sFocus) {
+        const outline = parseJson<{ heading: string; section_type?: string; pdf_page_start: number; pdf_page_end: number }[]>(
+          pg.section_outline ?? '[]',
+          [],
+        );
+        if (outline.length > 0) {
+          const matchedSec = outline.some(
+            (sec) =>
+              guessSectionType(sec.heading ?? '', sec.section_type) === sFocus &&
+              typeof sec.pdf_page_start === 'number' &&
+              pg.pdf_page >= sec.pdf_page_start &&
+              pg.pdf_page <= (sec.pdf_page_end ?? sec.pdf_page_start),
+          );
+          if (!matchedSec) continue;
+        } else if (sFocus === 'introduction' && pg.pdf_page > 2) {
+          continue;
+        }
+      }
       const body = compact(pg.body_text);
       const det = runDetector(rule.detector, body);
-      const h = det.hits[0];
+      const h = det.hits.find((hit) => !/^表\s*\d/.test(hit.excerpt.trim()));
       if (!h) continue;
       if (adjudicatedExcerpts.has(compact(h.excerpt).slice(0, 30)) && !opts.include_adjudicated) continue;
       const i = body.indexOf(compact(h.excerpt));
@@ -631,8 +661,8 @@ export async function getStyleConflictCases(
         paper_id: pg.paper_id,
         paper_title: pg.title,
         journal: pg.journal,
-        section_type: null,
-        section_label: null,
+        section_type: sFocus ?? null,
+        section_label: sFocus ? (SECTION_LABELS[sFocus as SectionType] ?? sFocus) : null,
         pdf_page: pg.pdf_page,
         printed_page: pg.printed_page,
         excerpt: h.excerpt,

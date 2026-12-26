@@ -918,7 +918,7 @@ export interface StyleRuleDetail {
 
 export type StyleDetectorSpec =
   | { type: 'builtin'; id: string; params?: Record<string, unknown> }
-  | { type: 'regex'; pattern: string; flags?: string; label?: string };
+  | { type: 'regex'; pattern: string; flags?: string; label?: string; min_in_window?: number; window_chars?: number };
 
 export interface StyleRuleCreateInput {
   statement: string;

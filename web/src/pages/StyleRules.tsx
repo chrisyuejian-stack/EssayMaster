@@ -479,16 +479,20 @@ function describeDetectorBadge(det: StyleDetectorSpec | null | undefined): {
   }
   if (det.type === 'builtin') {
     const meta = BUILTIN_DETECTOR_META[det.id as BuiltinDetectorId];
+    const minWin = typeof det.params?.min_in_window === 'number' ? det.params.min_in_window : 1;
+    const vagueWin = typeof det.params?.vague_min_in_window === 'number' ? det.params.vague_min_in_window : 1;
+    const suffix = minWin > 1 ? `·密集≥${minWin}处` : vagueWin > 1 ? `·含混指代密集≥${vagueWin}处` : '';
     return {
-      label: `内置检测：${meta?.label ?? det.id}`,
+      label: `内置检测：${meta?.label ?? det.id}${suffix}`,
       detail: meta?.description ?? det.id,
       badgeClass: 'triaged',
     };
   }
   const shortLabel = det.label?.trim() || (det.pattern.length > 18 ? `${det.pattern.slice(0, 18)}…` : det.pattern);
+  const winSuffix = det.min_in_window && det.min_in_window > 1 ? `·密集≥${det.min_in_window}处` : '';
   return {
-    label: `词句检测：${shortLabel}`,
-    detail: `匹配模式：${det.pattern}`,
+    label: `词句检测：${shortLabel}${winSuffix}`,
+    detail: `匹配模式：${det.pattern}${det.min_in_window && det.min_in_window > 1 ? `（${det.window_chars ?? 320} 字窗口内 ≥${det.min_in_window} 处触发）` : ''}`,
     badgeClass: 'triaged',
   };
 }
@@ -524,7 +528,7 @@ export function buildDetectorSpecFromForm(args: {
     if (!compiled) {
       return {
         ok: false,
-        error: '请填写至少一个禁用词（2 字以上）或带“……”的句式模板，多项用顿号“、”分隔。',
+        error: '请填写至少一个禁用词（2 字以上）或带“……”的句式模板（编译总长 ≤200 字符），多项用顿号“、”分隔。',
       };
     }
     return { ok: true, spec: compiled };
@@ -533,10 +537,10 @@ export function buildDetectorSpecFromForm(args: {
   if (!pat) return { ok: false, error: '请填写正则表达式模式。' };
   const why = validateRegexDetector(pat);
   if (why) return { ok: false, error: `正则校验未通过：${why}` };
-  const keepFlags =
-    initialDetector?.type === 'regex' && initialDetector.pattern === pat && initialDetector.flags
-      ? initialDetector.flags
-      : undefined;
+  const sameInitialRegex = initialDetector?.type === 'regex' && initialDetector.pattern === pat;
+  const keepFlags = sameInitialRegex && initialDetector.flags ? initialDetector.flags : undefined;
+  const keepMinWin = sameInitialRegex && initialDetector.min_in_window ? initialDetector.min_in_window : undefined;
+  const keepWinChars = sameInitialRegex && initialDetector.window_chars ? initialDetector.window_chars : undefined;
   return {
     ok: true,
     spec: {
@@ -544,6 +548,8 @@ export function buildDetectorSpecFromForm(args: {
       pattern: pat,
       ...(keepFlags ? { flags: keepFlags } : {}),
       ...(detectorLabel.trim() ? { label: detectorLabel.trim() } : {}),
+      ...(keepMinWin ? { min_in_window: keepMinWin } : {}),
+      ...(keepWinChars ? { window_chars: keepWinChars } : {}),
     },
   };
 }

@@ -250,4 +250,91 @@ describe('P5.2 行文检测器扩展、零正则词表编译与自然语言自�
     const pack = await resolveStylePack(db, { journal_id: mir.id, section_type: 'case_tracing', language: 'zh' });
     expect(pack.rules.length).toBeGreaterThan(12);
   });
+
+  it('v0.9.6 裁决沉淀校准：支持正则窗口密度阈值、学理专名引号豁免、低频“相关”豁免、介词“向……延伸”去误报及冲突抽样章节严格隔离', async () => {
+    // 1. regex min_in_window: 低频偶发不触发，窗口内密集堆叠才触发
+    const hedgeSpec = {
+      type: 'regex' as const,
+      pattern: '进一步|仍|逐渐|尚未|然而|取决于|有助于|与此同时|在一定程度|在很大程度上',
+      min_in_window: 3,
+      window_chars: 220,
+    };
+    expect(
+      runDetector(hedgeSpec, '该视角将整体收益作为关键要素，尚未解释收益的专属性如何影响权威滥用后的关系调整。').hits,
+    ).toHaveLength(0);
+    expect(
+      runDetector(hedgeSpec, '然而，该机制在一定程度上仍取决于后续跨部门协同，进一步放大了不确定性。').hits.length,
+    ).toBeGreaterThanOrEqual(3);
+
+    // 2. quoted_abstract_and_vague: 豁免“零和博弈”“新门罗主义”“美洲堡垒”战略、“权力分享条款”“公私协同”及“制度化”包含三层含义；vague_min_in_window=2 豁免单次“相关研究”
+    const calibratedQuoteSpec = {
+      type: 'builtin' as const,
+      id: 'quoted_abstract_and_vague' as const,
+      params: { vague_min_in_window: 2, window_chars: 360 },
+    };
+    const scholarlyAllowed = [
+      '其中，“制度化”包含三层含义：一是正式化，二是持续性。',
+      '制度化自保通常出现在尚未形成“零和博弈”的地区。',
+      '美国试图通过“新门罗主义”构建的“美洲堡垒”战略遭遇结构性冲击，瓦解了“战略收缩”的自洽性。',
+      '催生出国家与市场之间基于技术权力“公私协同”的新行为逻辑。',
+      '相关研究只是简单地分析了和平协议中的“权力分享条款”同民主结果之间的统计相关性。',
+    ];
+    for (const s of scholarlyAllowed) {
+      expect(runDetector(calibratedQuoteSpec, s).hits, s).toHaveLength(0);
+    }
+    const denseOrMetaphor = runDetector(
+      calibratedQuoteSpec,
+      '相关部门已出台相关政策推进合作，依托财政“内循环”充当政策“减震器”。',
+    );
+    expect(denseOrMetaphor.hits.map((h) => h.match)).toEqual(['相关部门', '相关政策', '“内循环”', '“减震器”']);
+
+    // 3. “向……延伸”模板不误伤“方向/转向……，从个案延伸为系统”
+    const xiangSpec = compileKeywordsToRegexDetector('向……延伸')!;
+    expect(
+      runDetector(xiangSpec, '正义战争规范调适的可能方向是将规范重心从结果转向过程，从个案延伸为系统。').hits,
+    ).toHaveLength(0);
+    expect(runDetector(xiangSpec, '大国太空竞争向低轨商业星座延伸。').hits).toHaveLength(1);
+
+    // 4. getStyleConflictCases 对 journal_section（如《现代国际关系》引言）绝不跨章节抽非引言卡或中段表格页
+    const db = new MemoryD1() as unknown as D1Database;
+    const mir = (await findJournalByName(db, '现代国际关系'))!;
+    const pid = await createPaper(
+      db,
+      {
+        sha256: 'c'.repeat(64),
+        title: '引言与中段表格隔离测试论文',
+        authors: [{ name: '测试者', affiliation: '某所' }],
+        journal_id: mir.id,
+        pub_year: 2025,
+        file_size: 1024,
+        page_count: 4,
+        language: 'zh',
+      },
+      USER,
+    );
+    await replacePages(
+      db,
+      pid,
+      [
+        { pdf_page: 1, printed_page: '1', body_text: '引言提出大国竞争背景下的经验困惑与核心研究问题。', footnote_text: '', text_source: 'pdfjs', quality: 'ok' },
+        { pdf_page: 4, printed_page: '4', body_text: '表1 政策行动时间跨度与资料来源汇总。本文采用过程追踪法考察案例。', footnote_text: '', text_source: 'pdfjs', quality: 'ok' },
+      ],
+      0,
+      USER,
+    );
+    await db.prepare(`UPDATE papers SET status = 'reviewed' WHERE id = ?`).bind(pid).run();
+    const introRule = await proposeStyleRule(db, USER, {
+      statement: '《现代国际关系》引言不单列末段集中交代研究方法、资料来源与研究时段',
+      rule_kind: 'structure',
+      scope_level: 'journal_section',
+      journal_id: mir.id,
+      section_type: 'introduction',
+      detector: { type: 'builtin', id: 'method_paragraph_in_intro' },
+      origin: 'user_correction',
+      activate: true,
+    });
+    const conflicts = await getStyleConflictCases(db, introRule.rule.id, { limit: 5 });
+    expect(conflicts.cases).toHaveLength(0);
+  });
 });
+

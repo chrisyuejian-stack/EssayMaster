@@ -1115,6 +1115,8 @@ const styleDetectorSchema = z.union([
     pattern: z.string().min(1).max(200),
     flags: z.string().max(4).regex(/^[imsu]*$/).optional(),
     label: z.string().max(60).optional(),
+    min_in_window: z.number().int().min(1).max(20).optional(),
+    window_chars: z.number().int().min(40).max(2000).optional(),
   }),
 ]);
 

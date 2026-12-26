@@ -42,7 +42,14 @@ export const BUILTIN_DETECTOR_META: Record<BuiltinDetectorId, { label: string; d
 
 export type DetectorSpec =
   | { type: 'builtin'; id: BuiltinDetectorId; params?: Record<string, unknown> }
-  | { type: 'regex'; pattern: string; flags?: string; label?: string };
+  | {
+      type: 'regex';
+      pattern: string;
+      flags?: string;
+      label?: string;
+      min_in_window?: number;
+      window_chars?: number;
+    };
 
 export interface DetectorHit {
   /** 命中所在句（或段落开头），供展示与差分对照 */
@@ -80,7 +87,12 @@ const QUOTED_METAPHOR_RE =
   /^(?:内循环|外循环|减震器|稳定器|撒手锏|组合拳|工具箱|风向标|压舱石|助推器|催化剂|分水岭|天花板|软肋|短板|底盘|基本盘|双刃剑|晴雨表|试金石|排头兵|领头羊|护城河|卡脖子|急先锋|拦路虎|敲门砖|牛鼻子|主心骨|顶梁柱)$/;
 
 const PROPER_QUOTE_AFTER_RE =
-  /^(?:号|星|星座|飞船|火箭|卫星|探测器|空间站|轨道站|工程|国家项目|项目|计划|规划|系统|法案|法律|条约|协定|协议|宣言|公报|决议|构想|学说|原则|倡议|工作组|委员会|论坛|峰会|公司|集团|企业|终端|平台|网络|舱段|工位|发射场|行动|专项|演习)/;
+  /^(?:号|星|星座|飞船|火箭|卫星|探测器|空间站|轨道站|工程|国家项目|项目|计划|规划|系统|法案|法律|条约|协定|协议|宣言|公报|决议|构想|学说|原则|倡议|工作组|委员会|论坛|峰会|公司|集团|企业|终端|平台|网络|舱段|工位|发射场|行动|专项|演习|战略|主义|理论|假说|学派|范式|条款|模型|效应|陷阱|悖论|困境|秩序)/;
+
+const QUOTED_DEFINITIONAL_AFTER_RE = /^(?:包含|是指|意指|意味着|特指|专指|涵盖|包括)/;
+
+const QUOTED_PROPER_CONCEPT_INNER_RE =
+  /(?:主义|条款|协定|法案|公约|宣言|效应|陷阱|困境)$|^(?:零和博弈|正和博弈|负和博弈|战略收缩|战略克制|战略对冲|大国竞争|权力转移|制度制衡|软制衡|离岸平衡|霸权稳定|复合相互依赖|安全困境|囚徒困境|公私协同|军民融合|去风险)$/;
 
 const QUOTED_SPAN_RE =
   /“([^”\n]{2,14})”|「([^」\n]{2,14})」|『([^』\n]{2,14})』|‘([^’\n]{2,14})’|"([^"\n]{2,14})"/g;
@@ -291,10 +303,14 @@ function runBuiltin(id: BuiltinDetectorId, text: string, params: Record<string, 
     }
     case 'quoted_abstract_and_vague': {
       if (params.include_vague !== false) {
+        const vagueHits: DetectorHit[] = [];
         for (const m of text.matchAll(VAGUE_XIANGGUAN_RE)) {
           const idx = m.index ?? 0;
-          hits.push({ excerpt: sentenceAt(text, idx), index: idx, match: m[0] });
+          vagueHits.push({ excerpt: sentenceAt(text, idx), index: idx, match: m[0] });
         }
+        const vagueMin = typeof params.vague_min_in_window === 'number' ? params.vague_min_in_window : 1;
+        const vagueWin = typeof params.window_chars === 'number' ? params.window_chars : 360;
+        hits.push(...filterHitsByWindow(vagueHits, vagueMin, vagueWin));
       }
       if (params.include_quoted !== false) {
         for (const m of text.matchAll(QUOTED_SPAN_RE)) {
@@ -302,11 +318,12 @@ function runBuiltin(id: BuiltinDetectorId, text: string, params: Record<string, 
           const idx = m.index ?? 0;
           const after = text.slice(idx + m[0].length, idx + m[0].length + 12);
           const before = text.slice(Math.max(0, idx - 6), idx);
-          // 排除外文术语对照（如 “准民用基础设施”（квазигражданская...））、专有工程/星座/型号/法规名与直接引证
+          // 排除外文术语对照（如 “准民用基础设施”（квазигражданская...））、专有工程/星座/型号/法规名、专指理论概念与直接引证
           if (/^[（(][A-Za-z\u0400-\u04FF]/.test(after) || /^\s*\[\[/.test(after)) continue;
-          if (PROPER_QUOTE_AFTER_RE.test(after)) continue;
+          if (PROPER_QUOTE_AFTER_RE.test(after) || QUOTED_DEFINITIONAL_AFTER_RE.test(after)) continue;
           if (/(?:称为|定义为|界定为|即所谓|提出所谓)$/.test(before)) continue;
           if (/[A-Za-z0-9\u0400-\u04FF]/.test(inner)) continue;
+          if (QUOTED_PROPER_CONCEPT_INNER_RE.test(inner)) continue;
           if (QUOTED_METAPHOR_RE.test(inner) || ABSTRACT_NOUN_TAIL.test(inner)) {
             hits.push({ excerpt: sentenceAt(text, idx), index: idx, match: m[0] });
           }
@@ -318,11 +335,13 @@ function runBuiltin(id: BuiltinDetectorId, text: string, params: Record<string, 
   const capped = hits.length > MAX_DETECTOR_HITS ? hits.slice(0, MAX_DETECTOR_HITS) : hits;
   const minInWindow = typeof params.min_in_window === 'number' ? params.min_in_window : 1;
   const windowChars = typeof params.window_chars === 'number' ? params.window_chars : 320;
-  if (minInWindow > 1 && capped.length > 0) {
-    const sorted = [...capped].sort((a, b) => a.index - b.index);
-    return sorted.filter((h) => sorted.filter((o) => Math.abs(o.index - h.index) <= windowChars).length >= minInWindow);
-  }
-  return capped;
+  return filterHitsByWindow(capped, minInWindow, windowChars);
+}
+
+function filterHitsByWindow(hits: DetectorHit[], minInWindow: number, windowChars: number): DetectorHit[] {
+  if (minInWindow <= 1 || hits.length === 0) return hits;
+  const sorted = [...hits].sort((a, b) => a.index - b.index);
+  return sorted.filter((h) => sorted.filter((o) => Math.abs(o.index - h.index) <= windowChars).length >= minInWindow);
 }
 
 function stripRegexLiterals(pattern: string): string {
@@ -670,7 +689,22 @@ export function parseDetector(raw: unknown): DetectorSpec | null {
   if (o.type === 'regex' && typeof o.pattern === 'string' && o.pattern.length > 0) {
     const flags = typeof o.flags === 'string' ? o.flags : undefined;
     if (validateRegexDetector(o.pattern, flags)) return null;
-    return { type: 'regex', pattern: o.pattern, flags, label: typeof o.label === 'string' ? o.label : undefined };
+    const minInWindow =
+      typeof o.min_in_window === 'number' && Number.isInteger(o.min_in_window) && o.min_in_window >= 1 && o.min_in_window <= 20
+        ? o.min_in_window
+        : undefined;
+    const windowChars =
+      typeof o.window_chars === 'number' && Number.isInteger(o.window_chars) && o.window_chars >= 40 && o.window_chars <= 2000
+        ? o.window_chars
+        : undefined;
+    return {
+      type: 'regex',
+      pattern: o.pattern,
+      flags,
+      label: typeof o.label === 'string' ? o.label : undefined,
+      ...(minInWindow !== undefined ? { min_in_window: minInWindow } : {}),
+      ...(windowChars !== undefined ? { window_chars: windowChars } : {}),
+    };
   }
   return null;
 }
@@ -692,6 +726,10 @@ export function runDetector(spec: DetectorSpec, text: string): DetectorResult {
         if (!m[0]) continue;
         hits.push({ excerpt: sentenceAt(scanned, m.index ?? 0), index: m.index ?? 0, match: m[0] });
         if (++n >= MAX_DETECTOR_HITS) break;
+      }
+      if (typeof spec.min_in_window === 'number' && spec.min_in_window > 1) {
+        const win = typeof spec.window_chars === 'number' ? spec.window_chars : 320;
+        hits = filterHitsByWindow(hits, spec.min_in_window, win);
       }
     } catch {
       hits = [];
@@ -1108,6 +1146,11 @@ function compileSingleTermOrTemplate(raw: string): string | null {
     return lit;
   }
 
+  if (parts[0] === '向') {
+    const escaped = parts.map(escapeRegexLiteral);
+    escaped[0] = '(?<![方转导取倾指迈走面定双单反逆])向';
+    return escaped.join('[^，。！？；\\n]{1,24}');
+  }
   return parts.map(escapeRegexLiteral).join('[^。！？；\\n]{0,36}');
 }
 
