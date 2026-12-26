@@ -7,6 +7,7 @@ import {
   getJournal,
   getJournalCorpusStats,
   getJournalProfileBundle,
+  isWepJournal,
   type JournalRow,
 } from './journals';
 import type { Author } from './papers';
@@ -262,12 +263,7 @@ function diversifyByPaper<T extends { paper_id: string }>(rows: T[], limit: numb
   return out;
 }
 
-const WEP_JOURNAL_ID = 'jn_zh_001';
-const WEP_JOURNAL_NAME = '世界经济与政治';
-
-export function isWepJournal(j: { id?: string | null; name_zh?: string | null } | null | undefined): boolean {
-  return Boolean(j && (j.id === WEP_JOURNAL_ID || j.name_zh === WEP_JOURNAL_NAME));
-}
+export { isWepJournal } from './journals';
 
 const WRITING_CONSTRAINTS = [
   '1. 【第一主基准：库内 C 刊重要文章文法】重点学习库内 CSSCI 核心期刊重要文章的 abstract_skeleton 句法推进骨架、单主干长复句分句结构、connectors 转折搭配及 reference_only_excerpt 的学术书面语密度，填入当前议题的全新论证内容。',
@@ -314,12 +310,12 @@ export async function fetchStyleCardsForWriting(db: D1Database, q: FetchWritingC
     if (lang) (where.push('sc.language = ?'), params.push(lang));
 
     if (journalScope.mode === 'exact' && targetJournal) {
-      where.push('sc.journal_id = ?');
+      where.push('coalesce(sc.journal_id, p.journal_id) = ?');
       params.push(targetJournal.id);
     } else if (journalScope.mode === 'group_non_wep' && targetJournal) {
-      where.push('sc.journal_id != ?');
+      where.push('coalesce(sc.journal_id, p.journal_id) != ?');
       params.push(targetJournal.id);
-      where.push("(coalesce(sc.journal_id, '') != 'jn_zh_001' AND coalesce(j.name_zh, '') != '世界经济与政治')");
+      where.push("(coalesce(sc.journal_id, p.journal_id, '') != 'jn_zh_001' AND coalesce(j.name_zh, '') != '世界经济与政治')");
       if (targetJournal.journal_group) {
         where.push('j.journal_group = ?');
         params.push(targetJournal.journal_group);
@@ -329,15 +325,15 @@ export async function fetchStyleCardsForWriting(db: D1Database, q: FetchWritingC
       }
     } else if (journalScope.mode === 'cssci_non_wep') {
       if (targetJournal) {
-        where.push('sc.journal_id != ?');
+        where.push('coalesce(sc.journal_id, p.journal_id) != ?');
         params.push(targetJournal.id);
       }
-      where.push("(coalesce(sc.journal_id, '') != 'jn_zh_001' AND coalesce(j.name_zh, '') != '世界经济与政治')");
+      where.push("(coalesce(sc.journal_id, p.journal_id, '') != 'jn_zh_001' AND coalesce(j.name_zh, '') != '世界经济与政治')");
       where.push("j.tier IN ('CSSCI', 'SSCI', 'CSSCI_EXT')");
     } else if (journalScope.mode === 'group_wep_only' && targetJournal) {
-      where.push('sc.journal_id != ?');
+      where.push('coalesce(sc.journal_id, p.journal_id) != ?');
       params.push(targetJournal.id);
-      where.push("(sc.journal_id = 'jn_zh_001' OR j.name_zh = '世界经济与政治')");
+      where.push("(coalesce(sc.journal_id, p.journal_id) = 'jn_zh_001' OR j.name_zh = '世界经济与政治')");
       if (targetJournal.journal_group) {
         where.push('j.journal_group = ?');
         params.push(targetJournal.journal_group);
@@ -359,19 +355,19 @@ export async function fetchStyleCardsForWriting(db: D1Database, q: FetchWritingC
     }
 
     const wepOrderClause = targetIsWep
-      ? "CASE WHEN (sc.journal_id = 'jn_zh_001' OR j.name_zh = '世界经济与政治') THEN 0 ELSE 1 END,"
-      : "CASE WHEN (sc.journal_id = 'jn_zh_001' OR j.name_zh = '世界经济与政治') THEN 1 ELSE 0 END,";
+      ? "CASE WHEN (coalesce(sc.journal_id, p.journal_id) = 'jn_zh_001' OR j.name_zh = '世界经济与政治') THEN 0 ELSE 1 END,"
+      : "CASE WHEN (coalesce(sc.journal_id, p.journal_id) = 'jn_zh_001' OR j.name_zh = '世界经济与政治') THEN 1 ELSE 0 END,";
 
     const { results } = await db
       .prepare(
         `SELECT sc.id, sc.paper_id, p.title AS paper_title, p.pub_year, p.status AS paper_status,
-                sc.journal_id, j.name_zh AS journal_name, j.tier AS journal_tier,
+                coalesce(sc.journal_id, p.journal_id) AS journal_id, j.name_zh AS journal_name, j.tier AS journal_tier,
                 sc.language, sc.section_type, t.name AS move_name, sc.abstract_skeleton, sc.original_excerpt,
                 sc.excerpt_pdf_page, pg.printed_page, sc.connectors, sc.usage_notes,
                 sc.review_status, sc.validation_warnings
          FROM style_cards sc
          JOIN papers p ON p.id = sc.paper_id
-         LEFT JOIN journals j ON j.id = sc.journal_id
+         LEFT JOIN journals j ON j.id = coalesce(sc.journal_id, p.journal_id)
          LEFT JOIN taxonomy_terms t ON t.id = sc.move_term_id
          LEFT JOIN paper_pages pg ON pg.paper_id = sc.paper_id AND pg.pdf_page = sc.excerpt_pdf_page
          WHERE ${where.join(' AND ')}

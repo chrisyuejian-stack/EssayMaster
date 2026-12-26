@@ -92,7 +92,10 @@ const PROPER_QUOTE_AFTER_RE =
 const QUOTED_DEFINITIONAL_AFTER_RE = /^(?:包含|是指|意指|意味着|特指|专指|涵盖|包括)/;
 
 const QUOTED_PROPER_CONCEPT_INNER_RE =
-  /(?:主义|条款|协定|法案|公约|宣言|效应|陷阱|困境)$|^(?:零和博弈|正和博弈|负和博弈|战略收缩|战略克制|战略对冲|大国竞争|权力转移|制度制衡|软制衡|离岸平衡|霸权稳定|复合相互依赖|安全困境|囚徒困境|公私协同|军民融合|去风险)$/;
+  /(?:主义|条款|协定|法案|公约|宣言|效应|陷阱|困境|联盟|计划|工程|管道|星座)$|^(?:零和博弈|正和博弈|负和博弈|战略收缩|战略克制|战略对冲|大国竞争|权力转移|制度制衡|软制衡|离岸平衡|霸权稳定|复合相互依赖|安全困境|囚徒困境|公私协同|军民融合|去风险|五眼联盟)$/;
+
+/** 咨询腔/公文腔伪概念：即使不加抽象名词后缀，加引号也应检出。 */
+const QUOTED_AI_SLOGAN_INNER_RE = /(?:赋能|跃升|闭环|抓手|全方位|提质增效|落地见效|打造闭环)/;
 
 const QUOTED_SPAN_RE =
   /“([^”\n]{2,14})”|「([^」\n]{2,14})」|『([^』\n]{2,14})』|‘([^’\n]{2,14})’|"([^"\n]{2,14})"/g;
@@ -320,11 +323,13 @@ function runBuiltin(id: BuiltinDetectorId, text: string, params: Record<string, 
           const before = text.slice(Math.max(0, idx - 6), idx);
           // 排除外文术语对照（如 “准民用基础设施”（квазигражданская...））、专有工程/星座/型号/法规名、专指理论概念与直接引证
           if (/^[（(][A-Za-z\u0400-\u04FF]/.test(after) || /^\s*\[\[/.test(after)) continue;
-          if (PROPER_QUOTE_AFTER_RE.test(after) || QUOTED_DEFINITIONAL_AFTER_RE.test(after)) continue;
           if (/(?:称为|定义为|界定为|即所谓|提出所谓)$/.test(before)) continue;
           if (/[A-Za-z0-9\u0400-\u04FF]/.test(inner)) continue;
-          if (QUOTED_PROPER_CONCEPT_INNER_RE.test(inner)) continue;
-          if (QUOTED_METAPHOR_RE.test(inner) || ABSTRACT_NOUN_TAIL.test(inner)) {
+          const slogan = QUOTED_AI_SLOGAN_INNER_RE.test(inner);
+          // 咨询腔伪概念即使后接“战略/计划/系统”等专名后缀也不得豁免；真实专名仍走后缀白名单
+          if (!slogan && (PROPER_QUOTE_AFTER_RE.test(after) || QUOTED_DEFINITIONAL_AFTER_RE.test(after))) continue;
+          if (!slogan && QUOTED_PROPER_CONCEPT_INNER_RE.test(inner)) continue;
+          if (QUOTED_METAPHOR_RE.test(inner) || ABSTRACT_NOUN_TAIL.test(inner) || slogan) {
             hits.push({ excerpt: sentenceAt(text, idx), index: idx, match: m[0] });
           }
         }
@@ -1062,11 +1067,13 @@ export function extractSubstantiveMarkers(md: string, projectConceptPool: string
 
 const CAUSAL_MEDIATION_PATTERNS: RegExp[] = [
   /之所以[^。！？；\n]{2,56}(?:在于|源于|系于|是因为)/g,
-  /(?:受制于|受限于|根源于|得益于|归因于|致使|促使|倒逼|迫使|诱发|催生|折射出|演化为|转化为|传导至)[^，。！？；\n]{2,36}/g,
+  /(?:受制于|受限于|根源于|根源在于|得益于|归因于|引致|致使|促使|倒逼|迫使|诱发|催生|折射出|演化为|转化为|传导至)[^，。！？；\n]{2,36}/g,
+  /受[^，。！？；\n]{1,24}(?:掣肘|制约|驱动|牵引)/g,
+  /为[^，。！？；\n]{2,28}(?:奠定|提供|创造)[^，。！？；\n]{0,16}/g,
   /以[^，。！？；\n]{2,28}为(?:中介|抓手|支点|纽带|载体|代价|支撑|依托|传导)/g,
   /(?:通过|借助|依托|凭借)[^，。！？；\n]{3,36}(?:实现|维持|塑造|规避|缓解|强化|对冲|重塑|嵌入|锁定|推进|构建|重构|决定)/g,
   /在[^，。！？；\n]{3,40}(?:约束|背景|压力|冲击|条件|格局|框架|态势|掣肘|张力)下[，,]/g,
-  /(?:进而|从而|由此)(?:在|使|导致|促成|推动|塑造|形成|制约)?[^，。！？；\n]{3,32}/g,
+  /(?:进而|从而|由此|因而|据此)(?:在|使|导致|促成|推动|塑造|形成|制约)?[^，。！？；\n]{3,32}/g,
 ];
 
 const SUBORDINATE_COMPLEX_PATTERNS: RegExp[] = [

@@ -252,7 +252,7 @@ const GENERIC_CASE_WORDS = new Set([
 ]);
 
 const COMMON_PROPER_NOUN_RE =
-  /(?:美国|中国|俄罗斯|苏联|日本|德国|英国|法国|印度|朝鲜|韩国|越南|菲律宾|印度尼西亚|印尼|马来西亚|新加坡|泰国|缅甸|澳大利亚|加拿大|巴西|伊朗|以色列|沙特|土耳其|乌克兰|欧盟|东盟|北约|联合国|世贸组织|世界银行|国际货币基金组织|亚投行|一带一路|门罗主义|冷战|二战|一战|特朗普|拜登|奥巴马|普京)(?![^\[]*\])/g;
+  /(?:美国|中国|俄罗斯|苏联|日本|德国|英国|法国|印度|朝鲜|韩国|越南|菲律宾|印度尼西亚|印尼|马来西亚|新加坡|泰国|缅甸|澳大利亚|加拿大|巴西|伊朗|以色列|沙特|土耳其|乌克兰|欧盟|东盟|北约|联合国|世贸组织|世界银行|国际货币基金组织|亚投行|一带一路|门罗主义|冷战|二战|(?<![这统同])一战(?![略场线役])|特朗普|拜登|奥巴马|普京)(?![^\[]*\])/g;
 
 /** 英文句法骨架里常见的句首/功能词，避免把普通大写词一律当成人名。 */
 const ENGLISH_SKELETON_STOPWORDS = new Set(
@@ -617,10 +617,30 @@ const GENERIC_ATTRIBUTION_SUBJECTS = new Set([
   '西方学者',
   '国内学者',
   '国外学者',
+  '前者',
+  '后者',
+  '随后',
+  '其后',
+  '此前',
+  '此后',
+  '以上',
+  '以下',
+  '上文',
+  '下文',
+  '前文',
+  '后文',
+  '各国',
+  '各方',
+  '双方',
+  '人们',
+  '众人',
+  '诸位',
 ]);
 
 const GENERIC_SUBJECT_TAIL_RE =
-  /(?:主义|理论|学派|范式|路径|机制|逻辑|框架|视角|层次|层面|维度|学者|研究|文献|观点|作者|论者|学界|研究者|分析者|评论者|后来者|者|解释|分析|观察|经验|证据|材料|文件|数据|结果|结论|发现|统计|报告|评估|测算|判断|假说|命题|论述|讨论|比较|考察|梳理|归纳|推论|模型|传统|脉络)$/u;
+  /(?:主义|理论|学派|范式|路径|机制|逻辑|框架|视角|层次|层面|维度|学者|研究|文献|观点|作者|论者|学界|研究者|分析者|评论者|后来者|者|解释|分析|观察|经验|证据|材料|文件|数据|结果|结论|发现|统计|报告|评估|测算|判断|假说|命题|论述|讨论|比较|考察|梳理|归纳|推论|模型|传统|脉络|各国|各方|双方|人们)$/u;
+const TRAILING_ATTR_ADVERB_RE =
+  /(?:随后|其后|此前|此后|已经|已然|曾经|刚刚|正在|仍然|仍旧|明确|进一步|再次|再度|分别|共同|一致|公开|直接|反复|多次|也曾|也已)$/u;
 const GENERIC_SUBJECT_MODIFIER_RE =
   /^(?:有的|一些|部分|其他|其它|国内|国外|西方|东方|相关|不少|许多|很多|多数|少数|某些|有些|后来的?|既有|现有|已有|上述|这些|那些|有关|主流|传统|古典)/u;
 const KNOWN_SCHOLAR_OR_LEADER_RE =
@@ -647,13 +667,32 @@ const WEAK_ATTRIBUTION_VERB_RE = /提出|表示/gu;
 const TRAILING_ATTR_VERB_RE = /(?:认为|指出|强调|写道|提出|主张|批评|论证|坦言|表示|声称)$/u;
 const GENERIC_SUBJECT_PREFIX_RE = /^(?:本文|本章|本节|作者|笔者|我们|他们|她们|有人|学界)/u;
 
+function stripTrailingAttrAdverbs(han: string): string {
+  let cur = han;
+  for (let i = 0; i < 3; i++) {
+    const next = cur.replace(TRAILING_ATTR_ADVERB_RE, '');
+    if (next === cur) break;
+    cur = next;
+  }
+  return cur;
+}
+
 function isGenericAcademicSubject(han: string): boolean {
   if (!han || han.length < 2) return false;
+  const core = stripTrailingAttrAdverbs(han);
+  if (!core || core.length < 2) return true;
   return (
     GENERIC_ATTRIBUTION_SUBJECTS.has(han) ||
+    GENERIC_ATTRIBUTION_SUBJECTS.has(core) ||
     GENERIC_SUBJECT_TAIL_RE.test(han) ||
+    GENERIC_SUBJECT_TAIL_RE.test(core) ||
     GENERIC_SUBJECT_PREFIX_RE.test(han) ||
-    GENERIC_SUBJECT_MODIFIER_RE.test(han)
+    GENERIC_SUBJECT_PREFIX_RE.test(core) ||
+    GENERIC_SUBJECT_MODIFIER_RE.test(han) ||
+    GENERIC_SUBJECT_MODIFIER_RE.test(core) ||
+    /^(?:前者|后者|随后|其后|此前|此后|以上|以下|上文|下文|前文|后文)/u.test(han) ||
+    /^(?:前者|后者|随后|其后|此前|此后|以上|以下|上文|下文|前文|后文)/u.test(core) ||
+    /[虽但却也又还已正将则就]$/u.test(han)
   );
 }
 
@@ -662,7 +701,10 @@ function lookbehindHanName(text: string, end: number): string | null {
   const han = before.match(/[\p{Script=Han}]+$/u)?.[0] ?? '';
   if (han.length < 2) return null;
   if (isGenericAcademicSubject(han)) return null;
-  const cand = han.length <= 4 ? han : han.slice(-4);
+  const stripped = stripTrailingAttrAdverbs(han);
+  if (stripped.length < 2) return null;
+  if (isGenericAcademicSubject(stripped)) return null;
+  const cand = stripped.length <= 4 ? stripped : stripped.slice(-4);
   if (isGenericAcademicSubject(cand)) return null;
   return cand;
 }

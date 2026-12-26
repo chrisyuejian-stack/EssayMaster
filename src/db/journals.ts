@@ -154,6 +154,23 @@ export async function findJournalByName(db: D1Database, name: string): Promise<J
   return matchJournalInList(await listJournalIdentities(db), name);
 }
 
+export const WEP_JOURNAL_ID = 'jn_zh_001';
+const WEP_JOURNAL_NAME_ZH = '世界经济与政治';
+const WEP_JOURNAL_NAME_EN = 'world economics and politics';
+
+/** 《世界经济与政治》识别：兼容 ID、中文名、英文名、书名号与多余空白。 */
+export function isWepJournal(
+  j: { id?: string | null; name_zh?: string | null; name_en?: string | null; journal?: string | null } | null | undefined,
+): boolean {
+  if (!j) return false;
+  if (j.id === WEP_JOURNAL_ID) return true;
+  const names = [j.name_zh, j.name_en, j.journal].filter((x): x is string => Boolean(x && x.trim()));
+  return names.some((name) => {
+    const key = normalizeJournalName(name).toLowerCase();
+    return key === WEP_JOURNAL_NAME_ZH || key === WEP_JOURNAL_NAME_EN;
+  });
+}
+
 export interface FindOrCreateJournalInput {
   name: string;
   name_en?: string | null;

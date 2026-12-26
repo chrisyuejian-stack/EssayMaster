@@ -505,9 +505,24 @@ export function buildDetectorSpecFromForm(args: {
   builtinId: BuiltinDetectorId;
   regexPattern: string;
   detectorLabel: string;
+  minInWindow?: number | null;
+  windowChars?: number | null;
   initialDetector?: StyleDetectorSpec | null;
 }): { ok: true; spec: StyleDetectorSpec | null | undefined } | { ok: false; error: string } {
   const { mode, statement, kind, keywordsText, builtinId, regexPattern, detectorLabel, initialDetector } = args;
+  const minInWindow =
+    typeof args.minInWindow === 'number' && Number.isInteger(args.minInWindow) && args.minInWindow >= 1 && args.minInWindow <= 20
+      ? args.minInWindow
+      : undefined;
+  const windowChars =
+    typeof args.windowChars === 'number' && Number.isInteger(args.windowChars) && args.windowChars >= 40 && args.windowChars <= 2000
+      ? args.windowChars
+      : undefined;
+  const clearMinWindow = args.minInWindow === null || args.minInWindow === 1;
+  const windowPatch =
+    minInWindow && minInWindow > 1
+      ? { min_in_window: minInWindow, window_chars: windowChars ?? 320 }
+      : {};
   if (mode === 'none') return { ok: true, spec: null };
   if (mode === 'auto') {
     const inferred = inferDetectorFromStatement(statement.trim(), kind) as StyleDetectorSpec | null;
@@ -516,11 +531,20 @@ export function buildDetectorSpecFromForm(args: {
   if (mode === 'builtin') {
     const keepParams =
       initialDetector?.type === 'builtin' && initialDetector.id === builtinId && initialDetector.params
-        ? initialDetector.params
-        : undefined;
+        ? { ...initialDetector.params }
+        : {};
+    if (clearMinWindow) {
+      delete keepParams.min_in_window;
+      delete keepParams.window_chars;
+    }
+    const params = {
+      ...keepParams,
+      ...(minInWindow && minInWindow > 1 ? { min_in_window: minInWindow } : {}),
+      ...(windowChars && !clearMinWindow ? { window_chars: windowChars } : {}),
+    };
     return {
       ok: true,
-      spec: keepParams ? { type: 'builtin', id: builtinId, params: keepParams } : { type: 'builtin', id: builtinId },
+      spec: Object.keys(params).length ? { type: 'builtin', id: builtinId, params } : { type: 'builtin', id: builtinId },
     };
   }
   if (mode === 'keywords') {
@@ -531,7 +555,7 @@ export function buildDetectorSpecFromForm(args: {
         error: '请填写至少一个禁用词（2 字以上）或带“……”的句式模板（编译总长 ≤200 字符），多项用顿号“、”分隔。',
       };
     }
-    return { ok: true, spec: compiled };
+    return { ok: true, spec: compiled.type === 'regex' ? { ...compiled, ...windowPatch } : compiled };
   }
   const pat = regexPattern.trim();
   if (!pat) return { ok: false, error: '请填写正则表达式模式。' };
@@ -539,8 +563,12 @@ export function buildDetectorSpecFromForm(args: {
   if (why) return { ok: false, error: `正则校验未通过：${why}` };
   const sameInitialRegex = initialDetector?.type === 'regex' && initialDetector.pattern === pat;
   const keepFlags = sameInitialRegex && initialDetector.flags ? initialDetector.flags : undefined;
-  const keepMinWin = sameInitialRegex && initialDetector.min_in_window ? initialDetector.min_in_window : undefined;
-  const keepWinChars = sameInitialRegex && initialDetector.window_chars ? initialDetector.window_chars : undefined;
+  const keepMinWin = clearMinWindow
+    ? undefined
+    : (minInWindow ?? (initialDetector?.type === 'regex' && initialDetector.min_in_window ? initialDetector.min_in_window : undefined));
+  const keepWinChars = clearMinWindow
+    ? undefined
+    : (windowChars ?? (initialDetector?.type === 'regex' && initialDetector.window_chars ? initialDetector.window_chars : undefined));
   return {
     ok: true,
     spec: {
@@ -548,8 +576,8 @@ export function buildDetectorSpecFromForm(args: {
       pattern: pat,
       ...(keepFlags ? { flags: keepFlags } : {}),
       ...(detectorLabel.trim() ? { label: detectorLabel.trim() } : {}),
-      ...(keepMinWin ? { min_in_window: keepMinWin } : {}),
-      ...(keepWinChars ? { window_chars: keepWinChars } : {}),
+      ...(keepMinWin && keepMinWin > 1 ? { min_in_window: keepMinWin } : {}),
+      ...(keepWinChars && keepMinWin && keepMinWin > 1 ? { window_chars: keepWinChars } : {}),
     },
   };
 }
@@ -567,6 +595,10 @@ function DetectorFields({
   onRegexPattern,
   detectorLabel,
   onDetectorLabel,
+  minInWindow,
+  onMinInWindow,
+  windowChars,
+  onWindowChars,
 }: {
   mode: DetectorMode;
   onMode: (m: DetectorMode) => void;
@@ -580,6 +612,10 @@ function DetectorFields({
   onRegexPattern: (v: string) => void;
   detectorLabel: string;
   onDetectorLabel: (v: string) => void;
+  minInWindow: string;
+  onMinInWindow: (v: string) => void;
+  windowChars: string;
+  onWindowChars: (v: string) => void;
 }) {
   const autoPreview = inferDetectorFromStatement(statement.trim(), kind) as StyleDetectorSpec | null;
   const autoBadge = describeDetectorBadge(autoPreview);
@@ -679,6 +715,23 @@ function DetectorFields({
           />
         </>
       )}
+
+      {(mode === 'regex' || mode === 'keywords' || mode === 'builtin') && (
+        <>
+          <label>窗口最少命中</label>
+          <input
+            value={minInWindow}
+            onInput={(e) => onMinInWindow(inputValue(e))}
+            placeholder="可选，≥2 时启用滑动窗口密度阈值"
+          />
+          <label>窗口字数</label>
+          <input
+            value={windowChars}
+            onInput={(e) => onWindowChars(inputValue(e))}
+            placeholder="可选，40–2000，默认 320"
+          />
+        </>
+      )}
     </>
   );
 }
@@ -712,6 +765,8 @@ function NewRuleForm({
   const [builtinId, setBuiltinId] = useState<BuiltinDetectorId>('capital_metonymy');
   const [regexPattern, setRegexPattern] = useState('');
   const [detectorLabel, setDetectorLabel] = useState('');
+  const [minInWindow, setMinInWindow] = useState('');
+  const [windowChars, setWindowChars] = useState('');
   const [saving, setSaving] = useState(false);
   const [err, setErr] = useState<string | null>(null);
 
@@ -730,6 +785,8 @@ function NewRuleForm({
       builtinId,
       regexPattern,
       detectorLabel,
+      minInWindow: minInWindow.trim() ? Number(minInWindow) : undefined,
+      windowChars: windowChars.trim() ? Number(windowChars) : undefined,
     });
     if (!detBuilt.ok) return setErr(detBuilt.error);
     setSaving(true);
@@ -797,6 +854,10 @@ function NewRuleForm({
           onRegexPattern={setRegexPattern}
           detectorLabel={detectorLabel}
           onDetectorLabel={setDetectorLabel}
+          minInWindow={minInWindow}
+          onMinInWindow={setMinInWindow}
+          windowChars={windowChars}
+          onWindowChars={setWindowChars}
         />
         <label>作用域</label>
         <select value={level} onChange={(e) => setLevel(inputValue(e) as StyleScopeLevel)}>
@@ -1048,21 +1109,27 @@ function initialDetectorFormState(det: StyleDetectorSpec | null | undefined): {
   builtinId: BuiltinDetectorId;
   regexPattern: string;
   detectorLabel: string;
+  minInWindow: string;
+  windowChars: string;
 } {
   if (!det) {
-    return { mode: 'none', builtinId: 'capital_metonymy', regexPattern: '', detectorLabel: '' };
+    return { mode: 'none', builtinId: 'capital_metonymy', regexPattern: '', detectorLabel: '', minInWindow: '', windowChars: '' };
   }
   if (det.type === 'builtin') {
     const id = (BUILTIN_DETECTOR_IDS as readonly string[]).includes(det.id)
       ? (det.id as BuiltinDetectorId)
       : 'capital_metonymy';
-    return { mode: 'builtin', builtinId: id, regexPattern: '', detectorLabel: '' };
+    const minWin = typeof det.params?.min_in_window === 'number' ? String(det.params.min_in_window) : '';
+    const winChars = typeof det.params?.window_chars === 'number' ? String(det.params.window_chars) : '';
+    return { mode: 'builtin', builtinId: id, regexPattern: '', detectorLabel: '', minInWindow: minWin, windowChars: winChars };
   }
   return {
     mode: 'regex',
     builtinId: 'capital_metonymy',
     regexPattern: det.pattern,
     detectorLabel: det.label ?? '',
+    minInWindow: det.min_in_window ? String(det.min_in_window) : '',
+    windowChars: det.window_chars ? String(det.window_chars) : '',
   };
 }
 
@@ -1096,6 +1163,8 @@ function RuleEditForm({
   const [builtinId, setBuiltinId] = useState<BuiltinDetectorId>(initDet.builtinId);
   const [regexPattern, setRegexPattern] = useState(initDet.regexPattern);
   const [detectorLabel, setDetectorLabel] = useState(initDet.detectorLabel);
+  const [minInWindow, setMinInWindow] = useState(initDet.minInWindow);
+  const [windowChars, setWindowChars] = useState(initDet.windowChars);
   const [saving, setSaving] = useState(false);
   const [err, setErr] = useState<string | null>(null);
 
@@ -1115,6 +1184,8 @@ function RuleEditForm({
     setBuiltinId(nextDet.builtinId);
     setRegexPattern(nextDet.regexPattern);
     setDetectorLabel(nextDet.detectorLabel);
+    setMinInWindow(nextDet.minInWindow);
+    setWindowChars(nextDet.windowChars);
   }, [mode, rule.id, rule.version, rule.updated_at, rule.statement, rule.rule_kind, rule.applies_when, rule.exceptions, rule.scope_level, rule.journal_id, rule.section_type, rule.severity, rule.exempt_section_types, rule.detector]);
 
   const levels = SCOPE_ORDER.filter((l) => l !== 'project' || Boolean(rule.project_id));
@@ -1135,6 +1206,8 @@ function RuleEditForm({
             builtinId,
             regexPattern,
             detectorLabel,
+            minInWindow: minInWindow.trim() ? Number(minInWindow) : null,
+            windowChars: windowChars.trim() ? Number(windowChars) : null,
             initialDetector: rule.detector,
           })
         : { ok: true as const, spec: undefined };
@@ -1193,6 +1266,10 @@ function RuleEditForm({
               onRegexPattern={setRegexPattern}
               detectorLabel={detectorLabel}
               onDetectorLabel={setDetectorLabel}
+              minInWindow={minInWindow}
+              onMinInWindow={setMinInWindow}
+              windowChars={windowChars}
+              onWindowChars={setWindowChars}
             />
           </>
         )}
