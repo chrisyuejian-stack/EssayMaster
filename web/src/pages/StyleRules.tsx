@@ -505,8 +505,8 @@ export function buildDetectorSpecFromForm(args: {
   builtinId: BuiltinDetectorId;
   regexPattern: string;
   detectorLabel: string;
-  minInWindow?: number;
-  windowChars?: number;
+  minInWindow?: number | null;
+  windowChars?: number | null;
   initialDetector?: StyleDetectorSpec | null;
 }): { ok: true; spec: StyleDetectorSpec | null | undefined } | { ok: false; error: string } {
   const { mode, statement, kind, keywordsText, builtinId, regexPattern, detectorLabel, initialDetector } = args;
@@ -518,6 +518,7 @@ export function buildDetectorSpecFromForm(args: {
     typeof args.windowChars === 'number' && Number.isInteger(args.windowChars) && args.windowChars >= 40 && args.windowChars <= 2000
       ? args.windowChars
       : undefined;
+  const clearMinWindow = args.minInWindow === null || args.minInWindow === 1;
   const windowPatch =
     minInWindow && minInWindow > 1
       ? { min_in_window: minInWindow, window_chars: windowChars ?? 320 }
@@ -532,10 +533,14 @@ export function buildDetectorSpecFromForm(args: {
       initialDetector?.type === 'builtin' && initialDetector.id === builtinId && initialDetector.params
         ? { ...initialDetector.params }
         : {};
+    if (clearMinWindow) {
+      delete keepParams.min_in_window;
+      delete keepParams.window_chars;
+    }
     const params = {
       ...keepParams,
       ...(minInWindow && minInWindow > 1 ? { min_in_window: minInWindow } : {}),
-      ...(windowChars ? { window_chars: windowChars } : {}),
+      ...(windowChars && !clearMinWindow ? { window_chars: windowChars } : {}),
     };
     return {
       ok: true,
@@ -558,10 +563,12 @@ export function buildDetectorSpecFromForm(args: {
   if (why) return { ok: false, error: `正则校验未通过：${why}` };
   const sameInitialRegex = initialDetector?.type === 'regex' && initialDetector.pattern === pat;
   const keepFlags = sameInitialRegex && initialDetector.flags ? initialDetector.flags : undefined;
-  const keepMinWin =
-    minInWindow ?? (initialDetector?.type === 'regex' && initialDetector.min_in_window ? initialDetector.min_in_window : undefined);
-  const keepWinChars =
-    windowChars ?? (initialDetector?.type === 'regex' && initialDetector.window_chars ? initialDetector.window_chars : undefined);
+  const keepMinWin = clearMinWindow
+    ? undefined
+    : (minInWindow ?? (initialDetector?.type === 'regex' && initialDetector.min_in_window ? initialDetector.min_in_window : undefined));
+  const keepWinChars = clearMinWindow
+    ? undefined
+    : (windowChars ?? (initialDetector?.type === 'regex' && initialDetector.window_chars ? initialDetector.window_chars : undefined));
   return {
     ok: true,
     spec: {
@@ -1199,8 +1206,8 @@ function RuleEditForm({
             builtinId,
             regexPattern,
             detectorLabel,
-            minInWindow: minInWindow.trim() ? Number(minInWindow) : undefined,
-            windowChars: windowChars.trim() ? Number(windowChars) : undefined,
+            minInWindow: minInWindow.trim() ? Number(minInWindow) : null,
+            windowChars: windowChars.trim() ? Number(windowChars) : null,
             initialDetector: rule.detector,
           })
         : { ok: true as const, spec: undefined };

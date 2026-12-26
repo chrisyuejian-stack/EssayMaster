@@ -323,11 +323,13 @@ function runBuiltin(id: BuiltinDetectorId, text: string, params: Record<string, 
           const before = text.slice(Math.max(0, idx - 6), idx);
           // 排除外文术语对照（如 “准民用基础设施”（квазигражданская...））、专有工程/星座/型号/法规名、专指理论概念与直接引证
           if (/^[（(][A-Za-z\u0400-\u04FF]/.test(after) || /^\s*\[\[/.test(after)) continue;
-          if (PROPER_QUOTE_AFTER_RE.test(after) || QUOTED_DEFINITIONAL_AFTER_RE.test(after)) continue;
           if (/(?:称为|定义为|界定为|即所谓|提出所谓)$/.test(before)) continue;
           if (/[A-Za-z0-9\u0400-\u04FF]/.test(inner)) continue;
-          if (QUOTED_PROPER_CONCEPT_INNER_RE.test(inner)) continue;
-          if (QUOTED_METAPHOR_RE.test(inner) || ABSTRACT_NOUN_TAIL.test(inner) || QUOTED_AI_SLOGAN_INNER_RE.test(inner)) {
+          const slogan = QUOTED_AI_SLOGAN_INNER_RE.test(inner);
+          // 咨询腔伪概念即使后接“战略/计划/系统”等专名后缀也不得豁免；真实专名仍走后缀白名单
+          if (!slogan && (PROPER_QUOTE_AFTER_RE.test(after) || QUOTED_DEFINITIONAL_AFTER_RE.test(after))) continue;
+          if (!slogan && QUOTED_PROPER_CONCEPT_INNER_RE.test(inner)) continue;
+          if (QUOTED_METAPHOR_RE.test(inner) || ABSTRACT_NOUN_TAIL.test(inner) || slogan) {
             hits.push({ excerpt: sentenceAt(text, idx), index: idx, match: m[0] });
           }
         }

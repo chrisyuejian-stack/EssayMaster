@@ -2570,6 +2570,8 @@ async function fetchSuggestRewriteCardPool(
   };
 
   if (opts.journalId) take(await run([`${journalExpr} = ?`], [opts.journalId], 40));
+  // 无论原文是否含排他/边界线索，都按修辞动作各取代表卡，避免新近排序饿死旧的同动作主流 C 刊卡
+  take(await fetchMoveDiverseRewriteCards(db, opts));
   if (opts.preferBoundaryMoves) {
     take(
       await run(
@@ -2586,6 +2588,58 @@ async function fetchSuggestRewriteCardPool(
     take(await run([], [], 50));
   }
   return out.slice(0, 120);
+}
+
+async function fetchMoveDiverseRewriteCards(
+  db: D1Database,
+  opts: {
+    lang: 'zh' | 'en';
+    sectionType: SectionType | null;
+    journalId: string | null;
+    targetIsWep: boolean;
+  },
+): Promise<SuggestRewriteCardRow[]> {
+  const where = ["sc.review_status != 'rejected'", 'sc.language = ?', 't.name IS NOT NULL'];
+  const binds: unknown[] = [opts.lang];
+  if (opts.sectionType) {
+    where.push('sc.section_type = ?');
+    binds.push(opts.sectionType);
+  }
+  if (!opts.targetIsWep) {
+    where.push("(coalesce(sc.journal_id, p.journal_id, '') != 'jn_zh_001' AND coalesce(j.name_zh, '') != '世界经济与政治')");
+  }
+  const journalExpr = 'coalesce(sc.journal_id, p.journal_id)';
+  const { results } = await db
+    .prepare(
+      `SELECT id, paper_id, journal_id, abstract_skeleton, original_excerpt, connectors, usage_notes,
+              excerpt_pdf_page, review_status, move_name, paper_title, pub_year, paper_status,
+              printed_page, journal, journal_tier, has_approved_model
+       FROM (
+         SELECT sc.id, sc.paper_id, ${journalExpr} AS journal_id, sc.abstract_skeleton, sc.original_excerpt, sc.connectors, sc.usage_notes,
+                sc.excerpt_pdf_page, sc.review_status, t.name AS move_name,
+                p.title AS paper_title, p.pub_year, p.status AS paper_status,
+                pg.printed_page, j.name_zh AS journal, j.tier AS journal_tier,
+                EXISTS (SELECT 1 FROM theory_models tm WHERE tm.paper_id = p.id AND tm.review_status = 'approved') AS has_approved_model,
+                ROW_NUMBER() OVER (
+                  PARTITION BY t.name
+                  ORDER BY CASE WHEN ${journalExpr} = ? THEN 0 ELSE 1 END,
+                           CASE sc.review_status WHEN 'approved' THEN 0 ELSE 1 END,
+                           CASE p.status WHEN 'reviewed' THEN 0 WHEN 'style_done' THEN 1 ELSE 2 END,
+                           sc.updated_at DESC
+                ) AS rn
+         FROM style_cards sc
+         JOIN papers p ON p.id = sc.paper_id
+         LEFT JOIN journals j ON j.id = ${journalExpr}
+         LEFT JOIN taxonomy_terms t ON t.id = sc.move_term_id
+         LEFT JOIN paper_pages pg ON pg.paper_id = sc.paper_id AND pg.pdf_page = sc.excerpt_pdf_page
+         WHERE ${where.join(' AND ')}
+       ) ranked
+       WHERE rn <= 2
+       LIMIT 40`,
+    )
+    .bind(opts.journalId ?? '', ...binds)
+    .all<SuggestRewriteCardRow>();
+  return results;
 }
 
 const SILENT_NON_DEGRADATION_RULES = [

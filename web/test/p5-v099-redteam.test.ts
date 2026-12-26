@@ -117,12 +117,16 @@ describe('v0.9.10 红队回归：v0.9.6–v0.9.9 增量缺陷加固', () => {
     const spec = { type: 'builtin' as const, id: 'quoted_abstract_and_vague' as const };
     expect(runDetector(spec, '形成了“全方位赋能”的战略格局。').hits.map((h) => h.match)).toEqual(['“全方位赋能”']);
     expect(runDetector(spec, '实现了“闭环跃升”机制。').hits.map((h) => h.match)).toEqual(['“闭环跃升”']);
+    expect(runDetector(spec, '形成了“全方位赋能”战略格局。').hits.map((h) => h.match)).toEqual(['“全方位赋能”']);
+    expect(runDetector(spec, '推进“闭环跃升”战略。').hits.map((h) => h.match)).toEqual(['“闭环跃升”']);
+    expect(runDetector(spec, '打造“全方位赋能”计划。').hits.map((h) => h.match)).toEqual(['“全方位赋能”']);
     for (const text of [
       '依托“北溪-2”管道输送天然气。',
       '部署“星链”（Starlink）低轨星座。',
       '曝光“棱镜”计划。',
       '“五眼联盟”共享情报。',
       '推进“北斗”系统建设。',
+      '美国试图通过“新门罗主义”构建的“美洲堡垒”战略遭遇结构性冲击。',
     ]) {
       expect(runDetector(spec, text).hits, text).toHaveLength(0);
     }
@@ -135,8 +139,14 @@ describe('v0.9.10 红队回归：v0.9.6–v0.9.9 增量缺陷加固', () => {
     expect(detectSkeletonFactLeaks('后者虽强调[约束]，前者指出[缺口]。')).toEqual([]);
     expect(detectSkeletonFactLeaks('随后指出[机制]如何传导。')).toEqual([]);
     expect(detectSkeletonFactLeaks('学者认为[命题]仍待检验。')).toEqual([]);
+    expect(detectSkeletonFactLeaks('参战各国随后指出[缺口]。')).toEqual([]);
+    expect(detectSkeletonFactLeaks('研究已经指出[机制]。')).toEqual([]);
+    expect(detectSkeletonFactLeaks('各方已经强调[约束]。')).toEqual([]);
+    expect(detectSkeletonFactLeaks('双方再次指出[问题]。')).toEqual([]);
+    expect(detectSkeletonFactLeaks('学界进一步指出[缺口]。')).toEqual([]);
     expect(detectSkeletonFactLeaks('一战结束后[体系]重组。').join('')).toMatch(/一战/);
     expect(detectSkeletonFactLeaks('基辛格认为[行为体]应当[行动]。').join('')).toMatch(/基辛格/);
+    expect(detectSkeletonFactLeaks('基辛格已经认为[行为体]应当[行动]。').join('')).toMatch(/基辛格/);
   });
 
   it('英文句点与法案缩写不触发句法碎化；地道因果改写不被误判 causal_flattened', () => {
@@ -258,6 +268,24 @@ describe('v0.9.10 红队回归：v0.9.6–v0.9.9 增量缺陷加固', () => {
       section_type: 'theory_framework',
     });
     expect(pooled.journal_paths.some((p) => p.rhetorical_move === '竞争性解释排他')).toBe(true);
+
+    const jss = (await findJournalByName(db, '国际安全研究'))!;
+    const causalPid = await seedCard(db, {
+      sha256: 'e'.repeat(64),
+      journalId: jss.id,
+      title: '旧因果修辞卡论文',
+      language: 'zh',
+      excerpt: '受制于供应链封锁与跨部门协调壁垒，主管部门唯有通过预算倾斜方能维持威慑底线，进而引发常规项目收缩。',
+      skeleton: '受制于 [封锁] 与 [壁垒]，[主管部门] 唯有通过 [预算倾斜] 方能维持 [底线]，进而引发 [收缩]。',
+      move: '过程追踪证据锚定',
+    });
+    await db.prepare(`UPDATE style_cards SET updated_at = '2018-01-01T00:00:00.000Z' WHERE paper_id = ?`).bind(causalPid).run();
+    const noCue = await suggestRewrites(db, {
+      text: '在外部封锁条件下，该国通过预算优先配置维持战略侦察能力，并由此塑造常规科研项目的阶段性收缩。',
+      journal: '外交评论',
+      section_type: 'theory_framework',
+    });
+    expect(noCue.journal_paths.some((p) => p.rhetorical_move === '过程追踪证据锚定')).toBe(true);
   });
 
   it('空库仅有《世界经济与政治》样本时，主投其他刊仍可末位回退并附 register_caution', async () => {
@@ -354,5 +382,31 @@ describe('v0.9.10 红队回归：v0.9.6–v0.9.9 增量缺陷加固', () => {
       patch: { statement: '正文密集使用进一步、仍、逐渐等弱化限定时需要复核其论证功能' },
     });
     expect(updated.rule.detector).toMatchObject({ type: 'regex', pattern: '进一步|仍|逐渐', min_in_window: 3, window_chars: 220 });
+
+    const cleared = buildDetectorSpecFromForm({
+      mode: 'regex',
+      statement: created.rule.statement,
+      kind: 'avoid',
+      keywordsText: '',
+      builtinId: 'cliche_phrases',
+      regexPattern: '进一步|仍|逐渐',
+      detectorLabel: '',
+      minInWindow: null,
+      windowChars: null,
+      initialDetector: { type: 'regex', pattern: '进一步|仍|逐渐', min_in_window: 3, window_chars: 220 },
+    });
+    expect(cleared.ok && cleared.spec).toEqual({ type: 'regex', pattern: '进一步|仍|逐渐' });
+
+    const keptOnStatementOnly = buildDetectorSpecFromForm({
+      mode: 'regex',
+      statement: '只改表述不改窗口',
+      kind: 'avoid',
+      keywordsText: '',
+      builtinId: 'cliche_phrases',
+      regexPattern: '进一步|仍|逐渐',
+      detectorLabel: '',
+      initialDetector: { type: 'regex', pattern: '进一步|仍|逐渐', min_in_window: 3, window_chars: 220 },
+    });
+    expect(keptOnStatementOnly.ok && keptOnStatementOnly.spec).toMatchObject({ min_in_window: 3, window_chars: 220 });
   });
 });
