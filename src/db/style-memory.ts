@@ -1351,8 +1351,11 @@ export async function annotateCards(db: D1Database, cardIds: string[], applicabl
   return out;
 }
 
-/** 按偏好重排卡片：排除最高抑制等级的张力卡，其余按偏好分稳定排序。 */
-export function rerankCards<T extends { id: string }>(cards: T[], ann: Map<string, CardAnnotation>): { kept: T[]; excluded: string[] } {
+/** 按期刊主基准层级与次要偏好重排卡片：排除最高抑制等级的张力卡，优先尊重 tier_rank（目标刊 > 主流非WEP核心C刊 > WEP次要参考），同层级内再参考个人偏好分。 */
+export function rerankCards<T extends { id: string; tier_rank?: number }>(
+  cards: T[],
+  ann: Map<string, CardAnnotation>,
+): { kept: T[]; excluded: string[] } {
   const excluded: string[] = [];
   const kept = cards
     .map((c, i) => ({ c, i, a: ann.get(c.id) }))
@@ -1363,7 +1366,7 @@ export function rerankCards<T extends { id: string }>(cards: T[], ann: Map<strin
       }
       return true;
     })
-    .sort((x, y) => (y.a?.preference_score ?? 0) - (x.a?.preference_score ?? 0) || x.i - y.i)
+    .sort((x, y) => (x.c.tier_rank ?? 0) - (y.c.tier_rank ?? 0) || (y.a?.preference_score ?? 0) - (x.a?.preference_score ?? 0) || x.i - y.i)
     .map(({ c }) => c);
   return { kept, excluded };
 }
@@ -1416,10 +1419,10 @@ export interface StylePack {
 
 const ARBITRATION_ORDER = [
   '① 引证零幻觉与证据台账（[[E..]]、needs_user 禁引、直接引语须核验）',
-  '② 反照抄文法卡原句',
-  '③ Jasmine 生效的行文规则（作用域越具体越优先）',
-  '④ 期刊档案红线与结构',
-  '⑤ 文法卡句法骨架（与规则冲突的卡片只借推进结构）',
+  '② 反照抄文法卡原句史实（只学句法推进与复句组织，不抄具体史实）',
+  '③ 目标期刊风格档案与库内 C 刊重要文章真实文法/句法（去模板保深的第一主基准；《世界经济与政治》仅投该刊时重点参考，投其他刊时次要考虑）',
+  '④ 章节结构与自然段四步论证弧线（对齐库内 C 刊同章节复句密度与衔接节奏）',
+  '⑤ Jasmine 个人行文规则与改写正反例（次要辅助纠偏边界：规避首都借代与高频套话堆叠，不覆盖 C 刊成熟学术表达）',
   '⑥ 模型默认写作习惯',
 ];
 
@@ -2466,11 +2469,11 @@ export async function checkFirstDraftFrameworkLanding(
 // ---------------------------------------------------------------------------
 
 const SILENT_NON_DEGRADATION_RULES = [
-  '1. 不压扁中介机制：保留 X → M → Y 的中间传导环节（如制度筛选、资源配置或权限衔接），严禁缩句为“X 对 Y 有影响”的浅白因果。',
-  '2. 不抹除排他与边界命题：原段中的竞争性解释排除句（如“不能仅由……解释”“并非充分解释”）与证据效力/条件限定句（如“尚不足以证明……”“受制于/有赖于……”）必须保留核心命题张力。',
-  '3. 不泛化专业概念与一手事实颗粒度：保留库内理论概念与法案/许可的精确技术法律限定（如具体授权范围、文号、分析概念界定），严禁替换为日常上位泛词。',
-  '4. 不把厚重学术复句切碎成口水短句：消除连续排比清单与模板套话，但须遵循 paragraph_arc 的段落四步推进弧线与句长基线，保持“带让步/条件/范围限定从句 + 专业概念主干 + 强因果谓语”的核心期刊学术书面语质感。',
-  '5. 静默强制执行：以上核对在内部完成后直接向 Jasmine 输出干净改写正文，严禁在对话中附“已保留概念清单”或自检汇报刷屏。',
+  '1. 【第一主基准：重点学习库内 C 刊重要文章真实文法与句法】去模板腔且不降学理深度的首要标准，是向 journal_paths 中目标期刊及库内主流 CSSCI 核心期刊重要文章学习句法推进骨架、分句衔接逻辑与 reference_only_excerpt 的学术书面语密度；特别注意：《世界经济与政治》风格高度理论化独特，仅在主投《世界经济与政治》时重点参考，投其他期刊时次要考虑该刊风格。',
+  '2. 【个人偏好次要护栏】Jasmine 的个人行文规则（applicable_rules）与历史改写范例（your_exemplars）作为次要辅助纠偏边界（主要用于规避首都借代与高频模板堆叠），次要考虑，不得喧宾夺主覆盖库内 C 刊重要文章的成熟学术句式。',
+  '3. 【不压扁中介机制与排他/边界命题】完整保留 X → M → Y 的中间传导环节、竞争性解释排除句（如“不能仅由……解释”“并非充分解释”）与条件/证据效力限定句（如“尚不足以证明……”“受制于/有赖于……”），严禁缩句为“X 对 Y 有影响”的浅白判断。',
+  '4. 【不泛化专业颗粒度、不切碎厚重学术复句】保留库内理论概念与法案/文号的精确限定，遵循 paragraph_arc 段落四步弧线与句长基线，保持“带让步/条件/范围限定从句 + 专业概念主干 + 强因果谓语”的 C 刊复句质感，切忌切成口水短句。',
+  '5. 【静默强制执行】以上核对在内部完成后直接向 Jasmine 输出干净改写正文，严禁在对话中附“已保留概念清单”或自检汇报刷屏。',
 ];
 
 export async function suggestRewrites(
@@ -2489,7 +2492,12 @@ export async function suggestRewrites(
   const text = input.text.trim();
   if (countChars(text) < 10) throw new DomainValidationError('invalid_content', '请提供至少一句完整的待改文字。');
   let journalId = input.journal_id ?? null;
-  if (!journalId && input.journal) journalId = (await resolveJournalId(db, input.journal, null)).id;
+  let targetJournalName: string | null = null;
+  if (!journalId && input.journal) {
+    const resolved = await resolveJournalId(db, input.journal, null);
+    journalId = resolved.id;
+    targetJournalName = resolved.name;
+  }
 
   let projectAnchors: ProjectAcademicAnchors | null = null;
   if (input.project_id) {
@@ -2498,12 +2506,18 @@ export async function suggestRewrites(
     if (!journalId) journalId = parseJson<string[]>(p.target_journal_ids, [])[0] ?? null;
     projectAnchors = await loadProjectAcademicAnchors(db, p.id, { section_key: input.section_key ?? null, text });
   }
+  if (journalId && !targetJournalName) {
+    const jRow = await db.prepare('SELECT name_zh FROM journals WHERE id = ?').bind(journalId).first<{ name_zh: string }>();
+    targetJournalName = jRow?.name_zh ?? null;
+  }
+  const targetIsWep = Boolean(journalId === 'jn_zh_001' || targetJournalName === '世界经济与政治');
 
   const resolvedSectionType: SectionType | null = input.section_type ?? projectAnchors?.section_plan?.section_type ?? null;
+  const lang = input.language ?? 'zh';
   const ctx: StyleContext = {
     journal_id: journalId,
     section_type: resolvedSectionType,
-    language: input.language ?? 'zh',
+    language: lang,
     project_id: input.project_id ?? null,
   };
   const [evaluation, applicable, archBlueprint] = await Promise.all([
@@ -2512,30 +2526,54 @@ export async function suggestRewrites(
     resolvedSectionType
       ? buildSectionArchitectureBlueprint(db, {
           journal_id: journalId,
+          journal_name: targetJournalName,
           section_type: resolvedSectionType,
-          language: (input.language ?? 'zh') as 'zh' | 'en',
+          language: lang,
         })
       : Promise.resolve(null),
   ]);
 
-  // 目标期刊同章节的推进路径（优先已认可、无张力、偏好分高的卡片，附原刊语域原句供对齐学术书面语厚度）
-  const where = ["sc.review_status != 'rejected'"];
-  const binds: unknown[] = [];
-  if (journalId) (where.push('sc.journal_id = ?'), binds.push(journalId));
-  if (ctx.section_type) (where.push('sc.section_type = ?'), binds.push(ctx.section_type));
+  const conceptPool = projectAnchors?.concept_pool ?? [];
+  const sourcePassageLocks: SubstantiveMarkers = extractSubstantiveMarkers(text, conceptPool);
+
+  // 联合召回「目标期刊 + 库内主流 C 刊重要文章」真实文法路径：
+  // 1) 主投《世界经济与政治》时重点召回该刊；2) 主投其他刊或未指定时，优先目标刊与主流非《世界经济与政治》CSSCI 核心期刊重要文章（reviewed / 含认可理论模型），《世界经济与政治》降为次要参考
+  const where = ["sc.review_status != 'rejected'", 'sc.language = ?'];
+  const binds: unknown[] = [lang];
+  if (ctx.section_type) {
+    where.push('sc.section_type = ?');
+    binds.push(ctx.section_type);
+  }
   const { results: cards } = await db
     .prepare(
-      `SELECT sc.id, sc.abstract_skeleton, sc.original_excerpt, sc.connectors, sc.usage_notes, sc.excerpt_pdf_page, sc.review_status, t.name AS move_name,
-              p.title AS paper_title, p.pub_year, pg.printed_page, j.name_zh AS journal
-       FROM style_cards sc JOIN papers p ON p.id = sc.paper_id LEFT JOIN journals j ON j.id = sc.journal_id
+      `SELECT sc.id, sc.paper_id, sc.journal_id, sc.abstract_skeleton, sc.original_excerpt, sc.connectors, sc.usage_notes,
+              sc.excerpt_pdf_page, sc.review_status, t.name AS move_name,
+              p.title AS paper_title, p.pub_year, p.status AS paper_status,
+              pg.printed_page, j.name_zh AS journal, j.tier AS journal_tier,
+              EXISTS (SELECT 1 FROM theory_models tm WHERE tm.paper_id = p.id AND tm.review_status = 'approved') AS has_approved_model
+       FROM style_cards sc
+       JOIN papers p ON p.id = sc.paper_id
+       LEFT JOIN journals j ON j.id = sc.journal_id
        LEFT JOIN taxonomy_terms t ON t.id = sc.move_term_id
        LEFT JOIN paper_pages pg ON pg.paper_id = sc.paper_id AND pg.pdf_page = sc.excerpt_pdf_page
        WHERE ${where.join(' AND ')}
-       ORDER BY CASE sc.review_status WHEN 'approved' THEN 0 ELSE 1 END, sc.updated_at DESC LIMIT 60`,
+       ORDER BY
+         CASE WHEN sc.journal_id = ? THEN 0
+              WHEN (? = 0 AND (sc.journal_id = 'jn_zh_001' OR j.name_zh = '世界经济与政治')) THEN 3
+              WHEN j.tier IN ('CSSCI', 'SSCI') THEN 1
+              WHEN j.tier = 'CSSCI_EXT' THEN 2
+              ELSE 4
+         END,
+         CASE sc.review_status WHEN 'approved' THEN 0 ELSE 1 END,
+         CASE p.status WHEN 'reviewed' THEN 0 WHEN 'style_done' THEN 1 ELSE 2 END,
+         sc.updated_at DESC
+       LIMIT 90`,
     )
-    .bind(...binds)
+    .bind(...binds, journalId ?? '', targetIsWep ? 1 : 0)
     .all<{
       id: string;
+      paper_id: string;
+      journal_id: string | null;
       abstract_skeleton: string;
       original_excerpt: string;
       connectors: string;
@@ -2545,22 +2583,53 @@ export async function suggestRewrites(
       move_name: string | null;
       paper_title: string;
       pub_year: number | null;
+      paper_status: string;
       printed_page: string | null;
       journal: string | null;
+      journal_tier: string | null;
+      has_approved_model: number;
     }>();
+
   const ann = await annotateCards(db, cards.map((c) => c.id), applicable);
   const triggered = new Set(evaluation.triggered_rule_ids);
+  const hasRulingOut = sourcePassageLocks.ruling_out_clauses.length > 0;
+  const hasBoundary = sourcePassageLocks.boundary_clauses.length > 0;
+
   const scored = cards
     .filter((c) => !ann.get(c.id)?.excluded)
     .map((c) => {
       const a = ann.get(c.id)!;
+      const isTarget = Boolean(journalId && c.journal_id === journalId);
+      const cardIsWep = Boolean(c.journal_id === 'jn_zh_001' || c.journal === '世界经济与政治');
       const conflictsWithTriggered = a.tension.some((t) => triggered.has(t.rule_id));
-      return { c, a, score: a.preference_score - (conflictsWithTriggered ? 5 : 0) + (c.review_status === 'approved' ? 1 : 0) };
+
+      // 主权重：目标刊 > 主流非WEP核心C刊重要文章 > 其他非WEP > WEP次要参考
+      let corpusScore = 0;
+      if (isTarget) corpusScore += 14;
+      if (cardIsWep && !targetIsWep) corpusScore -= 9;
+      if (c.journal_tier === 'CSSCI' || c.journal_tier === 'SSCI') corpusScore += 5;
+      else if (c.journal_tier === 'CSSCI_EXT') corpusScore += 3;
+      if (c.paper_status === 'reviewed') corpusScore += 3;
+      else if (c.paper_status === 'style_done') corpusScore += 1.5;
+      if (c.has_approved_model) corpusScore += 2;
+      if (c.review_status === 'approved') corpusScore += 2;
+
+      const mv = c.move_name ?? '';
+      if (hasRulingOut && /排他|黑箱|商榷|批判/.test(mv)) corpusScore += 2;
+      if (hasBoundary && /局限|边界|折现|条件/.test(mv)) corpusScore += 2;
+      if (/因果|过程追踪|操作化/.test(mv)) corpusScore += 1.5;
+
+      // 次要权重：Jasmine 的个人卡片偏好分只作同级微调（×0.4），冲突提示减分但低于C刊层级差
+      const secondaryPersonalAdjust = a.preference_score * 0.4 - (conflictsWithTriggered ? 2.5 : 0);
+      return { c, a, cardIsWep, isTarget, score: corpusScore + secondaryPersonalAdjust };
     })
     .sort((x, y) => y.score - x.score);
+
   const seenMoves = new Set<string>();
+  const seenPapers = new Set<string>();
   const paths: {
     card_id: string;
+    match_role: '目标期刊示范' | '库内主流C刊重要文章示范' | '《世界经济与政治》次要参考';
     rhetorical_move: string | null;
     path: string;
     connectors: string[];
@@ -2575,12 +2644,21 @@ export async function suggestRewrites(
       printed_page: string | null;
     };
   }[] = [];
-  for (const { c, a } of scored) {
+
+  for (const { c, a, cardIsWep, isTarget } of scored) {
+    if (seenPapers.has(c.paper_id) && scored.length > 5) continue;
     const mv = c.move_name ?? c.id;
-    if (seenMoves.has(mv) && scored.length > 3) continue;
+    if (seenMoves.has(mv) && scored.length > 6) continue;
+    seenPapers.add(c.paper_id);
     seenMoves.add(mv);
+    const matchRole = isTarget
+      ? '目标期刊示范'
+      : cardIsWep && !targetIsWep
+        ? '《世界经济与政治》次要参考'
+        : '库内主流C刊重要文章示范';
     paths.push({
       card_id: c.id,
+      match_role: matchRole,
       rhetorical_move: c.move_name,
       path: c.abstract_skeleton,
       connectors: parseJson<string[]>(c.connectors, []),
@@ -2589,17 +2667,18 @@ export async function suggestRewrites(
       tension: a.tension.map((t) => t.guidance),
       reference_only_excerpt: {
         do_not_copy: true,
-        register_note: '专供对齐目标期刊学术书面语的概念密度与单主干复句力度，严禁照搬其中具体事实或连续超过10字的原句。',
+        register_note:
+          cardIsWep && !targetIsWep
+            ? '【次要参考】《世界经济与政治》语域高度理论化与抽象化，非投该刊时仅作次要句法参考；严禁照搬原句事实。'
+            : '【第一主基准】专供重点学习目标刊及库内主流 C 刊重要文章的概念密度、单主干长复句推进结构与书面语质感，严禁照搬其中具体事实或连续超过10字的原句。',
         text: c.original_excerpt,
         source_paper: c.paper_title,
         printed_page: c.printed_page,
       },
     });
-    if (paths.length >= 3) break;
+    if (paths.length >= 5) break;
   }
 
-  const conceptPool = projectAnchors?.concept_pool ?? [];
-  const sourcePassageLocks: SubstantiveMarkers = extractSubstantiveMarkers(text, conceptPool);
   let candidateCheck: {
     style_warnings: string[];
     style_hints: string[];
@@ -2615,13 +2694,19 @@ export async function suggestRewrites(
     };
   }
 
-  const pack = await resolveStylePack(db, ctx, { max_rules: 20, max_exemplars: 3 });
+  const pack = await resolveStylePack(db, ctx, { max_rules: 20, max_exemplars: 2 });
   return {
     diagnosis: {
       warnings: evaluation.warnings,
       hints: evaluation.hints,
       metrics: evaluation.metrics,
       baseline: evaluation.baseline_summary,
+    },
+    style_priority_policy: {
+      primary_benchmark: targetIsWep
+        ? '主投《世界经济与政治》：重点学习《世界经济与政治》及库内 C 刊重要文章的高学理密度文法与因果复句句法。'
+        : `主投${targetJournalName ? `《${targetJournalName}》` : '通用中文核心期刊'}：重点学习目标刊与库内主流 C 刊重要文章的真实文法与复句句法；《世界经济与政治》风格独特，非投该刊时仅作次要考虑。`,
+      secondary_guardrails: 'Jasmine 的个人行文规则（applicable_rules）与历史改写范例（your_exemplars）作次要考虑，仅作为规避首都借代与高频套话堆叠的辅助边界，不覆盖 C 刊成熟学术表达。',
     },
     academic_anchors: {
       source_passage_locks: sourcePassageLocks,
@@ -2642,7 +2727,7 @@ export async function suggestRewrites(
     your_exemplars: pack.exemplars,
     applicable_rules: pack.rules,
     instruction:
-      '静默执行「先锁核、后换骨」：内部对照 academic_anchors 保留原段全部核心学理概念、精确技术/法律限定、中介传导环节及排他/证据边界命题，参照 paragraph_arc 的段落四步推进弧线、journal_paths 的句法骨架与 reference_only_excerpt 学术语域密度重组复句（严禁照搬卡片事实或把学术复句削成浅白口水短句）；在对话中直接输出干净改写正文，不要向 Jasmine 贴自检核对清单。若她不认同某条文风诊断，调用 get_style_conflict_cases 展示库内原文上下文并记录裁决。',
+      '静默执行「C 刊文法主基准 + 先锁核、后换骨」：1) 重点学习 journal_paths 中目标刊及库内主流 C 刊重要文章的句法骨架与 reference_only_excerpt 学术书面语复句结构（非投《世界经济与政治》时次要考虑该刊独特抽象风格）；2) 内部对照 academic_anchors 完整保留核心概念、技术法律限定、中介传导链与排他/边界命题，严禁切成口水短句；3) applicable_rules 与 your_exemplars 仅作次要纠偏护栏；4) 直接输出干净改写正文，严禁向 Jasmine 贴自检核对清单。',
   };
 }
 

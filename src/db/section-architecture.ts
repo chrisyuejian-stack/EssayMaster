@@ -168,22 +168,31 @@ export async function buildSectionArchitectureBlueprint(
     journalName = j?.name_zh ?? null;
   }
 
-  // 1. 拉取已精读论文的 section_outline（优先目标期刊，不足 3 篇时以库内其他中文核心期刊补足参照）
+  const targetIsWep = Boolean(opts.journal_id === 'jn_zh_001' || journalName === '世界经济与政治');
+
+  // 1. 拉取已精读论文的 section_outline（优先目标期刊 → 主流非《世界经济与政治》C刊重要文章 → 次要考虑《世界经济与政治》）
   const { results: outlineRows } = await db
     .prepare(
-      `SELECT p.id, p.title, p.pub_year, p.page_count, p.journal_id, j.name_zh AS journal_name, pa.section_outline
+      `SELECT p.id, p.title, p.pub_year, p.page_count, p.journal_id, j.name_zh AS journal_name, j.tier AS journal_tier, pa.section_outline
        FROM papers p
        JOIN paper_analysis pa ON pa.paper_id = p.id
        LEFT JOIN journals j ON j.id = p.journal_id
        WHERE p.language = ? AND p.status IN ('text_ready', 'triaged', 'theory_done', 'style_done', 'reviewed')
          AND pa.review_status != 'rejected'
          AND pa.section_outline IS NOT NULL AND pa.section_outline != '[]'
-       ORDER BY CASE WHEN p.journal_id = ? THEN 0 ELSE 1 END,
+       ORDER BY CASE
+                  WHEN p.journal_id = ? THEN 0
+                  WHEN (? = 0 AND (p.journal_id = 'jn_zh_001' OR j.name_zh = '世界经济与政治')) THEN 3
+                  WHEN j.tier IN ('CSSCI', 'SSCI') THEN 1
+                  WHEN j.tier = 'CSSCI_EXT' THEN 2
+                  ELSE 4
+                END,
+                CASE p.status WHEN 'reviewed' THEN 0 WHEN 'style_done' THEN 1 ELSE 2 END,
                 CASE pa.review_status WHEN 'approved' THEN 0 ELSE 1 END,
                 p.pub_year DESC
        LIMIT 45`,
     )
-    .bind(lang, opts.journal_id ?? '')
+    .bind(lang, opts.journal_id ?? '', targetIsWep ? 1 : 0)
     .all<{
       id: string;
       title: string;
@@ -191,6 +200,7 @@ export async function buildSectionArchitectureBlueprint(
       page_count: number | null;
       journal_id: string | null;
       journal_name: string | null;
+      journal_tier: string | null;
       section_outline: string;
     }>();
 
@@ -230,7 +240,7 @@ export async function buildSectionArchitectureBlueprint(
     });
   }
 
-  // 2. 拉取句长、段长与并列密度基线（优先目标期刊同章节，缺省回退全库同章节均值）
+  // 2. 拉取句长、段长与并列密度基线（优先目标期刊同章节；回退全库主流 C 刊均值时，非投《世界经济与政治》不混入该刊独特长抽象句基线）
   let avgSentP50 = 38;
   let avgSentP90 = 54;
   let avgParaP50 = 240;
@@ -253,10 +263,21 @@ export async function buildSectionArchitectureBlueprint(
   }
   if (rhythmBasis.includes('通用基线')) {
     const { results: allMetrics } = await db
-      .prepare('SELECT metrics_json FROM journal_style_metrics WHERE section_type = ? LIMIT 30')
+      .prepare(
+        `SELECT m.metrics_json, m.journal_id, j.name_zh, j.tier
+         FROM journal_style_metrics m
+         LEFT JOIN journals j ON j.id = m.journal_id
+         WHERE m.section_type = ?
+         ORDER BY CASE WHEN j.tier IN ('CSSCI', 'SSCI') THEN 0 WHEN j.tier = 'CSSCI_EXT' THEN 1 ELSE 2 END
+         LIMIT 30`,
+      )
       .bind(opts.section_type)
-      .all<{ metrics_json: string }>();
-    const parsedList = allMetrics
+      .all<{ metrics_json: string; journal_id: string; name_zh: string | null; tier: string | null }>();
+    const filteredRows = targetIsWep
+      ? allMetrics
+      : allMetrics.filter((r) => r.journal_id !== 'jn_zh_001' && r.name_zh !== '世界经济与政治');
+    const useRows = filteredRows.length > 0 ? filteredRows : allMetrics;
+    const parsedList = useRows
       .map((r) => parseJson<StyleBaseline | null>(r.metrics_json, null))
       .filter((x): x is StyleBaseline => Boolean(x && x.samples > 0));
     if (parsedList.length > 0) {
@@ -268,15 +289,16 @@ export async function buildSectionArchitectureBlueprint(
       avgSentP90 = Math.round(mean((b) => b.avg_sentence_len?.p90, avgSentP90));
       avgParaP50 = Math.max(160, Math.round(avgSentP50 * 5.5));
       enumP50 = mean((b) => b.densities?.dense_enumeration?.p50, enumP50);
-      rhythmBasis = `库内 ${parsedList.length} 本期刊「${secLabel}」实测均值基线`;
+      rhythmBasis = `库内 ${parsedList.length} 本主流核心期刊「${secLabel}」实测均值基线`;
     }
   }
 
-  // 3. 抽取无规则张力的实质命题起段句法（示范如何不用“首先/值得注意的是”直接进入学术判断）
+  // 3. 抽取无规则张力的实质命题起段句法（优先目标期刊 → 主流非《世界经济与政治》C刊重要文章 → 次要《世界经济与政治》）
   const { results: openerCards } = await db
     .prepare(
       `SELECT sc.abstract_skeleton, t.name AS move_name, j.name_zh AS journal_name
        FROM style_cards sc
+       JOIN papers p ON p.id = sc.paper_id
        LEFT JOIN taxonomy_terms t ON t.id = sc.move_term_id
        LEFT JOIN journals j ON j.id = sc.journal_id
        WHERE sc.language = ? AND sc.section_type = ? AND sc.review_status != 'rejected'
@@ -285,12 +307,19 @@ export async function buildSectionArchitectureBlueprint(
            JOIN style_rules r ON r.id = l.rule_id
            WHERE l.card_id = sc.id AND l.relation = 'tension' AND r.status IN ('active', 'narrowed')
          )
-       ORDER BY CASE sc.review_status WHEN 'approved' THEN 0 ELSE 1 END,
-                CASE WHEN sc.journal_id = ? THEN 0 ELSE 1 END,
+       ORDER BY CASE
+                  WHEN sc.journal_id = ? THEN 0
+                  WHEN (? = 0 AND (sc.journal_id = 'jn_zh_001' OR j.name_zh = '世界经济与政治')) THEN 3
+                  WHEN j.tier IN ('CSSCI', 'SSCI') THEN 1
+                  WHEN j.tier = 'CSSCI_EXT' THEN 2
+                  ELSE 4
+                END,
+                CASE sc.review_status WHEN 'approved' THEN 0 ELSE 1 END,
+                CASE p.status WHEN 'reviewed' THEN 0 WHEN 'style_done' THEN 1 ELSE 2 END,
                 sc.updated_at DESC
-       LIMIT 12`,
+       LIMIT 16`,
     )
-    .bind(lang, opts.section_type, opts.journal_id ?? '')
+    .bind(lang, opts.section_type, opts.journal_id ?? '', targetIsWep ? 1 : 0)
     .all<{ abstract_skeleton: string; move_name: string | null; journal_name: string | null }>();
 
   const seenOpeners = new Set<string>();

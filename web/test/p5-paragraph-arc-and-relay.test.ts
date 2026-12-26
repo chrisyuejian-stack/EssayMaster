@@ -9,16 +9,23 @@ import {
 } from '../../src/db/projects';
 import { upsertAnalysis } from '../../src/db/reading';
 import { diagnoseRelayManuscript } from '../../src/db/relay-diagnosis';
+import { buildSectionArchitectureBlueprint } from '../../src/db/section-architecture';
 import { getSectionBrief } from '../../src/db/section-brief';
 import { saveStyleCardsBatch } from '../../src/db/style';
-import { computeJournalStyleMetrics, suggestRewrites } from '../../src/db/style-memory';
+import {
+  computeJournalStyleMetrics,
+  recordCardSignals,
+  resolveStylePack,
+  suggestRewrites,
+} from '../../src/db/style-memory';
+import { fetchStyleCardsForWriting } from '../../src/db/writing';
 import { diffSubstantiveDepth } from '../../src/domain/style-detectors';
 import { MemoryD1 } from './d1-memory';
 
 const USER = { actor: 'user' as const, client: 'web' };
 const AI = { actor: 'ai' as const, client: 'antigravity', model: 'gemini-3.1-pro' };
 
-describe('P5.3 章节段落论证弧线、防因果压扁/复句碎化与半成品接力诊断（v0.9.7）', () => {
+describe('P5.3–P5.4 章节段落论证弧线、跨刊语域隔离与 C 刊主基准优先级（v0.9.8）', () => {
   it('diffSubstantiveDepth：即使全部专业名词保留，将多层因果学术复句切碎成平铺口水短句也会静默触发 syntactic_atomization 与 causal_flattened', () => {
     const pool = ['战略自主', '元器件进口替代', '军用侦察星座', '深空探测项目', '预算优先配置'];
     const richBefore =
@@ -290,4 +297,190 @@ describe('P5.3 章节段落论证弧线、防因果压扁/复句碎化与半成�
     expect(report.coherence_and_transition_gaps.some((g) => g.kind === 'unfinished_tail' && g.section_key === 's3')).toBe(true);
     expect(report.global_concept_pool.length).toBeGreaterThan(3);
   });
+
+  it('v0.9.8：《世界经济与政治》仅投该刊时作首要基准，投其他期刊时优先召回主流非WEP核心C刊重要文章，且C刊文法主基准优先于个人偏好微调', async () => {
+    const db = new MemoryD1().asD1();
+    const wep = (await findJournalByName(db, '世界经济与政治'))!;
+    const jss = (await findJournalByName(db, '国际安全研究'))!;
+    const cir = (await findJournalByName(db, '现代国际关系'))!;
+    const reecas = (await findJournalByName(db, '俄罗斯东欧中亚研究'))!;
+
+    async function seedJournalPaperAndCard(opts: {
+      shaChar: string;
+      journalId: string;
+      title: string;
+      excerpt: string;
+      skeleton: string;
+      move: string;
+    }): Promise<string> {
+      const pid = await createPaper(
+        db,
+        {
+          sha256: opts.shaChar.repeat(64),
+          title: opts.title,
+          authors: [{ name: '测试学者', affiliation: '某院' }],
+          journal_id: opts.journalId,
+          pub_year: 2025,
+          issue: '3',
+          page_start: '1',
+          page_end: '25',
+          printed_page_offset: 0,
+          file_size: 4096,
+          page_count: 1,
+          keywords: ['战略安全'],
+          language: 'zh',
+        },
+        USER,
+      );
+      const longSectionBody = `${opts.excerpt}${opts.excerpt}${opts.excerpt}${opts.excerpt}`;
+      await replacePages(
+        db,
+        pid,
+        [
+          { pdf_page: 1, printed_page: '11', body_text: '一、问题的提出\n既有研究围绕外部制裁效应展开了初步探讨。', footnote_text: '', text_source: 'pdfjs', quality: 'ok' },
+          { pdf_page: 2, printed_page: '12', body_text: `二、理论分析框架\n${longSectionBody}`, footnote_text: '', text_source: 'pdfjs', quality: 'ok' },
+        ],
+        0,
+        USER,
+      );
+      await upsertAnalysis(
+        db,
+        pid,
+        {
+          research_question: '外部制裁下战略能力如何分化？',
+          core_thesis: '资源约束与制度筛选共同塑造能力分化。',
+          methodology_notes: '过程追踪',
+          contribution_summary: '机制拆解',
+          limitations: '单国研究',
+          section_outline: [
+            { heading: '一、问题的提出', section_type: 'introduction', summary: '引出问题', pdf_page_start: 1, pdf_page_end: 1 },
+            { heading: '二、理论分析框架', section_type: 'theory_framework', summary: '建立中介框架', pdf_page_start: 2, pdf_page_end: 2 },
+          ],
+        },
+        USER,
+      );
+      const paper = (await getPaper(db, pid))!;
+      await saveStyleCardsBatch(
+        db,
+        paper,
+        [
+          {
+            section_type: 'theory_framework',
+            rhetorical_move: opts.move,
+            original_excerpt: opts.excerpt,
+            excerpt_pdf_page: 2,
+            abstract_skeleton: opts.skeleton,
+            connectors: ['在……约束下，……通过……，从而……'],
+            usage_notes: '测试跨刊语域优先级',
+          },
+        ],
+        USER,
+      );
+      const cid = (await db.prepare('SELECT id FROM style_cards WHERE paper_id = ?').bind(pid).first<{ id: string }>())!.id;
+      await db.prepare("UPDATE style_cards SET review_status = 'approved' WHERE id = ?").bind(cid).run();
+      await db.prepare("UPDATE paper_analysis SET review_status = 'approved' WHERE paper_id = ?").bind(pid).run();
+      await db.prepare("UPDATE papers SET status = 'reviewed' WHERE id = ?").bind(pid).run();
+      return cid;
+    }
+
+    const wepCardId = await seedJournalPaperAndCard({
+      shaChar: '1',
+      journalId: wep.id,
+      title: '体系层次观念互动的形式化推演',
+      excerpt: '在二阶共有知识演化的结构张力下，施动者通过本体安全话语的符号再生产重构关系性权威边界，并由此形塑系统规范变迁的均衡轨迹。',
+      skeleton: '在 [二阶观念结构] 的约束下，[施动者] 通过 [符号机制] 重构 [权威边界]，并由此形塑 [均衡轨迹]。',
+      move: '概念界定与操作化',
+    });
+    const jssCardId = await seedJournalPaperAndCard({
+      shaChar: '2',
+      journalId: jss.id,
+      title: '复合安全困境下的战略预警调整',
+      excerpt: '受制于关键军工供应链封锁与跨部门协调壁垒，防务主管部门唯有通过预算优先向战略侦察体系倾斜方能维持不对称威慑底线，进而引发常规科研项目的阶段性收缩。',
+      skeleton: '受制于 [供应链封锁] 与 [协调壁垒]，[主管部门] 唯有通过 [预算倾斜机制] 方能维持 [威慑底线]，进而引发 [次优收缩]。',
+      move: '微观因果链条递进',
+    });
+    const cirCardId = await seedJournalPaperAndCard({
+      shaChar: '3',
+      journalId: cir.id,
+      title: '大国关键矿产供应链竞争的政策工具演进',
+      excerpt: '面对外部技术禁运压力的持续升级，相关国家并非单纯依赖双边关税反制，而是依托公私协同采购与同盟标准互认重塑上游议价筹码，其政策效度仍取决于国内加工产能配套水平。',
+      skeleton: '面对 [外部禁运压力] 升级，[国家行为体] 并非单纯依赖 [单一工具]，而是依托 [复合工具] 重塑 [议价筹码]，其效度取决于 [国内配套条件]。',
+      move: '肯定前人并指明机制黑箱',
+    });
+
+    // 给《世界经济与政治》卡片人为注入高个人偏好信号（+4 分），检验非投《世经政》时个人偏好不会越级压倒主流非WEP核心C刊
+    await recordCardSignals(db, [wepCardId], 'user_endorsed', {});
+    await computeJournalStyleMetrics(db);
+
+    // 1) 主投《外交评论》（同属 theory 组，无本刊卡，limit=2）：应优先召回《国际安全研究》+《现代国际关系》，不拉取《世界经济与政治》
+    const faCards = await fetchStyleCardsForWriting(db, {
+      journal: '外交评论',
+      section_type: 'theory_framework',
+      limit: 2,
+    });
+    expect(faCards.cards.map((c) => c.id)).toEqual([jssCardId, cirCardId]);
+    expect(faCards.cards.every((c) => !('register_caution' in c))).toBe(true);
+
+    // 2) 主投《俄罗斯东欧中亚研究》（limit=5）：前两位为主流非WEP核心C刊，《世界经济与政治》仅排末位兜底且附带 register_caution
+    const areaCards = await fetchStyleCardsForWriting(db, {
+      journal: '俄罗斯东欧中亚研究',
+      section_type: 'theory_framework',
+      limit: 5,
+    });
+    expect(new Set(areaCards.cards.slice(0, 2).map((c) => c.id))).toEqual(new Set([jssCardId, cirCardId]));
+    expect(areaCards.cards[2]?.id).toBe(wepCardId);
+    expect(areaCards.cards[2]?.register_caution).toContain('《世界经济与政治》');
+
+    // 3) 主投《世界经济与政治》时：《世界经济与政治》排第 1 位且为 target_journal，无 register_caution
+    const wepTargetCards = await fetchStyleCardsForWriting(db, {
+      journal: '世界经济与政治',
+      section_type: 'theory_framework',
+      limit: 3,
+    });
+    expect(wepTargetCards.cards[0]?.id).toBe(wepCardId);
+    expect(wepTargetCards.cards[0]?.match_tier).toBe('target_journal');
+    expect('register_caution' in (wepTargetCards.cards[0] ?? {})).toBe(false);
+
+    // 4) buildSectionArchitectureBlueprint：主投《俄罗斯东欧中亚研究》时，大纲蓝图与句长基线均隔离《世界经济与政治》
+    const areaArch = await buildSectionArchitectureBlueprint(db, {
+      journal_id: reecas.id,
+      journal_name: reecas.name_zh,
+      section_type: 'theory_framework',
+    });
+    expect(new Set(areaArch.outline_blueprints.slice(0, 2).map((o) => o.journal))).toEqual(
+      new Set(['国际安全研究', '现代国际关系']),
+    );
+    expect(areaArch.paragraph_arc.rhythm_baseline.basis).toContain('库内 2 本主流核心期刊');
+    expect(new Set(areaArch.paragraph_arc.substantive_openers.slice(0, 2).map((o) => o.journal))).toEqual(
+      new Set(['国际安全研究', '现代国际关系']),
+    );
+
+    // 5) suggestRewrites：主投《外交评论》时，主流C刊示范排在《世界经济与政治》次要参考之前，且显式声明 C 刊主基准 > 个人偏好次要护栏
+    const nonWepRw = await suggestRewrites(db, {
+      text: '在外部封锁条件下，该国在军用侦察与民用航天之间出现了明显的能力分化，这一现象不能仅由短期财政波动解释。',
+      journal: '外交评论',
+      section_type: 'theory_framework',
+    });
+    expect(new Set(nonWepRw.journal_paths.slice(0, 2).map((p) => p.card_id))).toEqual(new Set([jssCardId, cirCardId]));
+    expect(nonWepRw.journal_paths.slice(0, 2).every((p) => p.match_role === '库内主流C刊重要文章示范')).toBe(true);
+    const wepPathInNonWep = nonWepRw.journal_paths.find((p) => p.card_id === wepCardId);
+    expect(wepPathInNonWep?.match_role).toBe('《世界经济与政治》次要参考');
+    expect(nonWepRw.style_priority_policy.primary_benchmark).toContain('《世界经济与政治》风格独特');
+    expect(nonWepRw.style_priority_policy.secondary_guardrails).toContain('次要考虑');
+
+    // 主投《世界经济与政治》时，suggestRewrites 首条即为《世界经济与政治》目标期刊示范
+    const wepRw = await suggestRewrites(db, {
+      text: '在二阶观念互动约束下，行为体通过规范话语重塑权威边界，不能仅由物质权力转移加以解释。',
+      journal: '世界经济与政治',
+      section_type: 'theory_framework',
+    });
+    expect(wepRw.journal_paths[0]?.card_id).toBe(wepCardId);
+    expect(wepRw.journal_paths[0]?.match_role).toBe('目标期刊示范');
+
+    // 6) resolveStylePack 仲裁顺位：目标期刊与库内 C 刊重要文章文法（③）高于 Jasmine 个人行文规则与改写范例（⑤）
+    const pack = await resolveStylePack(db, { journal_id: reecas.id, section_type: 'theory_framework', language: 'zh' });
+    expect(pack.arbitration_order[2]).toContain('库内 C 刊重要文章真实文法');
+    expect(pack.arbitration_order[4]).toContain('次要辅助纠偏边界');
+  });
 });
+
