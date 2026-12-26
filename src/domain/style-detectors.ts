@@ -22,8 +22,23 @@ export const BUILTIN_DETECTOR_IDS = [
   'abstract_parallel',
   'dense_enumeration',
   'method_paragraph_in_intro',
+  'capital_metonymy',
+  'quoted_abstract_and_vague',
 ] as const;
 export type BuiltinDetectorId = (typeof BUILTIN_DETECTOR_IDS)[number];
+
+export const BUILTIN_DETECTOR_META: Record<BuiltinDetectorId, { label: string; description: string }> = {
+  cliche_phrases: { label: 'AI 模板套话', description: '检测“值得注意的是”“总而言之”“综上所述”“不难发现”等套话' },
+  shouxian_qici: { label: '“首先……其次……”枚举', description: '检测以“首先……其次……”机械串联论证层次' },
+  numbered_enumeration: { label: '“第一，……第二，……”枚举', description: '检测连续序数词机械枚举推进正文' },
+  repeated_paragraph_opener: { label: '相邻段落同词起首', description: '检测连续自然段以相同四字连接词起首' },
+  meta_narration: { label: '元叙事施工步骤句', description: '检测“本文将/拟/旨在”“本研究”“下文将”等施工路标句' },
+  abstract_parallel: { label: '三项以上抽象名词并列', description: '检测连续三项以上抽象概念名词顿号并列堆叠' },
+  dense_enumeration: { label: '三项以上顿号并列密度', description: '检测句内三项以上顿号并列密度' },
+  method_paragraph_in_intro: { label: '引言集中交代方法/资料/时段', description: '检测引言段落集中罗列研究方法、资料来源与时间跨度' },
+  capital_metonymy: { label: '首都代指国家（借代）', description: '检测以“华盛顿”“莫斯科”“布鲁塞尔”等首都名代指国家、政府或决策主体的写法（排除大学、条约、峰会与纯地理方位）' },
+  quoted_abstract_and_vague: { label: '双引号抽象短语与“相关……”含混指代', description: '检测非专名抽象词/比喻词滥加双引号，以及“相关部门/相关政策/相关国家”等含混指代' },
+};
 
 export type DetectorSpec =
   | { type: 'builtin'; id: BuiltinDetectorId; params?: Record<string, unknown> }
@@ -59,7 +74,25 @@ export const DRAFT_CLICHE_PHRASES = [
 ];
 
 const ABSTRACT_NOUN_TAIL =
-  /(主体|工具|维度|任务|层面|领域|机制|路径|要素|安排|能力|资源|过程|环节|议程|体系|手段|方式|模式|结构|功能|目标|格局|平台|场景|形态|投入|交付|影响|宣示|供给|权限|需求|运行|研发|采用|监管|科研|治理|部署|应用|保障|管理|动员|协调|整合|建设|规范|标准|议题|关切|诉求)$/;
+  /(主体|工具|维度|任务|层面|领域|机制|路径|要素|安排|能力|资源|过程|环节|议程|体系|手段|方式|模式|结构|功能|目标|格局|平台|场景|形态|投入|交付|影响|宣示|供给|权限|需求|运行|研发|采用|监管|科研|治理|部署|应用|保障|管理|动员|协调|整合|建设|规范|标准|议题|关切|诉求|自主|分化|威慑|制衡|追赶|收缩|转型|错位|优先|主导|协同|耦合|锁定|依赖|博弈|竞争|合作|安全|逻辑)$/;
+
+const QUOTED_METAPHOR_RE =
+  /^(?:内循环|外循环|减震器|稳定器|撒手锏|组合拳|工具箱|风向标|压舱石|助推器|催化剂|分水岭|天花板|软肋|短板|底盘|基本盘|双刃剑|晴雨表|试金石|排头兵|领头羊|护城河|卡脖子|急先锋|拦路虎|敲门砖|牛鼻子|主心骨|顶梁柱)$/;
+
+const PROPER_QUOTE_AFTER_RE =
+  /^(?:号|星|星座|飞船|火箭|卫星|探测器|空间站|轨道站|工程|国家项目|项目|计划|规划|系统|法案|法律|条约|协定|协议|宣言|公报|决议|构想|学说|原则|倡议|工作组|委员会|论坛|峰会|公司|集团|企业|终端|平台|网络|舱段|工位|发射场|行动)/;
+
+const CAPITAL_NAMES_RE =
+  /华盛顿|莫斯科|布鲁塞尔|基辅|伦敦|柏林|巴黎|东京|新德里|首尔|平壤|德黑兰|安卡拉|利雅得|耶路撒冷|特拉维夫|堪培拉|渥太华|华沙|马尼拉|北京/g;
+
+const CAPITAL_PROPER_AFTER_RE =
+  /^(?:市|州|特区|郡|省|县|地区|郊|街头|市民|国立|大学|学院|理工|时报|邮报|日报|晚报|广播|电台|电视台|通讯社|条约|协定|协议|公约|宣言|公报|纪要|共识|路线图|章程|规则|峰会|会议|论坛|对话|谈判|会晤|世博会|奥运会|冬奥会|国际机场|机场|车站|港口|地铁|交易所|法院|法庭|总领馆|大使馆|使馆|代表处|办事处|分部|中心)/;
+
+const CAPITAL_LOCATIVE_BEFORE_RE =
+  /(?:位于|设在|设于|坐落于|驻|赴|前往|飞抵|抵达|访问|到访|造访|留在|回到|重返|离开|撤出|途经|迁往|迁至|定都|首都|首府|自|从|在|于)$/;
+
+const VAGUE_XIANGGUAN_RE =
+  /(?<!利益|高度|密切|直接|正|负|强|弱|互)相关(?:部门|机构|机关|单位|方面|各方|国家|行为体|主体|政府|当局|官员|人员|人士|企业|公司|产业|行业|政策|战略|法案|法律|法规|文件|规定|制度|机制|安排|措施|举措|行动|活动|项目|工程|计划|规划|议题|问题|领域|事务|合作|谈判|协调|技术|能力|系统|设施|设备|资源|数据|信息|材料|报道|研究|文献|学者|专家)/g;
 
 const META_NARRATION_RE =
   /本文(?:将|拟|旨在|试图|力图|尝试|主要|首先|接下来)|本研究|笔者(?:将|拟|试图)|本(?:节|章|部分)(?:将|拟|首先)|下文将|研究从[^。；]{0,20}(?:出发|入手)|分析重心/g;
@@ -231,6 +264,45 @@ function runBuiltin(id: BuiltinDetectorId, text: string, params: Record<string, 
         if (seen.has(ex)) continue;
         seen.add(ex);
         hits.push({ excerpt: ex, index: m.index ?? 0, match: m[0] });
+      }
+      break;
+    }
+    case 'capital_metonymy': {
+      for (const m of text.matchAll(CAPITAL_NAMES_RE)) {
+        const cap = m[0];
+        const idx = m.index ?? 0;
+        const before = text.slice(Math.max(0, idx - 6), idx);
+        const after = text.slice(idx + cap.length, idx + cap.length + 10);
+        // 排除《莫斯科条约》、莫斯科国立大学、华盛顿邮报、布鲁塞尔峰会等专名
+        if (before.endsWith('《') || CAPITAL_PROPER_AFTER_RE.test(after)) continue;
+        // “在华盛顿看来 / 在莫斯科眼中”仍属借代；其余“位于/在/赴/自/驻……”为纯地理方位
+        if (CAPITAL_LOCATIVE_BEFORE_RE.test(before) && !/^(?:看来|眼中|视角)/.test(after)) continue;
+        hits.push({ excerpt: sentenceAt(text, idx), index: idx, match: cap });
+      }
+      break;
+    }
+    case 'quoted_abstract_and_vague': {
+      if (params.include_vague !== false) {
+        for (const m of text.matchAll(VAGUE_XIANGGUAN_RE)) {
+          const idx = m.index ?? 0;
+          hits.push({ excerpt: sentenceAt(text, idx), index: idx, match: m[0] });
+        }
+      }
+      if (params.include_quoted !== false) {
+        for (const m of text.matchAll(/“([^”\n]{2,14})”/g)) {
+          const inner = m[1]!.trim();
+          const idx = m.index ?? 0;
+          const after = text.slice(idx + m[0].length, idx + m[0].length + 12);
+          const before = text.slice(Math.max(0, idx - 6), idx);
+          // 排除外文术语对照（如 “准民用基础设施”（квазигражданская...））、专有工程/星座/型号/法规名与直接引证
+          if (/^[（(][A-Za-z\u0400-\u04FF]/.test(after) || /^\s*\[\[/.test(after)) continue;
+          if (PROPER_QUOTE_AFTER_RE.test(after)) continue;
+          if (/(?:称为|定义为|界定为|即所谓|提出所谓)$/.test(before)) continue;
+          if (/[A-Za-z0-9\u0400-\u04FF]/.test(inner)) continue;
+          if (QUOTED_METAPHOR_RE.test(inner) || ABSTRACT_NOUN_TAIL.test(inner)) {
+            hits.push({ excerpt: sentenceAt(text, idx), index: idx, match: m[0] });
+          }
+        }
       }
       break;
     }
@@ -977,3 +1049,165 @@ export function diffSubstantiveDepth(beforeMd: string, afterMd: string, projectC
     silent_advisories,
   };
 }
+
+// ---------------------------------------------------------------------------
+// 零正则门槛词句编译与自然语言规则自动检测器推断（P5.2）
+// ---------------------------------------------------------------------------
+
+function escapeRegexLiteral(raw: string): string {
+  return raw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * 将单个用户词条或带“……”占位符的句型模板编译为安全正则分支：
+ * - 普通词条（如“底盘”“在很大程度上”）→ 字面转义
+ * - 句型骨架（如“不在于……而在于……”“向……延伸”“相关……”）→ 中间“……”转为有界句内跨度，末尾“……”省略或转为紧邻短词
+ */
+function compileSingleTermOrTemplate(raw: string): string | null {
+  const cleaned = raw
+    .trim()
+    .replace(/^[“"''「『]+|[”"''」』]+$/g, '')
+    .trim();
+  if (!cleaned) return null;
+
+  const normalizedEllipsis = cleaned.replace(/…+|\.{3,}/g, '……');
+  if (!normalizedEllipsis.includes('……')) {
+    return escapeRegexLiteral(normalizedEllipsis);
+  }
+
+  const hasLeading = normalizedEllipsis.startsWith('……');
+  const hasTrailing = normalizedEllipsis.endsWith('……');
+  const parts = normalizedEllipsis
+    .split('……')
+    .map((p) => p.trim())
+    .filter((p) => p.length > 0);
+  if (parts.length === 0) return null;
+
+  if (parts.length === 1) {
+    const lit = escapeRegexLiteral(parts[0]!);
+    if (hasTrailing && !hasLeading) {
+      return `${lit}[\\u4e00-\\u9fffA-Za-z0-9]{1,8}`;
+    }
+    return lit;
+  }
+
+  return parts.map(escapeRegexLiteral).join('[^。！？；\\n]{0,36}');
+}
+
+/**
+ * 把用户输入的禁用词表或句型列表（数组或以顿号/逗号/分号/换行分隔的字符串）编译为安全 regex DetectorSpec。
+ */
+export function compileKeywordsToRegexDetector(
+  rawInput: string | string[],
+  label = '词句匹配检测',
+): DetectorSpec | null {
+  const list = Array.isArray(rawInput)
+    ? rawInput
+    : rawInput.split(/[、，,；;\n|]+/);
+  const cleanedItems = list
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0);
+  if (cleanedItems.length === 0) return null;
+  // 单项至少 2 个字符（多项列表允许含“仍”等单字连接词）
+  if (cleanedItems.length === 1 && cleanedItems[0]!.replace(/[“”"'….\s]/g, '').length < 2) {
+    return null;
+  }
+
+  const branches: string[] = [];
+  const seen = new Set<string>();
+  for (const item of cleanedItems) {
+    const br = compileSingleTermOrTemplate(item);
+    if (!br || seen.has(br)) continue;
+    const candidate = branches.length ? `${branches.join('|')}|${br}` : br;
+    if (candidate.length > MAX_REGEX_PATTERN_CHARS) break;
+    seen.add(br);
+    branches.push(br);
+  }
+  if (branches.length === 0) return null;
+  const pattern = branches.join('|');
+  if (validateRegexDetector(pattern)) return null;
+  return { type: 'regex', pattern, label: label.slice(0, 60) };
+}
+
+const GENERIC_NON_LEXICAL_PHRASES =
+  /(?:过多|大量|空泛|笼统|含混|装饰性|工程技术细节|技术细节|抽象名词|比喻|形象化|机械|套话|模板句式|修饰|连接表达|研究方法|首都|双引号|多层并列|口水|碎句)$/;
+
+/**
+ * 当后台或 AI 客户端新建/修订规则未显式提供 detector（即 detector === undefined）时，
+ * 从规则自然语言表述中确定性推断最匹配的内置检测器或提取具体禁用词句；
+ * 若属高阶学术立场、论证深度或资料取舍原则（无固定字面禁用词），返回 null（作为高阶语义/结构规范生效，避免误报）。
+ */
+export function inferDetectorFromStatement(statement: string, ruleKind?: string): DetectorSpec | null {
+  const s = statement.trim();
+  if (!s) return null;
+
+  // 1. 明确对应内置检测器的典型规则表述
+  if (/首都.{0,10}(?:代指|借代|指代|代替)|以首都代指/.test(s)) {
+    return { type: 'builtin', id: 'capital_metonymy' };
+  }
+  if (/(?:双引号|引号).{0,18}(?:抽象|短语|名词|词汇|标签)/.test(s) || /(?:少用|不用|避免)[“"「]?相关(?:……|\.{2,})?/.test(s)) {
+    return { type: 'builtin', id: 'quoted_abstract_and_vague' };
+  }
+  if (/值得注意的是|总而言之|综上所述|不难发现|模板套话/.test(s)) {
+    return { type: 'builtin', id: 'cliche_phrases' };
+  }
+  if (/首先.{0,8}其次/.test(s)) {
+    return { type: 'builtin', id: 'shouxian_qici' };
+  }
+  if (/第一[，,、]?.{0,10}第二/.test(s)) {
+    return { type: 'builtin', id: 'numbered_enumeration' };
+  }
+  if (/(?:相邻|连续).{0,10}(?:自然段|段落).{0,14}(?:起首|开头)/.test(s)) {
+    return { type: 'builtin', id: 'repeated_paragraph_opener' };
+  }
+  if (/元叙事|施工步骤|本文将|本研究/.test(s) && /(?:少用|不用|避免|忌)/.test(s)) {
+    return { type: 'builtin', id: 'meta_narration' };
+  }
+  if (/引言.{0,24}(?:研究方法|资料来源|研究时段)/.test(s) && /(?:不单列|不集中|不要|避免|下沉)/.test(s)) {
+    return { type: 'builtin', id: 'method_paragraph_in_intro' };
+  }
+  if (
+    (/(?:三项|三个|多项).{0,14}(?:并列|排比)/.test(s) || /(?:抽象名词|排比并列).{0,14}(?:堆叠|连续|高频)/.test(s)) &&
+    /(?:不用|少用|避免|切忌|忌)/.test(s)
+  ) {
+    const denseOnly = /连续多次|高频连续|高频密集/.test(s);
+    return {
+      type: 'builtin',
+      id: 'abstract_parallel',
+      params: denseOnly ? { min_in_window: 2, window_chars: 320 } : {},
+    };
+  }
+
+  // 2. 纯偏好型/高阶结构原则若不含“不用/少用/禁用/避免”等负面禁用词提示，不强绑字面正则
+  const negMatch = /(?:尽可能不用|尽量不用|尽量少用|不高频密集使用|不高频使用|切忌使用|避免使用|禁止使用|禁用|不用|少用|慎用|忌用)\s*([^。；;\n]{2,140})/.exec(
+    s,
+  );
+  if (!negMatch) return null;
+  if (ruleKind === 'structure' && !/[“"”]|、|……/.test(negMatch[1]!)) return null;
+
+  const tail = negMatch[1]!.trim();
+
+  // 2a. 提取带双引号的具体禁用词或句型列表（如：不用“张力”、“底盘”、“基本盘”）
+  const quoted = [...tail.matchAll(/“([^”\n]{1,30})”/g)].map((m) => m[1]!.trim()).filter(Boolean);
+  if (quoted.length >= 1) {
+    const det = compileKeywordsToRegexDetector(quoted, '自动识别禁用词句');
+    if (det) return det;
+  }
+
+  // 2b. 提取无引号但以顿号分隔、以“等……”收束的具体词表或模板句型（如：不用张力、底盘、基本盘等…… / 不用不在于……而在于……、不是……而是……等模板句式）
+  const beforeEtc = tail.split(/等(?:用户指出的)?(?:修饰|连接|比喻|模板|词|字|句|表达|套话|术语|指代|用法|表述)/)[0] ?? tail;
+  if (beforeEtc.includes('、') || beforeEtc.includes('……')) {
+    const rawParts = beforeEtc
+      .split(/[、，,]+/)
+      .map((x) => x.replace(/^(?:使用|采用|出现)/, '').trim())
+      .filter((x) => x.length >= 1 && x.length <= 24)
+      .filter((x) => !GENERIC_NON_LEXICAL_PHRASES.test(x));
+    if (rawParts.length >= 2 || (rawParts.length === 1 && rawParts[0]!.includes('……'))) {
+      const det = compileKeywordsToRegexDetector(rawParts, '自动识别禁用词句');
+      if (det) return det;
+    }
+  }
+
+  return null;
+}
+

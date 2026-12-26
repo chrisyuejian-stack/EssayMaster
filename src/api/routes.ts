@@ -1138,6 +1138,7 @@ const styleRuleCreateSchema = z.object({
 
 const styleRulePatchSchema = z.object({
   statement: z.string().trim().min(6).max(400).optional(),
+  rule_kind: z.enum(STYLE_RULE_KINDS).optional(),
   rationale: z.string().trim().max(2000).nullable().optional(),
   applies_when: z.string().trim().max(1000).nullable().optional(),
   exceptions: z.string().trim().max(1000).nullable().optional(),
@@ -1174,7 +1175,7 @@ api.get('/style-rules', async (c) => {
 api.post('/style-rules', async (c) => {
   const body = await parseBody(c, styleRuleCreateSchema);
   if (body instanceof Response) return body;
-  const res = await proposeStyleRule(c.env.DB, USER, { ...body, detector: body.detector ?? null });
+  const res = await proposeStyleRule(c.env.DB, USER, body);
   return c.json({ ok: true, ...res });
 });
 

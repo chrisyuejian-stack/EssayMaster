@@ -823,7 +823,7 @@ export interface StyleRuleSummary {
   origin_label: string;
   user_quote: string | null;
   has_detector: boolean;
-  detector: { type: 'builtin'; id: string } | { type: 'regex'; pattern: string; label?: string } | null;
+  detector: StyleDetectorSpec | null;
   suppression_level: 0 | 1 | 2;
   stats: {
     triggered: number;
@@ -916,6 +916,10 @@ export interface StyleRuleDetail {
   exemplars: StyleExemplar[];
 }
 
+export type StyleDetectorSpec =
+  | { type: 'builtin'; id: string; params?: Record<string, unknown> }
+  | { type: 'regex'; pattern: string; flags?: string; label?: string };
+
 export interface StyleRuleCreateInput {
   statement: string;
   rule_kind: StyleRuleKind;
@@ -927,6 +931,7 @@ export interface StyleRuleCreateInput {
   rationale?: string | null;
   applies_when?: string | null;
   exceptions?: string | null;
+  detector?: StyleDetectorSpec | null;
   severity?: StyleSeverity;
   origin?: Exclude<StyleRuleOrigin, 'system_builtin'>;
   user_quote?: string | null;
@@ -934,6 +939,7 @@ export interface StyleRuleCreateInput {
 
 export interface StyleRulePatch {
   statement?: string;
+  rule_kind?: StyleRuleKind;
   rationale?: string | null;
   applies_when?: string | null;
   exceptions?: string | null;
@@ -942,6 +948,7 @@ export interface StyleRulePatch {
   section_type?: string | null;
   severity?: StyleSeverity;
   exempt_section_types?: string[];
+  detector?: StyleDetectorSpec | null;
 }
 
 export interface StyleAdjudicationInput {

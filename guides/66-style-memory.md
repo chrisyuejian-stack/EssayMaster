@@ -37,7 +37,7 @@
   - 若针对某刊某节（如《现代国际关系》引言不单列方法材料段），设为 `journal_section` 并指定 `journal` + `section_type`；
   - 若针对所有中文引言（如引言少用“本文将从……层面展开”的元叙事句），设为 `section_type`（`introduction`）；
   - 若针对全部中文学术写作，设为 `language`（`zh`）；
-  - 可绑定内置检测器（`cliche_phrases` / `shouxian_qici` / `numbered_enumeration` / `repeated_paragraph_opener` / `meta_narration` / `abstract_parallel` / `dense_enumeration` / `method_paragraph_in_intro`）或克制的正则检测器；纯章法偏好（如“一句只保留一个主判断”）允许不绑检测器（`detector` 留空，作为写前简报指引）。
+  - 可绑定内置检测器（`cliche_phrases` / `shouxian_qici` / `numbered_enumeration` / `repeated_paragraph_opener` / `meta_narration` / `abstract_parallel` / `dense_enumeration` / `method_paragraph_in_intro` / `capital_metonymy`〔首都借代国家〕 / `quoted_abstract_and_vague`〔双引号抽象短语与“相关……”含混指代〕）或克制的正则检测器；若未传 `detector`，服务器也会根据规则表述自动识别匹配的内置检测器或编译禁用词表/模板句型；纯高阶语义或章法立场原则（如“一句围绕一个核心判断”“按国际政治解释需要取舍技术信息”）可显式传 `detector=null`（作为写前简报与改写保深规范注入生效，不作字面机械扫描）。
 - **候选规则项目内即刻试行、跨项目必经确认**：
   - AI 调用 `propose_style_rule` 生成的规则默认为 `status="candidate"`；传入 `project_id` 后，它**立即在该项目内按提示级（`hint`）试行**，不影响其他项目；
   - 只有当 Jasmine 在对话中明确表态同意（如“可以，以后中文论文都按这个来”），才可调用 `review_style_rule(rule_id=..., action="activate", user_confirmation=她的原话)` 升级为跨项目生效（`active`）。

@@ -1,4 +1,12 @@
 import { useEffect, useState } from 'preact/hooks';
+import {
+  BUILTIN_DETECTOR_IDS,
+  BUILTIN_DETECTOR_META,
+  compileKeywordsToRegexDetector,
+  inferDetectorFromStatement,
+  validateRegexDetector,
+  type BuiltinDetectorId,
+} from '../../../src/domain/style-detectors';
 import { SECTION_LABELS, SECTION_TYPES, type SectionType } from '../../../src/shared/constants';
 import {
   api,
@@ -7,6 +15,7 @@ import {
   type StyleAdjudication,
   type StyleConflictCase,
   type StyleConsolidateResult,
+  type StyleDetectorSpec,
   type StyleExemplar,
   type StyleReviewAction,
   type StyleRuleCreateInput,
@@ -449,6 +458,220 @@ function ScopeFields({
   );
 }
 
+type DetectorMode = 'auto' | 'keywords' | 'builtin' | 'regex' | 'none';
+
+function describeDetectorBadge(det: StyleDetectorSpec | null | undefined): {
+  label: string;
+  detail: string;
+  badgeClass: string;
+} {
+  if (!det) {
+    return {
+      label: '语义/结构规范·写前注入',
+      detail: '高阶语义、立场或篇章结构规范，已在分节简报与改写约束中注入生效，不作字面机械扫描',
+      badgeClass: '',
+    };
+  }
+  if (det.type === 'builtin') {
+    const meta = BUILTIN_DETECTOR_META[det.id as BuiltinDetectorId];
+    return {
+      label: `内置检测：${meta?.label ?? det.id}`,
+      detail: meta?.description ?? det.id,
+      badgeClass: 'triaged',
+    };
+  }
+  const shortLabel = det.label?.trim() || (det.pattern.length > 18 ? `${det.pattern.slice(0, 18)}…` : det.pattern);
+  return {
+    label: `词句检测：${shortLabel}`,
+    detail: `匹配模式：${det.pattern}`,
+    badgeClass: 'triaged',
+  };
+}
+
+function buildDetectorSpecFromForm(args: {
+  mode: DetectorMode;
+  statement: string;
+  kind: StyleRuleKind;
+  keywordsText: string;
+  builtinId: BuiltinDetectorId;
+  regexPattern: string;
+  detectorLabel: string;
+  initialDetector?: StyleDetectorSpec | null;
+}): { ok: true; spec: StyleDetectorSpec | null | undefined } | { ok: false; error: string } {
+  const { mode, statement, kind, keywordsText, builtinId, regexPattern, detectorLabel, initialDetector } = args;
+  if (mode === 'none') return { ok: true, spec: null };
+  if (mode === 'auto') {
+    const inferred = inferDetectorFromStatement(statement.trim(), kind) as StyleDetectorSpec | null;
+    return { ok: true, spec: inferred };
+  }
+  if (mode === 'builtin') {
+    const keepParams =
+      initialDetector?.type === 'builtin' && initialDetector.id === builtinId && initialDetector.params
+        ? initialDetector.params
+        : undefined;
+    return {
+      ok: true,
+      spec: keepParams ? { type: 'builtin', id: builtinId, params: keepParams } : { type: 'builtin', id: builtinId },
+    };
+  }
+  if (mode === 'keywords') {
+    const compiled = compileKeywordsToRegexDetector(keywordsText, detectorLabel.trim() || '词句匹配检测');
+    if (!compiled) {
+      return {
+        ok: false,
+        error: '请填写至少一个禁用词（2 字以上）或带“……”的句式模板，多项用顿号“、”分隔。',
+      };
+    }
+    return { ok: true, spec: compiled };
+  }
+  const pat = regexPattern.trim();
+  if (!pat) return { ok: false, error: '请填写正则表达式模式。' };
+  const why = validateRegexDetector(pat);
+  if (why) return { ok: false, error: `正则校验未通过：${why}` };
+  const keepFlags =
+    initialDetector?.type === 'regex' && initialDetector.pattern === pat && initialDetector.flags
+      ? initialDetector.flags
+      : undefined;
+  return {
+    ok: true,
+    spec: {
+      type: 'regex',
+      pattern: pat,
+      ...(keepFlags ? { flags: keepFlags } : {}),
+      ...(detectorLabel.trim() ? { label: detectorLabel.trim() } : {}),
+    },
+  };
+}
+
+function DetectorFields({
+  mode,
+  onMode,
+  statement,
+  kind,
+  keywordsText,
+  onKeywordsText,
+  builtinId,
+  onBuiltinId,
+  regexPattern,
+  onRegexPattern,
+  detectorLabel,
+  onDetectorLabel,
+}: {
+  mode: DetectorMode;
+  onMode: (m: DetectorMode) => void;
+  statement: string;
+  kind: StyleRuleKind;
+  keywordsText: string;
+  onKeywordsText: (v: string) => void;
+  builtinId: BuiltinDetectorId;
+  onBuiltinId: (v: BuiltinDetectorId) => void;
+  regexPattern: string;
+  onRegexPattern: (v: string) => void;
+  detectorLabel: string;
+  onDetectorLabel: (v: string) => void;
+}) {
+  const autoPreview = inferDetectorFromStatement(statement.trim(), kind) as StyleDetectorSpec | null;
+  const autoBadge = describeDetectorBadge(autoPreview);
+  const compiledPreview =
+    mode === 'keywords' && keywordsText.trim()
+      ? compileKeywordsToRegexDetector(keywordsText, detectorLabel.trim() || '词句匹配检测')
+      : null;
+
+  return (
+    <>
+      <label>检测方式</label>
+      <div>
+        <select value={mode} onChange={(e) => onMode(inputValue(e) as DetectorMode)}>
+          <option value="auto">自动识别（推荐：从规则表述自动匹配检测器；高阶原则不作字面扫描）</option>
+          <option value="keywords">禁用词表 / 句式模板（顿号分隔，免写正则，支持“……”占位）</option>
+          <option value="builtin">内置专用检测器（首都借代 / 双引号抽象词 / 排比并列等）</option>
+          <option value="regex">自定义安全正则（高级）</option>
+          <option value="none">高阶语义 / 结构规范（仅写前简报与改写注入，不作字面扫描）</option>
+        </select>
+        {mode === 'auto' && (
+          <div class="muted small" style={{ marginTop: '4px' }}>
+            当前识别结果：<strong>{autoBadge.label}</strong>
+            {autoPreview?.type === 'regex' ? `（${autoPreview.pattern}）` : ` — ${autoBadge.detail}`}
+          </div>
+        )}
+        {mode === 'none' && autoPreview && (
+          <div class="small" style={{ marginTop: '4px' }}>
+            <span class="muted">提示：该表述可自动匹配「{autoBadge.label}」扫描库内卡片。</span>{' '}
+            <button type="button" class="link" onClick={() => onMode('auto')}>
+              一键启用自动检测
+            </button>
+          </div>
+        )}
+        {mode === 'none' && !autoPreview && (
+          <div class="muted small" style={{ marginTop: '4px' }}>
+            该规则将作为高阶语义/结构规范注入分节写作简报与改写保深约束，不作字面机械告警。
+          </div>
+        )}
+      </div>
+
+      {mode === 'keywords' && (
+        <>
+          <label>匹配词表 / 句式 *</label>
+          <div>
+            <input
+              value={keywordsText}
+              onInput={(e) => onKeywordsText(inputValue(e))}
+              placeholder="如：张力、底盘、基本盘 或 不在于……而在于……、不是……而是……、向……延伸"
+            />
+            {compiledPreview?.type === 'regex' && (
+              <div class="muted small mono" style={{ marginTop: '4px' }}>
+                已编译模式：{compiledPreview.pattern}
+              </div>
+            )}
+          </div>
+          <label>检测提示简称</label>
+          <input
+            value={detectorLabel}
+            onInput={(e) => onDetectorLabel(inputValue(e))}
+            placeholder="可选，如：复核比喻术语 / 复核禁用模板句型"
+          />
+        </>
+      )}
+
+      {mode === 'builtin' && (
+        <>
+          <label>内置检测器 *</label>
+          <div>
+            <select value={builtinId} onChange={(e) => onBuiltinId(inputValue(e) as BuiltinDetectorId)}>
+              {BUILTIN_DETECTOR_IDS.map((id) => (
+                <option key={id} value={id}>
+                  {BUILTIN_DETECTOR_META[id].label}（{id}）
+                </option>
+              ))}
+            </select>
+            <div class="muted small" style={{ marginTop: '4px' }}>
+              {BUILTIN_DETECTOR_META[builtinId]?.description}
+            </div>
+          </div>
+        </>
+      )}
+
+      {mode === 'regex' && (
+        <>
+          <label>正则表达式 *</label>
+          <input
+            class="mono"
+            value={regexPattern}
+            onInput={(e) => onRegexPattern(inputValue(e))}
+            placeholder="如：张力|底盘|基本盘（最长 200 字符，禁止嵌套量词回溯）"
+          />
+          <label>检测提示简称</label>
+          <input
+            value={detectorLabel}
+            onInput={(e) => onDetectorLabel(inputValue(e))}
+            placeholder="可选，如：复核术语必要性"
+          />
+        </>
+      )}
+    </>
+  );
+}
+
 function NewRuleForm({
   journals,
   projects,
@@ -473,6 +696,11 @@ function NewRuleForm({
   const [quote, setQuote] = useState('');
   const [severity, setSeverity] = useState<StyleSeverity>('warn');
   const [origin, setOrigin] = useState<UserOrigin>('user_correction');
+  const [detectorMode, setDetectorMode] = useState<DetectorMode>('auto');
+  const [keywordsText, setKeywordsText] = useState('');
+  const [builtinId, setBuiltinId] = useState<BuiltinDetectorId>('capital_metonymy');
+  const [regexPattern, setRegexPattern] = useState('');
+  const [detectorLabel, setDetectorLabel] = useState('');
   const [saving, setSaving] = useState(false);
   const [err, setErr] = useState<string | null>(null);
 
@@ -483,6 +711,16 @@ function NewRuleForm({
     if (needsJournal(level) && !journalId) return setErr('期刊级规则须选择期刊。');
     if (needsSection(level) && !sectionType) return setErr('章节级规则须选择章节类型。');
     if (level === 'project' && !projectId) return setErr('项目级规则须选择写作项目。');
+    const detBuilt = buildDetectorSpecFromForm({
+      mode: detectorMode,
+      statement,
+      kind,
+      keywordsText,
+      builtinId,
+      regexPattern,
+      detectorLabel,
+    });
+    if (!detBuilt.ok) return setErr(detBuilt.error);
     setSaving(true);
     try {
       const res = await styleApi.createRule({
@@ -497,6 +735,7 @@ function NewRuleForm({
         exceptions: exceptions.trim() || null,
         rationale: rationale.trim() || null,
         user_quote: quote.trim() || null,
+        detector: detectorMode === 'auto' ? undefined : detBuilt.spec,
         severity,
         origin,
       });
@@ -517,7 +756,7 @@ function NewRuleForm({
     <div class="panel">
       <h2>新建行文规则</h2>
       <div class="muted small" style={{ marginBottom: '10px' }}>
-        你在后台新建的规则直接生效。服务器会用检测器扫描库内文法卡，写入库内证据与冲突样本。
+        你在后台新建的规则直接生效。词句类规则可自动识别或用顿号词表生成检测器并扫描库内文法卡；高阶语义/结构规范则直接注入写作简报与改写保深约束。
       </div>
       <form class="form" onSubmit={(e) => void submit(e)}>
         <label>规则表述 *</label>
@@ -534,6 +773,20 @@ function NewRuleForm({
             </option>
           ))}
         </select>
+        <DetectorFields
+          mode={detectorMode}
+          onMode={setDetectorMode}
+          statement={statement}
+          kind={kind}
+          keywordsText={keywordsText}
+          onKeywordsText={setKeywordsText}
+          builtinId={builtinId}
+          onBuiltinId={setBuiltinId}
+          regexPattern={regexPattern}
+          onRegexPattern={setRegexPattern}
+          detectorLabel={detectorLabel}
+          onDetectorLabel={setDetectorLabel}
+        />
         <label>作用域</label>
         <select value={level} onChange={(e) => setLevel(inputValue(e) as StyleScopeLevel)}>
           {SCOPE_ORDER.map((l) => (
@@ -648,6 +901,7 @@ function RuleCard({
   const ev = rule.corpus_evidence ?? {};
   const s = rule.stats;
   const isBuiltin = rule.origin === 'system_builtin';
+  const detBadge = describeDetectorBadge(rule.detector);
 
   return (
     <div class="case-item" style={{ opacity: rule.status === 'retired' || rule.status === 'rejected' ? 0.65 : 1 }}>
@@ -657,6 +911,9 @@ function RuleCard({
         <span class="badge">{KIND_LABELS[rule.rule_kind]}</span>
         <span class={`badge ${rule.severity === 'warn' ? 'warn' : ''}`}>{SEVERITY_LABELS[rule.severity]}</span>
         <span class={`badge ${SUPPRESSION_BADGE[rule.suppression_level]}`}>{SUPPRESSION_LABELS[rule.suppression_level]}</span>
+        <span class={`badge ${detBadge.badgeClass}`} title={detBadge.detail}>
+          {detBadge.label}
+        </span>
         <span class="muted small">{rule.scope}</span>
         <span class="spacer" />
         <span class="muted small mono">
@@ -775,6 +1032,29 @@ function RuleCard({
   );
 }
 
+function initialDetectorFormState(det: StyleDetectorSpec | null | undefined): {
+  mode: DetectorMode;
+  builtinId: BuiltinDetectorId;
+  regexPattern: string;
+  detectorLabel: string;
+} {
+  if (!det) {
+    return { mode: 'none', builtinId: 'capital_metonymy', regexPattern: '', detectorLabel: '' };
+  }
+  if (det.type === 'builtin') {
+    const id = (BUILTIN_DETECTOR_IDS as readonly string[]).includes(det.id)
+      ? (det.id as BuiltinDetectorId)
+      : 'capital_metonymy';
+    return { mode: 'builtin', builtinId: id, regexPattern: '', detectorLabel: '' };
+  }
+  return {
+    mode: 'regex',
+    builtinId: 'capital_metonymy',
+    regexPattern: det.pattern,
+    detectorLabel: det.label ?? '',
+  };
+}
+
 function RuleEditForm({
   rule,
   mode,
@@ -790,7 +1070,9 @@ function RuleEditForm({
   onCancel: () => void;
   onSaved: (msg: string) => Promise<void>;
 }) {
+  const initDet = initialDetectorFormState(rule.detector);
   const [statement, setStatement] = useState(rule.statement);
+  const [kind, setKind] = useState<StyleRuleKind>(rule.rule_kind);
   const [appliesWhen, setAppliesWhen] = useState(rule.applies_when ?? '');
   const [exceptions, setExceptions] = useState(rule.exceptions ?? '');
   const [level, setLevel] = useState<StyleScopeLevel>(rule.scope_level);
@@ -798,11 +1080,18 @@ function RuleEditForm({
   const [sectionType, setSectionType] = useState(rule.section_type ?? '');
   const [severity, setSeverity] = useState<StyleSeverity>(rule.severity);
   const [exempt, setExempt] = useState<string[]>(rule.exempt_section_types);
+  const [detectorMode, setDetectorMode] = useState<DetectorMode>(initDet.mode);
+  const [keywordsText, setKeywordsText] = useState('');
+  const [builtinId, setBuiltinId] = useState<BuiltinDetectorId>(initDet.builtinId);
+  const [regexPattern, setRegexPattern] = useState(initDet.regexPattern);
+  const [detectorLabel, setDetectorLabel] = useState(initDet.detectorLabel);
   const [saving, setSaving] = useState(false);
   const [err, setErr] = useState<string | null>(null);
 
   useEffect(() => {
+    const nextDet = initialDetectorFormState(rule.detector);
     setStatement(rule.statement);
+    setKind(rule.rule_kind);
     setAppliesWhen(rule.applies_when ?? '');
     setExceptions(rule.exceptions ?? '');
     setLevel(rule.scope_level);
@@ -810,7 +1099,12 @@ function RuleEditForm({
     setSectionType(rule.section_type ?? '');
     setSeverity(rule.severity);
     setExempt(rule.exempt_section_types);
-  }, [rule.id, rule.version, rule.updated_at, rule.statement, rule.applies_when, rule.exceptions, rule.scope_level, rule.journal_id, rule.section_type, rule.severity, rule.exempt_section_types]);
+    setDetectorMode(nextDet.mode);
+    setKeywordsText('');
+    setBuiltinId(nextDet.builtinId);
+    setRegexPattern(nextDet.regexPattern);
+    setDetectorLabel(nextDet.detectorLabel);
+  }, [rule.id, rule.version, rule.updated_at, rule.statement, rule.rule_kind, rule.applies_when, rule.exceptions, rule.scope_level, rule.journal_id, rule.section_type, rule.severity, rule.exempt_section_types, rule.detector]);
 
   const levels = SCOPE_ORDER.filter((l) => l !== 'project' || Boolean(rule.project_id));
 
@@ -820,6 +1114,20 @@ function RuleEditForm({
     if (statement.trim().length < 6) return setErr('规则表述至少 6 个字。');
     if (needsJournal(level) && !journalId) return setErr('期刊级规则须选择期刊。');
     if (needsSection(level) && !sectionType) return setErr('章节级规则须选择章节类型。');
+    const detBuilt =
+      mode === 'update'
+        ? buildDetectorSpecFromForm({
+            mode: detectorMode,
+            statement,
+            kind,
+            keywordsText,
+            builtinId,
+            regexPattern,
+            detectorLabel,
+            initialDetector: rule.detector,
+          })
+        : { ok: true as const, spec: undefined };
+    if (!detBuilt.ok) return setErr(detBuilt.error);
     setSaving(true);
     try {
       const res = await styleApi.reviewRule(rule.id, {
@@ -827,6 +1135,7 @@ function RuleEditForm({
         note: note.trim() || undefined,
         patch: {
           statement: statement.trim(),
+          ...(mode === 'update' ? { rule_kind: kind, detector: detBuilt.spec ?? null } : {}),
           applies_when: appliesWhen.trim() || null,
           exceptions: exceptions.trim() || null,
           scope_level: level,
@@ -850,6 +1159,32 @@ function RuleEditForm({
       <form class="form" onSubmit={(e) => void save(e)}>
         <label>规则表述</label>
         <textarea value={statement} onInput={(e) => setStatement(inputValue(e))} />
+        {mode === 'update' && (
+          <>
+            <label>规则类型</label>
+            <select value={kind} onChange={(e) => setKind(inputValue(e) as StyleRuleKind)}>
+              {(Object.keys(KIND_LABELS) as StyleRuleKind[]).map((k) => (
+                <option key={k} value={k}>
+                  {KIND_LABELS[k]}
+                </option>
+              ))}
+            </select>
+            <DetectorFields
+              mode={detectorMode}
+              onMode={setDetectorMode}
+              statement={statement}
+              kind={kind}
+              keywordsText={keywordsText}
+              onKeywordsText={setKeywordsText}
+              builtinId={builtinId}
+              onBuiltinId={setBuiltinId}
+              regexPattern={regexPattern}
+              onRegexPattern={setRegexPattern}
+              detectorLabel={detectorLabel}
+              onDetectorLabel={setDetectorLabel}
+            />
+          </>
+        )}
         <label>适用情境</label>
         <input value={appliesWhen} onInput={(e) => setAppliesWhen(inputValue(e))} />
         <label>例外</label>

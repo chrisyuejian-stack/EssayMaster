@@ -246,10 +246,10 @@ async function seedProjectForDepthTest(db: D1Database) {
 }
 
 describe('P5.1 局部改写防学术降维与静默深度守恒（v0.9.3）', () => {
-  it('SERVER_VERSION 升至 0.9.3，且规范与工具静默强制保深、禁止贴自检清单或按字数强压', () => {
+  it('SERVER_VERSION 升至 0.9.4，且规范与工具静默强制保深、禁止贴自检清单或按字数强压', () => {
     const serverSrc = readFileSync(join(ROOT, 'src/mcp/server.ts'), 'utf8');
     const guideSrc = readFileSync(join(ROOT, 'guides/66-style-memory.md'), 'utf8');
-    expect(serverSrc).toContain("export const SERVER_VERSION = '0.9.3'");
+    expect(serverSrc).toContain("export const SERVER_VERSION = '0.9.4'");
     expect(serverSrc).toContain('candidate_rewrite');
     expect(serverSrc).toContain('严禁向 Jasmine 贴保深自检清单');
     expect(guideSrc).toContain('不考核字数增减');

@@ -21,6 +21,7 @@ import {
   diffSubstantiveDepth,
   extractAnchorTermsFromTexts,
   extractSubstantiveMarkers,
+  inferDetectorFromStatement,
   normalizeForStyle,
   parseDetector,
   runDetector,
@@ -412,7 +413,8 @@ async function computeCorpusEvidence(
         in_scope: null,
         by_journal_section: [],
         baseline: [],
-        assessment: '该规则无检测器，仅作写前指引；库内证据需由 AI 结合同刊卡片人工核读后补述。',
+        assessment:
+          '高阶语义/结构规范（不作字面机械扫描）：已在分节写作简报、文风包与改写保深中自动注入生效；如需增加字面体检与库内卡片抽样，可点击「编辑」配置检测词句或内置检测器。',
         computed_at: now,
       },
       triggered: [],
@@ -529,7 +531,12 @@ export async function getStyleConflictCases(
   const rule = await requireRule(db, ruleId);
   const limit = Math.min(Math.max(opts.limit ?? 6, 1), 15);
   if (!rule.detector) {
-    return { rule: summarizeRule(rule), cases: [], adjudicated: 0, note: '该规则无检测器，无法自动取样；请按规则描述在同刊卡片中人工检索。' };
+    return {
+      rule: summarizeRule(rule),
+      cases: [],
+      adjudicated: 0,
+      note: '该规则属于高阶语义/结构规范（未绑定字面检测器），已在分节写作简报与改写保深中自动注入生效，无需机械抽取字面冲突样本；若需按具体禁用词句扫描库内卡片，可点击「编辑」配置检测器。',
+    };
   }
   const { results: adjRows } = await db
     .prepare('SELECT card_id, excerpt FROM style_rule_adjudications WHERE rule_id = ?')
@@ -769,7 +776,12 @@ export async function proposeStyleRule(db: D1Database, actor: Actor, input: Prop
     applies_when: input.applies_when ?? null,
     exceptions: input.exceptions ?? null,
     exempt_section_types: [],
-    detector: input.detector ? requireSafeDetector(input.detector) : null,
+    detector:
+      input.detector === undefined
+        ? inferDetectorFromStatement(statement, input.rule_kind)
+        : input.detector
+          ? requireSafeDetector(input.detector)
+          : null,
     severity: input.severity ?? 'warn',
     origin: input.origin,
     user_quote: input.user_quote ?? null,
@@ -858,6 +870,7 @@ export interface ReviewStyleRuleInput {
   user_confirmation?: string | null;
   patch?: {
     statement?: string;
+    rule_kind?: StyleRuleKind;
     rationale?: string | null;
     applies_when?: string | null;
     exceptions?: string | null;
@@ -886,8 +899,19 @@ export async function reviewStyleRule(db: D1Database, actor: Actor, input: Revie
   if (p.journal !== undefined || p.journal_id !== undefined) {
     journalId = (await resolveJournalId(db, p.journal ?? null, p.journal_id ?? null)).id;
   }
+  const nextStatement = p.statement?.trim() || rule.statement;
+  const nextKind = p.rule_kind ?? rule.rule_kind;
+  const nextDetector =
+    p.detector !== undefined
+      ? p.detector
+        ? requireSafeDetector(p.detector)
+        : null
+      : !rule.detector && p.statement !== undefined
+        ? inferDetectorFromStatement(nextStatement, nextKind)
+        : rule.detector;
   const next = {
-    statement: p.statement?.trim() || rule.statement,
+    statement: nextStatement,
+    rule_kind: nextKind,
     rationale: p.rationale !== undefined ? p.rationale : rule.rationale,
     applies_when: p.applies_when !== undefined ? p.applies_when : rule.applies_when,
     exceptions: p.exceptions !== undefined ? p.exceptions : rule.exceptions,
@@ -897,7 +921,7 @@ export async function reviewStyleRule(db: D1Database, actor: Actor, input: Revie
     language: p.language !== undefined ? p.language : rule.language,
     severity: p.severity ?? rule.severity,
     exempt_section_types: p.exempt_section_types ?? rule.exempt_section_types,
-    detector: p.detector !== undefined ? (p.detector ? requireSafeDetector(p.detector) : null) : rule.detector,
+    detector: nextDetector,
   };
   validateScope(next.scope_level, { journal_id: next.journal_id, section_type: next.section_type, project_id: rule.project_id });
   const statusMap: Record<StyleReviewAction, StyleRuleStatus> = {
@@ -911,6 +935,7 @@ export async function reviewStyleRule(db: D1Database, actor: Actor, input: Revie
   const now = nowIso();
   const changedContent =
     next.statement !== rule.statement ||
+    next.rule_kind !== rule.rule_kind ||
     next.scope_level !== rule.scope_level ||
     next.journal_id !== rule.journal_id ||
     next.section_type !== rule.section_type ||
@@ -924,12 +949,13 @@ export async function reviewStyleRule(db: D1Database, actor: Actor, input: Revie
   await db.batch([
     db
       .prepare(
-        `UPDATE style_rules SET statement = ?, rationale = ?, applies_when = ?, exceptions = ?, scope_level = ?, journal_id = ?, section_type = ?,
+        `UPDATE style_rules SET statement = ?, rule_kind = ?, rationale = ?, applies_when = ?, exceptions = ?, scope_level = ?, journal_id = ?, section_type = ?,
            language = ?, severity = ?, exempt_section_types = ?, detector = ?, status = ?, version = version + ?, reviewed_at = ?, review_note = ?,
            updated_at = ? WHERE id = ?`,
       )
       .bind(
         next.statement,
+        next.rule_kind,
         next.rationale,
         next.applies_when,
         next.exceptions,
@@ -1355,11 +1381,11 @@ const ARBITRATION_ORDER = [
   '⑥ 模型默认写作习惯',
 ];
 
-/** 写前文风包：适用规则 ≤ 8、正反例 ≤ 3、期刊章节基线摘要。 */
+/** 写前文风包：适用规则 ≤ 20、正反例 ≤ 3、期刊章节基线摘要。 */
 export async function resolveStylePack(db: D1Database, ctx: StyleContext, opts: { max_rules?: number; max_exemplars?: number } = {}): Promise<StylePack> {
   const applicable = await resolveApplicableRules(db, ctx);
   const live = applicable.filter((a) => !a.exempt_here);
-  const maxRules = opts.max_rules ?? 8;
+  const maxRules = opts.max_rules ?? 20;
   const rules = live.slice(0, maxRules).map((a) => ({
     id: a.rule.id,
     statement: a.rule.statement,
@@ -2433,7 +2459,7 @@ export async function suggestRewrites(
     };
   }
 
-  const pack = await resolveStylePack(db, ctx, { max_rules: 8, max_exemplars: 3 });
+  const pack = await resolveStylePack(db, ctx, { max_rules: 20, max_exemplars: 3 });
   return {
     diagnosis: {
       warnings: evaluation.warnings,

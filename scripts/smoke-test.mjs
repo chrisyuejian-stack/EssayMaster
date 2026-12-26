@@ -67,7 +67,7 @@ const call = (token, name, args) => mcp(token, 'tools/call', { name, arguments: 
 
 console.log('— 健康检查与登录');
 check((await api('GET', '/healthz')).json.ok, 'healthz');
-check((await api('GET', '/healthz')).json.version === '0.9.3', 'healthz 版本 0.9.3');
+check((await api('GET', '/healthz')).json.version === '0.9.4', 'healthz 版本 0.9.4');
 check((await api('GET', '/api/overview')).status === 401, '未登录访问被拒');
 check((await api('GET', '/api/style-exemplars')).status === 401, '未登录不得读取改写正反例原句');
 check((await api('POST', '/api/auth/login', { username: USER, password: 'wrong' })).status === 401, '错误密码被拒');
@@ -929,6 +929,24 @@ const propRule = toolJson(
 );
 check(propRule.rule?.id?.startsWith('sr_') && propRule.rule?.status === 'candidate', 'propose_style_rule 创建候选行文规则并核验库内证据', propRule);
 
+const autoDetRule = toolJson(
+  await call(tok.token, 'propose_style_rule', {
+    statement: '中文国际关系论文不用首都代指国家；根据实际行为主体使用国家、政府、部门或官员的准确名称。',
+    rule_kind: 'lexicon',
+    scope_level: 'project',
+    project_id: wpId,
+    origin: 'user_correction',
+    user_quote: '冒烟测试：不用首都代指国家',
+    model: 'smoke-model',
+    session_id: ss.session_id,
+  }),
+);
+check(
+  autoDetRule.rule?.has_detector === true && autoDetRule.rule?.detector?.id === 'capital_metonymy',
+  'propose_style_rule 未传 detector 时自动推断 capital_metonymy 检测器',
+  autoDetRule,
+);
+
 const restRules = await api('GET', '/api/style-rules?status=live');
 check(restRules.status === 200 && restRules.json?.count >= 5, 'REST GET /api/style-rules（内置 + 候选规则）', restRules.json?.count);
 
@@ -962,6 +980,9 @@ check(
 );
 
 await api('POST', `/api/style-rules/${propRule.rule.id}/review`, { action: 'reject', note: '冒烟测试清理' });
+if (autoDetRule.rule?.id) {
+  await api('POST', `/api/style-rules/${autoDetRule.rule.id}/review`, { action: 'reject', note: '冒烟测试清理' });
+}
 
 check((await api('PATCH', `/api/projects/${wpId}`, { status: 'archived' })).status === 200, 'REST PATCH 归档冒烟项目');
 

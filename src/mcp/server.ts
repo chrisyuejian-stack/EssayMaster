@@ -168,7 +168,7 @@ import {
 import type { PaperStatus } from '../shared/constants';
 import { GUIDE_STAGES, GUIDES } from './guides';
 
-export const SERVER_VERSION = '0.9.3';
+export const SERVER_VERSION = '0.9.4';
 
 const INSTRUCTIONS = `EssayMaster：管理员兼研究者 Jasmine 的国际关系（中文 CSSCI / 英文 SSCI）论文资料库、深度解构与协同写作引擎。
 【自然语言指令路由】用户（Jasmine）只用简短日常自然语言下达指令（如“开始精读新上传的论文”“精读《某刊》一次10篇”“归纳《世界经济与政治》风格档案”“帮我按《外交评论》风格写一段文献综述”），无需用户输入工具名或流程细节。你必须自动识别意图，并在进入任一环节前主动调用 get_reading_guide(stage) 拉取内部质量标准严格执行：
@@ -2071,7 +2071,7 @@ export function buildServer(ctx: Ctx): McpServer {
         rationale: z.string().trim().max(2000).optional().describe('为什么：Jasmine 原话要点或库内核查结论'),
         applies_when: z.string().trim().max(1000).optional(),
         exceptions: z.string().trim().max(1000).optional().describe('例外，如“并列用于实质比较或概念分类时不受限”'),
-        detector: detectorSchema.optional(),
+        detector: detectorSchema.nullable().optional(),
         severity: z.enum(['hint', 'warn']).default('warn'),
         origin: z.enum(['user_correction', 'user_edit', 'user_endorsement', 'journal_profile', 'corpus_mined']),
         user_quote: z.string().trim().max(4000).optional().describe('Jasmine 的原话（来源为她时必填其一：user_quote 或 source_note_ids）'),
@@ -2083,7 +2083,7 @@ export function buildServer(ctx: Ctx): McpServer {
     },
     async (a) =>
       domainGuard(async () => {
-        const res = await proposeStyleRule(db, actorOf(ctx, a), { ...a, detector: a.detector ?? null }, { session_id: a.session_id });
+        const res = await proposeStyleRule(db, actorOf(ctx, a), { ...a, detector: a.detector }, { session_id: a.session_id });
         return ok(res, res.next_step);
       }),
   );
@@ -2101,6 +2101,7 @@ export function buildServer(ctx: Ctx): McpServer {
         patch: z
           .object({
             statement: z.string().trim().min(6).max(400).optional(),
+            rule_kind: z.enum(STYLE_RULE_KINDS).optional(),
             rationale: z.string().trim().max(2000).nullable().optional(),
             applies_when: z.string().trim().max(1000).nullable().optional(),
             exceptions: z.string().trim().max(1000).nullable().optional(),
