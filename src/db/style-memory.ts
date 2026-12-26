@@ -297,8 +297,14 @@ export async function resolveApplicableRules(db: D1Database, ctx: StyleContext):
     if (r.suppression_level >= 1) sev = 'warn';
     out.push({ rule: r, priority: rulePriority(r), effective_severity: sev, exempt_here: exempt, candidate_local: candidate });
   }
-  // 作用域更具体者优先；同级按优先级、再按新近
-  out.sort((a, b) => b.priority - a.priority || (b.rule.updated_at > a.rule.updated_at ? 1 : -1));
+  // 作用域更具体者优先；同级再看抑制等级、候选试行殿后、再按新近
+  out.sort(
+    (a, b) =>
+      b.priority - a.priority ||
+      b.rule.suppression_level - a.rule.suppression_level ||
+      Number(a.candidate_local) - Number(b.candidate_local) ||
+      (b.rule.updated_at > a.rule.updated_at ? 1 : -1),
+  );
   return out;
 }
 
@@ -485,7 +491,11 @@ async function computeCorpusEvidence(
 }
 
 async function refreshRuleCardLinks(db: D1Database, rule: StyleRuleRow, triggered: CardScanRow[]): Promise<number> {
-  if (!rule.detector) return 0;
+  if (!rule.detector) {
+    // 改为高阶语义规范后必须清掉旧的 tension/exemplifies，否则卡片仍被降权、后台仍显示历史张力计数
+    await db.prepare(`DELETE FROM style_rule_card_links WHERE rule_id = ? AND relation != 'exception'`).bind(rule.id).run();
+    return 0;
+  }
   const relation = rule.rule_kind === 'prefer' ? 'exemplifies' : 'tension';
   const now = nowIso();
   // 保留 Jasmine 裁决产生的 exception 关系，其余按最新扫描重建
@@ -906,7 +916,7 @@ export async function reviewStyleRule(db: D1Database, actor: Actor, input: Revie
       ? p.detector
         ? requireSafeDetector(p.detector)
         : null
-      : !rule.detector && p.statement !== undefined
+      : input.action === 'update' && !rule.detector && p.statement !== undefined && nextStatement !== rule.statement
         ? inferDetectorFromStatement(nextStatement, nextKind)
         : rule.detector;
   const next = {
