@@ -41,6 +41,7 @@ S4「期刊化结构（outline）」获 Jasmine 认可后，不得直接提笔�
 - `neighbors`：上一节定稿/草稿的收尾段落与 `transition_to_next` 承接钩子、下一节标题与功能，确保跨节气脉贯通；
 - `project_anchors`：已认可的题卡（研究问题、谜题、因果链）与论证框架（机制可观察推论、竞争性解释排他检验、边界条件、案例选择逻辑）；
 - `journal_guidance`：主投期刊风格档案、忌讳红线，以及 **`citation_sourcing_guidance`（该刊实测页下注引源渠道占比、访问日期体例与已沉淀的“从哪里引 / 用来证什么 / 喜欢如何引”偏好规则）**；
+- `section_architecture`：从库内已精读论文自动提炼的目标期刊本章节**二级子节结构样本（`outline_blueprints`）**与**自然段四步论证弧线（`paragraph_arc`：四步推进节奏、句长与段长实测基线、零套话实质命题起段骨架、段间尾首咬合原则）**；
 - `style_skeletons`：按本节修辞动作匹配并按行文记忆偏好重排的去事实化句法骨架卡（`abstract_skeleton` + `connectors`；带 `tension_with_rules` 标记的卡片只借推进结构、不借冲突句式，多次坚决否定的冲突卡已自动排除）；
 - `style_memory`：本节适用的 Jasmine 行文规则（`rules`，按作用域具体度排序）、已认可改写正反例（`exemplars`）、目标期刊同章节语料基线（`baseline`）与六层仲裁次序；
 - `evidence`：本节可用的 `[[E..]]` 证据项、尚未补齐的 `gaps_needing_user` 及项目附件清单；
@@ -56,18 +57,21 @@ S4「期刊化结构（outline）」获 Jasmine 认可后，不得直接提笔�
 3. **只学句法骨架、严禁照抄文法卡原句**：借鉴 `style_skeletons` 时，只迁移 `abstract_skeleton` 的句群推进结构与 `connectors` 的转折搭配，填入本文全新的理论与案例内容。
    - 请在 `content_json.style_card_ids_referenced` 中如实填入参考的卡片 ID；
    - 服务器会将草稿与文法卡片的 `original_excerpt` 做连续子串比对（已排除合法引证的 `library_quote`），凡连续超过 10 个汉字（或 8 个英文词）重合即触发防照抄警告，出现警告必须立即改写。
-4. **严控篇幅、遵守行文记忆与去 AI 腔**：
+4. **段落四步弧线、遵守行文记忆与去 AI 腔**：
    - 服务器自动计算学术正文字数并写入 `content_json.word_count`，偏离大纲 `word_budget` 超过 ±20% 会发出警告；
-   - 服务器统一执行行文记忆文风体检（结果存入 `content_json.style_check`，与 `lint_manuscript` 同引擎）：严格遵守 `style_memory.rules`，严禁出现“首先/其次/最后”“值得注意的是”“总而言之”“综上所述”等模板套话与机械段首；内置枚举检测会按目标期刊同章节已认可卡片与基线 P90 自动校准；确有实质学术理由保留受限句式时，在 `content_json.style_overrides` 中写明 `[{ "rule_id": "...", "reason": "..." }]`。
+   - 自然段遵循 `section_architecture.paragraph_arc` 的四步推进弧线与句均字数基线，保持带条件/范围限定从句的核心期刊学术复句厚度，严禁将因果链切碎成口水短句；
+   - 服务器统一执行行文记忆文风体检（结果存入 `content_json.style_check`，与 `lint_manuscript` 同引擎）：严格遵守 `style_memory.rules`（含 Jasmine 审定的低频例外边界与窗口密度限制），严禁同段密集堆叠套话、排比清单或限定副词；确有实质学术理由保留受限句式时，在 `content_json.style_overrides` 中写明 `[{ "rule_id": "...", "reason": "..." }]`。
 5. **诚实标注未决事项**：若某处经验细节仍待 Jasmine 拍板或补材料，绝不自行编造史实填空；在正文中如实收束论证边界，并将待补事项写入 `content_json.open_issues`，同时在 `content_json.transition_to_next` 写清与下一节的衔接逻辑。
 
 ### 3. 提交、修订、行文沉淀与逐节认可
 
 1. 起草完成后调用 `save_project_artifact(project_id, kind="section_draft", section_key="...", content_md, content_json)`。
-2. 若返回 `warnings`（如疑似照搬文法卡、行文规则告警、直接引语挂了转述编号、字数严重偏离预算），或修订稿返回了 `depth_retention` 静默保深提示（检测到较上一版丢失了核心学理概念、竞争性解释排他命题、证据/条件边界或文号/引注标记，不以字数增减做判断），**先调用 `save_project_artifact(..., artifact_id=刚生成的草稿ID)` 原地修正补齐**，再向 Jasmine 呈现干净正文（严禁把内部保深自检清单贴到对话里烦扰她）。
+2. 若返回 `warnings`（如疑似照搬文法卡、行文规则告警、直接引语挂了转述编号、字数严重偏离预算），或首稿返回 `framework_landing` 提示核心机制/竞争对话/适用边界尚未落纸，或修订稿返回 `depth_retention` 静默保深提示（检测到丢失核心学理概念、竞争性解释排他命题、证据/条件边界、文号/引注标记，或出现**因果传导链压扁 `causal_flattened` / 学术复句碎化坍缩 `syntactic_atomization`**，绝不以总字数增减做武断卡控），**先调用 `save_project_artifact(..., artifact_id=刚生成的草稿ID)` 原地修正补齐**，再向 Jasmine 呈现干净正文（严禁把内部保深自检清单贴到对话里烦扰她）。
 3. 向 Jasmine 展示该节全文（或核心段落 + 结构与证据对照说明：实测字数、使用了哪些 `[[E..]]`、有哪些 `open_issues`）。
-4. **必经人在回路与行文学习闭环**：
-   - 她对句式/文风提出批评（如“并列短语太多”“引言不该这么交代方法”）→ 调 `get_reading_guide("style_memory")`：先 `add_note(author="user", style_feedback=true, project_id=...)` 保留原话，再用 `propose_style_rule` 沉淀为“情境 + 用法 + 例外”候选规则（若与库内卡片冲突，必调 `get_style_conflict_cases` 摆出库内上下文与页码请她裁决 `record_style_adjudication`）；改写本节时务必调用 `suggest_rewrites(text=..., project_id=..., section_key=...)` 自动回挂本项目的题卡谜题、论证框架、本节 `[[E..]]` 证据精确命题与原刊语域原句，做到换句法不降学术深度；
-   - 她直接粘贴了自己亲手改写的本节正文 → 调用 `record_user_revision(project_id, section_key, content_md, approve=...)`，保存为由她署名的新版本并自动差分沉淀改写正反例；
+4. **半成品论文接力精修模式（`diagnose_relay_manuscript`）**：
+   - 当 Jasmine 直接交给你一篇外部未完成稿件要求接力续写、去 AI 味并消除重复与逻辑断层时，导入各节或直接传入 `raw_markdown` 调用 `diagnose_relay_manuscript`：一次性获取全稿反向提取的实质学术锚点（`extracted_locks`）、跨章节/跨段落论述重复配对（`cross_section_redundancies`）、段间衔接断层与收尾未完诊断（`coherence_and_transition_gaps`）及对照目标刊基线的复句节奏评估，逐节执行“锁核 → 消重 → 补断层 → 换骨不降维”。
+5. **必经人在回路与行文学习闭环**：
+   - 她对句式/文风提出批评 → 调 `get_reading_guide("style_memory")`：先 `add_note(author="user", style_feedback=true, project_id=...)` 保留原话，再用 `propose_style_rule` 沉淀为“情境 + 用法 + 例外”候选规则（若与库内卡片冲突，必调 `get_style_conflict_cases` 摆出库内上下文与页码请她裁决 `record_style_adjudication`）；改写本节时务必调用 `suggest_rewrites(text=..., project_id=..., section_key=...)` 自动回挂学术底座、段落弧线与原刊语域原句；
+   - 她直接粘贴了自己亲手改写的本节正文 → 调用 `record_user_revision(project_id, section_key, content_md, approve=...)`；
    - 她明确表态认可该节后 → 调用 `review_project_artifact(artifact_id=..., decision="approve", user_confirmation=她的原话)`，再按 `next_step` 进入下一节。
    - 当大纲全部章节均获 `approved` 后，项目自动推进到 `review`（S7 统稿审校阶段）。

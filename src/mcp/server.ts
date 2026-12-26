@@ -90,6 +90,7 @@ import {
   updateEvidence,
 } from '../db/evidence';
 import { buildTopicLandscape, checkTopicNovelty, importExternalRadar, renderLandscapeMd } from '../db/landscape';
+import { diagnoseRelayManuscript } from '../db/relay-diagnosis';
 import { getSectionBrief } from '../db/section-brief';
 import {
   STYLE_REVIEW_ACTIONS,
@@ -168,7 +169,7 @@ import {
 import type { PaperStatus } from '../shared/constants';
 import { GUIDE_STAGES, GUIDES } from './guides';
 
-export const SERVER_VERSION = '0.9.6';
+export const SERVER_VERSION = '0.9.7';
 
 const INSTRUCTIONS = `EssayMaster：管理员兼研究者 Jasmine 的国际关系（中文 CSSCI / 英文 SSCI）论文资料库、深度解构与协同写作引擎。
 【自然语言指令路由】用户（Jasmine）只用简短日常自然语言下达指令（如“开始精读新上传的论文”“精读《某刊》一次10篇”“归纳《世界经济与政治》风格档案”“帮我按《外交评论》风格写一段文献综述”），无需用户输入工具名或流程细节。你必须自动识别意图，并在进入任一环节前主动调用 get_reading_guide(stage) 拉取内部质量标准严格执行：
@@ -2285,6 +2286,31 @@ export function buildServer(ctx: Ctx): McpServer {
             section_key: a.section_key ?? null,
             project_id: a.project_id ?? null,
             candidate_rewrite: a.candidate_rewrite ?? null,
+          }),
+        ),
+      ),
+  );
+
+  server.registerTool(
+    'diagnose_relay_manuscript',
+    {
+      title: '半成品接力论文全篇诊断（锁学术锚点 + 跨节查重 + 段间断层 + 文风基线）',
+      description:
+        '当 Jasmine 直接交付一篇外部未完成半成品论文要求导入接力续写、去 AI 味、消除重复并修补逻辑不连贯时调用：支持传入已导入分节稿的 project_id，或直接传入 raw_markdown 全文。一次性返回各节反向提取的实质学术锚点锁（概念、文号、排他与边界命题）、跨章节与跨段落重复论述配对（cross_section_redundancies）、相邻段逻辑跳跃与结尾未完扫描（coherence_and_transition_gaps），以及对照目标期刊 + 库内 C 刊基线的逐节文风与复句密度诊断。',
+      inputSchema: {
+        project_id: z.string().trim().max(64).optional().describe('已创建或已导入分节草稿的写作项目 ID'),
+        raw_markdown: z.string().trim().min(40).max(200000).optional().describe('可选直接传入待接力的全篇 Markdown 正文（自动按章节标题切分诊断）'),
+        journal: z.string().trim().max(200).optional().describe('目标期刊中文名（未传时自动取 project_id 的主投期刊）'),
+      },
+      annotations: { readOnlyHint: true },
+    },
+    async (a) =>
+      domainGuard(async () =>
+        ok(
+          await diagnoseRelayManuscript(db, {
+            project_id: a.project_id ?? null,
+            raw_markdown: a.raw_markdown ?? null,
+            journal: a.journal ?? null,
           }),
         ),
       ),

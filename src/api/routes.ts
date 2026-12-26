@@ -112,6 +112,7 @@ import {
   saveUserSectionRevision,
   updateWritingProject,
 } from '../db/projects';
+import { diagnoseRelayManuscript } from '../db/relay-diagnosis';
 import { getSectionBrief } from '../db/section-brief';
 import {
   computeJournalStyleMetrics,
@@ -940,6 +941,24 @@ api.get('/projects/:id/lint', async (c) => {
     await lintManuscript(c.env.DB, c.req.param('id'), {
       citation_style: (styleRaw as CitationExportStyle | undefined) ?? 'auto',
       approved_sections_only: approvedOnly,
+    }),
+  );
+});
+
+api.post('/projects/:id/relay-diagnose', async (c) => {
+  const body = await parseBody(
+    c,
+    z.object({
+      raw_markdown: z.string().trim().min(40).max(200000).optional(),
+      journal: z.string().trim().max(200).optional(),
+    }),
+  );
+  if (body instanceof Response) return body;
+  return c.json(
+    await diagnoseRelayManuscript(c.env.DB, {
+      project_id: c.req.param('id'),
+      raw_markdown: body.raw_markdown ?? null,
+      journal: body.journal ?? null,
     }),
   );
 });

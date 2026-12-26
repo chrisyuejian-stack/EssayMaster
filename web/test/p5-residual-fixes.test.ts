@@ -117,9 +117,10 @@ describe('P5 残余加固：v0.9.2', () => {
     expect(src).toContain("user_confirmation: z.string().trim().max(2000).optional()");
     expect(src).toContain('confirmation_source: \'client_relayed\'');
     const names = [...src.matchAll(/server\.registerTool\(\s*'([^']+)'/g)].map((m) => m[1]);
-    expect(names).toHaveLength(63);
+    expect(names).toHaveLength(64);
     expect(names).toContain('record_user_revision');
     expect(names).toContain('curate_style_exemplar');
+    expect(names).toContain('diagnose_relay_manuscript');
   });
 
   it('骨架泄漏检测拦截非常见人名，同时放过普通句法骨架与英文功能词', async () => {

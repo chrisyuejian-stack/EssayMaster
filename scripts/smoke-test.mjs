@@ -67,7 +67,7 @@ const call = (token, name, args) => mcp(token, 'tools/call', { name, arguments: 
 
 console.log('— 健康检查与登录');
 check((await api('GET', '/healthz')).json.ok, 'healthz');
-check((await api('GET', '/healthz')).json.version === '0.9.6', 'healthz 版本 0.9.6');
+check((await api('GET', '/healthz')).json.version === '0.9.7', 'healthz 版本 0.9.7');
 check((await api('GET', '/api/overview')).status === 401, '未登录访问被拒');
 check((await api('GET', '/api/style-exemplars')).status === 401, '未登录不得读取改写正反例原句');
 check((await api('POST', '/api/auth/login', { username: USER, password: 'wrong' })).status === 401, '错误密码被拒');
@@ -243,7 +243,7 @@ check(tok.token?.startsWith('em_'), '创建静态令牌');
 const list = await mcp(tok.token, 'tools/list', {});
 const names = (list.json.result?.tools ?? []).map((t) => t.name);
 check(
-  names.length === 63 &&
+  names.length === 64 &&
     [
       'create_writing_project',
       'get_project_state',
@@ -276,6 +276,7 @@ check(
       'record_style_adjudication',
       'get_style_guidance',
       'suggest_rewrites',
+      'diagnose_relay_manuscript',
       'record_user_revision',
       'curate_style_exemplar',
       'consolidate_style_memory',
@@ -961,10 +962,22 @@ const srCheck = toolJson(
 check(
   srCheck.academic_anchors?.project_anchors?.section_plan?.section_type === 'introduction' &&
     srCheck.academic_anchors?.project_anchors?.cited_or_section_evidence?.length >= 2 &&
+    srCheck.paragraph_arc?.four_step_progression?.length === 4 &&
     srCheck.journal_paths?.every((p) => p.reference_only_excerpt?.do_not_copy === true) &&
     srCheck.candidate_check?.depth_retention?.preserved === false,
-  'suggest_rewrites 自动回挂项目学术锚点与原刊语域原句，并静默拦截降维改写',
+  'suggest_rewrites 自动回挂项目学术锚点、段落四步弧线与原刊语域原句，并静默拦截降维改写',
   srCheck,
+);
+
+const relayDiag = toolJson(
+  await call(tok.token, 'diagnose_relay_manuscript', {
+    project_id: wpId,
+  }),
+);
+check(
+  relayDiag.overview?.section_count >= 1 && Array.isArray(relayDiag.sections) && Array.isArray(relayDiag.relay_workflow_guidance),
+  'diagnose_relay_manuscript 半成品接力全篇诊断（锚点提取 + 查重 + 断层扫描）',
+  relayDiag,
 );
 
 const revSec = await api('POST', `/api/projects/${wpId}/sections/s1_intro/revision`, {

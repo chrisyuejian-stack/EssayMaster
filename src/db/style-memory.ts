@@ -22,6 +22,7 @@ import {
   extractAnchorTermsFromTexts,
   extractSubstantiveMarkers,
   inferDetectorFromStatement,
+  measureSyntacticAndCausalDensity,
   normalizeForStyle,
   parseDetector,
   runDetector,
@@ -35,6 +36,7 @@ import {
 import { detectSkeletonFactLeaks } from '../domain/excerpt';
 import { activityStmt } from './activity';
 import { findJournalByName } from './journals';
+import { buildSectionArchitectureBlueprint } from './section-architecture';
 import { DomainValidationError } from './theory';
 
 // ---------------------------------------------------------------------------
@@ -2300,6 +2302,18 @@ export async function loadProjectAcademicAnchors(
   const conceptSources: string[] = [];
   if (topicJson) collectStringsBounded(topicJson, conceptSources);
   if (argJson) collectStringsBounded(argJson, conceptSources);
+  if (!topicJson && !argJson) {
+    // 半成品接力项目跳过前期题卡/论证框架时，自动从项目内现有各节草稿反向提取核心学理术语池
+    const { results: relayDrafts } = await db
+      .prepare(
+        `SELECT content_md FROM project_artifacts
+         WHERE project_id = ? AND kind = 'section_draft' AND status NOT IN ('rejected', 'superseded')
+         ORDER BY version DESC LIMIT 8`,
+      )
+      .bind(projectId)
+      .all<{ content_md: string }>();
+    for (const d of relayDrafts) conceptSources.push(d.content_md.slice(0, 4000));
+  }
   if (sectionPlan?.purpose) conceptSources.push(sectionPlan.purpose);
   for (const e of pickedEv) conceptSources.push(e.claim_or_summary);
   for (const tm of theoryModels) {
@@ -2342,7 +2356,7 @@ export async function loadProjectAcademicAnchors(
   };
 }
 
-/** 分节稿改写前后的实质学术深度守恒静默核查（不考核字数/篇幅，只核对证据、学理概念、文号限定与排他/边界命题）。 */
+/** 分节稿改写前后的实质学术深度守恒静默核查（不考核字数/篇幅，只核对证据、学理概念、文号限定、排他/边界命题及因果复句防塌缩）。 */
 export async function checkProjectDepthRetention(
   db: D1Database,
   projectId: string,
@@ -2354,15 +2368,108 @@ export async function checkProjectDepthRetention(
   return diffSubstantiveDepth(beforeMd, afterMd, anchors.concept_pool);
 }
 
+export interface FrameworkLandingCheck {
+  has_framework_spec: boolean;
+  landed: boolean;
+  section_type: SectionType | null;
+  matched_framework_concepts: string[];
+  causal_complex_frames: number;
+  has_competing_dialogue: boolean;
+  has_boundary_condition: boolean;
+  /** 仅返回给 AI 做内部静默补深，不污染 artifact.warnings 也不按篇幅卡控 */
+  silent_advisories: string[];
+}
+
+/**
+ * 首稿（v1）论证框架落地静默核查：
+ * 当项目已确立题卡（topic_card）或论证框架（argument）时，按本节体裁静默核对
+ * 核心机制概念、因果复句结构、竞争性解释对话与适用边界是否真正落入首稿正文。
+ */
+export async function checkFirstDraftFrameworkLanding(
+  db: D1Database,
+  projectId: string,
+  md: string,
+  opts: { section_key?: string | null; section_type?: SectionType | null } = {},
+): Promise<FrameworkLandingCheck> {
+  const anchors = await loadProjectAcademicAnchors(db, projectId, { section_key: opts.section_key ?? null, text: md });
+  const sectionType = opts.section_type ?? anchors.section_plan?.section_type ?? null;
+  const hasSpec = Boolean(anchors.topic_card || anchors.argument);
+  const markers = extractSubstantiveMarkers(md, anchors.concept_pool);
+  const density = measureSyntacticAndCausalDensity(md);
+  const complexFrames = density.causal_mediation_count + density.subordinate_clause_count;
+
+  if (!hasSpec) {
+    return {
+      has_framework_spec: false,
+      landed: true,
+      section_type: sectionType,
+      matched_framework_concepts: markers.matched_concepts,
+      causal_complex_frames: complexFrames,
+      has_competing_dialogue: markers.ruling_out_clauses.length > 0,
+      has_boundary_condition: markers.boundary_clauses.length > 0,
+      silent_advisories: [],
+    };
+  }
+
+  const mechTexts: string[] = [];
+  if (anchors.argument?.mechanism) collectStringsBounded(anchors.argument.mechanism, mechTexts);
+  if (anchors.argument?.core_argument) collectStringsBounded(anchors.argument.core_argument, mechTexts);
+  if (anchors.topic_card?.causal_chain) collectStringsBounded(anchors.topic_card.causal_chain, mechTexts);
+  const mechConcepts = extractAnchorTermsFromTexts(mechTexts);
+  const plain = normalizeForStyle(md);
+  const matchedMech = mechConcepts.filter((t) => plain.includes(t));
+
+  const compTexts: string[] = [];
+  if (anchors.argument?.competing_explanations) collectStringsBounded(anchors.argument.competing_explanations, compTexts);
+  const compConcepts = extractAnchorTermsFromTexts(compTexts);
+  const hasCompeting = markers.ruling_out_clauses.length > 0 || compConcepts.some((t) => plain.includes(t));
+
+  const scopeTexts: string[] = [];
+  if (anchors.argument?.scope_conditions) collectStringsBounded(anchors.argument.scope_conditions, scopeTexts);
+  const scopeConcepts = extractAnchorTermsFromTexts(scopeTexts);
+  const hasBoundary = markers.boundary_clauses.length > 0 || scopeConcepts.some((t) => plain.includes(t));
+
+  const advisories: string[] = [];
+  if (
+    (sectionType === 'theory_framework' || sectionType === 'case_tracing' || sectionType === 'quantitative_discussion') &&
+    mechConcepts.length > 0 &&
+    matchedMech.length === 0
+  ) {
+    advisories.push(
+      `本节首稿尚未显式落入项目论证框架的核心机制锚点（建议核对并嵌入：${mechConcepts.slice(0, 4).map((c) => `「${c}」`).join('、')}）。`,
+    );
+  }
+  if ((sectionType === 'theory_framework' || sectionType === 'case_tracing') && density.sentence_count >= 3 && complexFrames === 0) {
+    advisories.push('本节首稿缺少明确的因果传导或条件/让步复句结构，注意展开 X → M → Y 的机制传导而非平铺罗列事实。');
+  }
+  if ((sectionType === 'literature_review' || sectionType === 'theory_framework') && compConcepts.length > 0 && !hasCompeting) {
+    advisories.push('本节首稿尚未体现与既有竞争性解释的排他辨析或边界对话，建议结合论证框架补强对话张力。');
+  }
+  if ((sectionType === 'theory_framework' || sectionType === 'conclusion') && scopeConcepts.length > 0 && !hasBoundary) {
+    advisories.push('本节首稿尚未交代核心机制的适用条件或证据识别边界，建议补入条件性边界限定。');
+  }
+
+  return {
+    has_framework_spec: true,
+    landed: advisories.length === 0,
+    section_type: sectionType,
+    matched_framework_concepts: matchedMech.slice(0, 12),
+    causal_complex_frames: complexFrames,
+    has_competing_dialogue: hasCompeting,
+    has_boundary_condition: hasBoundary,
+    silent_advisories: advisories,
+  };
+}
+
 // ---------------------------------------------------------------------------
 // 库内改写建议（suggest_rewrites）
 // ---------------------------------------------------------------------------
 
 const SILENT_NON_DEGRADATION_RULES = [
   '1. 不压扁中介机制：保留 X → M → Y 的中间传导环节（如制度筛选、资源配置或权限衔接），严禁缩句为“X 对 Y 有影响”的浅白因果。',
-  '2. 不抹除排他与边界命题：原段中的竞争性解释排除句（如“不能仅由……解释”“并非……而是……”）与证据效力/条件限定句（如“尚不足以证明……”“取决于……”）必须保留核心命题张力。',
+  '2. 不抹除排他与边界命题：原段中的竞争性解释排除句（如“不能仅由……解释”“并非充分解释”）与证据效力/条件限定句（如“尚不足以证明……”“受制于/有赖于……”）必须保留核心命题张力。',
   '3. 不泛化专业概念与一手事实颗粒度：保留库内理论概念与法案/许可的精确技术法律限定（如具体授权范围、文号、分析概念界定），严禁替换为日常上位泛词。',
-  '4. 不把厚重学术复句切碎成口水短句：消除连续排比清单与模板套话，但保留“带让步/条件/范围限定从句 + 专业概念主干 + 强因果谓语”的核心期刊学术书面语质感（参照 journal_paths 中的 reference_only_excerpt 语域密度）。',
+  '4. 不把厚重学术复句切碎成口水短句：消除连续排比清单与模板套话，但须遵循 paragraph_arc 的段落四步推进弧线与句长基线，保持“带让步/条件/范围限定从句 + 专业概念主干 + 强因果谓语”的核心期刊学术书面语质感。',
   '5. 静默强制执行：以上核对在内部完成后直接向 Jasmine 输出干净改写正文，严禁在对话中附“已保留概念清单”或自检汇报刷屏。',
 ];
 
@@ -2399,8 +2506,17 @@ export async function suggestRewrites(
     language: input.language ?? 'zh',
     project_id: input.project_id ?? null,
   };
-  const evaluation = await evaluateDraftStyle(db, { md: text, ctx });
-  const applicable = await resolveApplicableRules(db, ctx);
+  const [evaluation, applicable, archBlueprint] = await Promise.all([
+    evaluateDraftStyle(db, { md: text, ctx }),
+    resolveApplicableRules(db, ctx),
+    resolvedSectionType
+      ? buildSectionArchitectureBlueprint(db, {
+          journal_id: journalId,
+          section_type: resolvedSectionType,
+          language: (input.language ?? 'zh') as 'zh' | 'en',
+        })
+      : Promise.resolve(null),
+  ]);
 
   // 目标期刊同章节的推进路径（优先已认可、无张力、偏好分高的卡片，附原刊语域原句供对齐学术书面语厚度）
   const where = ["sc.review_status != 'rejected'"];
@@ -2521,11 +2637,12 @@ export async function suggestRewrites(
       non_degradation_rules: SILENT_NON_DEGRADATION_RULES,
     },
     ...(candidateCheck ? { candidate_check: candidateCheck } : {}),
+    paragraph_arc: archBlueprint?.paragraph_arc ?? null,
     journal_paths: paths,
     your_exemplars: pack.exemplars,
     applicable_rules: pack.rules,
     instruction:
-      '静默执行「先锁核、后换骨」：内部对照 academic_anchors 保留原段全部核心学理概念、精确技术/法律限定、中介传导环节及排他/证据边界命题，参照 journal_paths 的句法骨架与 reference_only_excerpt 学术语域密度重组复句（严禁照搬卡片事实或把学术复句削成浅白口水短句）；在对话中直接输出干净改写正文，不要向 Jasmine 贴自检核对清单。若她不认同某条文风诊断，调用 get_style_conflict_cases 展示库内原文上下文并记录裁决。',
+      '静默执行「先锁核、后换骨」：内部对照 academic_anchors 保留原段全部核心学理概念、精确技术/法律限定、中介传导环节及排他/证据边界命题，参照 paragraph_arc 的段落四步推进弧线、journal_paths 的句法骨架与 reference_only_excerpt 学术语域密度重组复句（严禁照搬卡片事实或把学术复句削成浅白口水短句）；在对话中直接输出干净改写正文，不要向 Jasmine 贴自检核对清单。若她不认同某条文风诊断，调用 get_style_conflict_cases 展示库内原文上下文并记录裁决。',
   };
 }
 

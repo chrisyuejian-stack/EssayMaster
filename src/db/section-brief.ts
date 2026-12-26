@@ -4,6 +4,7 @@ import { SECTION_TYPES } from '../shared/constants';
 import { listEvidence, listProjectAttachments, loadProjectOutlineSections } from './evidence';
 import { getJournalProfileBundle } from './journals';
 import { getEffectiveArtifact, getWritingProject } from './projects';
+import { buildSectionArchitectureBlueprint } from './section-architecture';
 import { analyzeEmpiricalCitations, listCitationPatterns } from './sources';
 import { resolveStylePack } from './style-memory';
 import { DomainValidationError } from './theory';
@@ -261,7 +262,7 @@ export async function getSectionBrief(db: D1Database, projectId: string, rawSect
     project_id: project.id,
   });
 
-  const [evBundle, attachments, notesRes, journalCitationPatterns, empiricalCitations] = await Promise.all([
+  const [evBundle, attachments, notesRes, journalCitationPatterns, empiricalCitations, sectionArchitecture] = await Promise.all([
     listEvidence(db, project.id, { section_key: sec.section_key, include_global: true }),
     listProjectAttachments(db, project.id),
     db
@@ -270,6 +271,12 @@ export async function getSectionBrief(db: D1Database, projectId: string, rawSect
       .all<{ id: string; author: string; kind: string; content: string; created_at: string }>(),
     primaryJournalId ? listCitationPatterns(db, { journal_id: primaryJournalId, limit: 15 }) : Promise.resolve([]),
     primaryJournalId ? analyzeEmpiricalCitations(db, { journal_id: primaryJournalId }) : Promise.resolve(null),
+    buildSectionArchitectureBlueprint(db, {
+      journal_id: primaryJournalId,
+      journal_name: primaryJournalName,
+      section_type: sectionType,
+      language: 'zh',
+    }),
   ]);
 
   const usableEvidence = evBundle.items
@@ -398,6 +405,7 @@ export async function getSectionBrief(db: D1Database, projectId: string, rawSect
           })),
       },
     },
+    section_architecture: sectionArchitecture,
     style_skeletons: {
       matched_count: styleCards.length,
       referenced_card_ids: styleCards.map((c) => c.id),
@@ -426,8 +434,8 @@ export async function getSectionBrief(db: D1Database, projectId: string, rawSect
       '1. 零幻觉引注：正文每一处文献引述、数据或档案出处必须标注本节可用证据编号（如 [[E1]] 或 [[E2, E5]]），严禁手写 [^1] / ① 脚注或未入账的（作者，年份），也严禁引用 status="needs_user" 的缺口项。',
       '2. 直接引语红线：凡加双引号直接引述库内文献原话，所挂 [[E..]] 必须是 library_quote（exact_quote_verified=true）；对 library_paraphrase 只能用自己的学术语言转述，不得伪装为直接引语。',
       '3. 只学骨架不抄史实：借鉴 style_skeletons 时只学 abstract_skeleton 的分句逻辑与 connectors，严禁照搬 reference_only_excerpt 中的具体国家/事件或连续超过 10 个汉字的原句片段（保存时服务器将自动比对报警）；请在 content_json.style_card_ids_referenced 中如实填入参考的卡片 ID。',
-      `4. 篇幅与去 AI 腔：实测字数控制在 ${Math.round(sec.word_budget * 0.85)}–${Math.round(sec.word_budget * 1.15)} 字左右；禁用“首先/其次/最后”“值得注意的是”“总而言之”“综上所述”等套话；若有证据缺口尚未补齐，在 content_json.open_issues 中如实列出，绝不编造经验事实填空。`,
-      '5. 行文记忆：严格遵守 style_memory.rules（Jasmine 的行文规则，作用域越具体越优先），参照 style_memory.exemplars 中她认可的改写方式与 baseline 中目标期刊同章节的文风基线；卡片带 tension_with_rules 时只借推进结构、不借冲突句式。确有实质理由保留某种被规则限制的写法时，在 content_json.style_overrides 中写明 rule_id 与理由。仲裁次序见 style_memory.arbitration_order，引证诚信永远优先于文风。',
+      `4. 段落论证弧线与学理深度：参考区间约 ${Math.round(sec.word_budget * 0.85)}–${Math.round(sec.word_budget * 1.15)} 字；按 section_architecture.paragraph_arc 的四步推进弧线与句长基线组织自然段（核心判断起笔 → 中介机制展开 → 文献/一手证据咬合 → 边界限定与尾首承接），保持带条件/范围限定从句的核心期刊学术复句密度，切忌把因果链切碎成口水短句；若有证据缺口尚未补齐，在 content_json.open_issues 中如实列出，绝不编造事实填空。`,
+      '5. 行文记忆与例外边界：统一以 style_memory.rules（含 Jasmine 审定的适用条件与低频例外边界，作用域越具体越优先）为准，严禁同段密集堆叠模板套话、排比清单或限定副词；参照 style_memory.exemplars 中认可的“换句法不降维”改写骨架；卡片带 tension_with_rules 时只借推进结构、不借冲突句式。确有实质理由保留受限写法时，在 content_json.style_overrides 中写明 rule_id 与理由。仲裁次序见 style_memory.arbitration_order，引证诚信永远优先于文风。',
     ],
   };
 }

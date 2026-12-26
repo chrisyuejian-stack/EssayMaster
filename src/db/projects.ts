@@ -25,11 +25,13 @@ import { getJournal, getJournalProfileBundle } from './journals';
 import { lintManuscript } from './manuscript';
 import { listCitationPatterns, listTrustedSources, summarizeProjectExternalScan } from './sources';
 import {
+  checkFirstDraftFrameworkLanding,
   checkProjectDepthRetention,
   evaluateDraftStyle,
   markRulesTriggered,
   mineRevisionPairs,
   onSectionDraftReviewed,
+  type FrameworkLandingCheck,
 } from './style-memory';
 import type { SubstantiveDepthDiff } from '../domain/style-detectors';
 import { DomainValidationError } from './theory';
@@ -839,6 +841,7 @@ export async function saveProjectArtifact(db: D1Database, input: SaveArtifactInp
       await assertLandscapeExternalScan(db, project.id, input);
     }
     let depthRetention: SubstantiveDepthDiff | null = null;
+    let frameworkLanding: FrameworkLandingCheck | null = null;
     if (input.kind === 'section_draft') {
       const priorVer =
         cur.version > 1
@@ -853,8 +856,14 @@ export async function saveProjectArtifact(db: D1Database, input: SaveArtifactInp
           : null;
       const baselineMd = priorVer?.content_md ?? cur.content_md;
       depthRetention = await checkProjectDepthRetention(db, project.id, baselineMd, input.content_md, { section_key: sectionKey });
+      if (cur.version === 1) {
+        frameworkLanding = await checkFirstDraftFrameworkLanding(db, project.id, input.content_md, { section_key: sectionKey });
+      }
       if (content.style_check && typeof content.style_check === 'object') {
         (content.style_check as Record<string, unknown>).depth_retention = depthRetention;
+        if (frameworkLanding) {
+          (content.style_check as Record<string, unknown>).framework_landing = frameworkLanding;
+        }
       }
     }
     await db.batch([
@@ -871,7 +880,13 @@ export async function saveProjectArtifact(db: D1Database, input: SaveArtifactInp
         summary: `${project.title}｜${ARTIFACT_KIND_LABELS[input.kind]}${sectionKey ? `(${sectionKey})` : ''} v${cur.version}（原地修订草稿）`,
       }),
     ]);
-    return { artifact: (await getArtifact(db, cur.id))!, gate_skipped: false, created: false, depth_retention: depthRetention };
+    return {
+      artifact: (await getArtifact(db, cur.id))!,
+      gate_skipped: false,
+      created: false,
+      depth_retention: depthRetention,
+      framework_landing: frameworkLanding,
+    };
   }
 
   // 门禁
@@ -908,7 +923,13 @@ export async function saveProjectArtifact(db: D1Database, input: SaveArtifactInp
   const gateSkipped = !gate.open && Boolean(skip);
 
   let depthRetention: SubstantiveDepthDiff | null = null;
-  if (input.kind === 'section_draft' && version > 1) {
+  let frameworkLanding: FrameworkLandingCheck | null = null;
+  if (input.kind === 'section_draft' && version === 1) {
+    frameworkLanding = await checkFirstDraftFrameworkLanding(db, project.id, input.content_md, { section_key: sectionKey });
+    if (content.style_check && typeof content.style_check === 'object') {
+      (content.style_check as Record<string, unknown>).framework_landing = frameworkLanding;
+    }
+  } else if (input.kind === 'section_draft' && version > 1) {
     let baselineMd: string | null = null;
     if (input.base_artifact_id) {
       const base = await getArtifact(db, input.base_artifact_id);
@@ -1010,6 +1031,7 @@ export async function saveProjectArtifact(db: D1Database, input: SaveArtifactInp
     created: true,
     style_learning: styleLearning,
     depth_retention: depthRetention,
+    framework_landing: frameworkLanding,
   };
 }
 

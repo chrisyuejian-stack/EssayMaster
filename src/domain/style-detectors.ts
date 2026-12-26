@@ -803,6 +803,24 @@ export function aggregateStyleMetrics(samples: StyleMetricSample[]): StyleBaseli
   };
 }
 
+import { SECTION_TYPES, type SectionType } from '../shared/constants';
+
+const HEADING_SECTION_GUESS: [RegExp, SectionType][] = [
+  [/摘要|内容提要|abstract/i, 'abstract'],
+  [/引言|导论|导言|问题的提出|前言/, 'introduction'],
+  [/结语|结论|结束语|余论|总结|思考与展望/, 'conclusion'],
+  [/文献|研究综述|既有研究/, 'literature_review'],
+  [/理论|分析框架|框架/, 'theory_framework'],
+  [/研究设计|方法|数据|样本/, 'research_design'],
+  [/计量|回归|实证结果|统计检验/, 'quantitative_discussion'],
+];
+
+export function guessSectionType(heading: string, explicit?: string): SectionType | null {
+  if (explicit && (SECTION_TYPES as readonly string[]).includes(explicit)) return explicit as SectionType;
+  for (const [re, t] of HEADING_SECTION_GUESS) if (re.test(heading)) return t;
+  return null;
+}
+
 /** 字符二元组 Jaccard 相似度（规则去重、句子对齐用）。 */
 export function bigramJaccard(a: string, b: string): number {
   const grams = (s: string) => {
@@ -1042,6 +1060,59 @@ export function extractSubstantiveMarkers(md: string, projectConceptPool: string
   };
 }
 
+const CAUSAL_MEDIATION_PATTERNS: RegExp[] = [
+  /之所以[^。！？；\n]{2,56}(?:在于|源于|系于|是因为)/g,
+  /(?:受制于|受限于|根源于|得益于|归因于|致使|促使|倒逼|迫使|诱发|催生|折射出|演化为|转化为|传导至)[^，。！？；\n]{2,36}/g,
+  /以[^，。！？；\n]{2,28}为(?:中介|抓手|支点|纽带|载体|代价|支撑|依托|传导)/g,
+  /(?:通过|借助|依托|凭借)[^，。！？；\n]{3,36}(?:实现|维持|塑造|规避|缓解|强化|对冲|重塑|嵌入|锁定|推进|构建|重构|决定)/g,
+  /在[^，。！？；\n]{3,40}(?:约束|背景|压力|冲击|条件|格局|框架|态势|掣肘|张力)下[，,]/g,
+  /(?:进而|从而|由此)(?:在|使|导致|促成|推动|塑造|形成|制约)?[^，。！？；\n]{3,32}/g,
+];
+
+const SUBORDINATE_COMPLEX_PATTERNS: RegExp[] = [
+  /(?:尽管|虽然|固然|即便|纵使|虽(?:已|有|然)?)[^。！？；\n]{3,64}(?:但|却|仍|依然|难以|并未|未能|尚)/g,
+  /(?:一旦|倘若|若|唯有|只有|只要)[^。！？；\n]{3,48}(?:便|将|才|方能|势必|则|就)/g,
+  /(?:不仅|既)[^。！？；\n]{2,48}(?:而且|更|还|亦|也|同时)/g,
+  /随着[^，。！？；\n]{3,36}[，,][^。！？；\n]{4,48}/g,
+];
+
+export interface SyntacticAndCausalDensity {
+  sentence_count: number;
+  avg_sentence_chars: number;
+  short_fragment_ratio: number;
+  causal_mediation_count: number;
+  subordinate_clause_count: number;
+  complex_frame_samples: string[];
+}
+
+/**
+ * 测量段落/章节的因果传导结构与学术复句层次密度（不考核总字数，专用于识别“名词未丢但因果压扁、长复句切碎成口水短句”）。
+ */
+export function measureSyntacticAndCausalDensity(md: string): SyntacticAndCausalDensity {
+  const plain = normalizeForStyle(md);
+  const sentences = splitSentences(plain)
+    .map((s) => s.trim())
+    .filter((s) => countChars(s) >= 6);
+  const sentence_count = sentences.length;
+  const lengths = sentences.map((s) => countChars(s));
+  const avg_sentence_chars = sentence_count
+    ? Math.round((lengths.reduce((acc, n) => acc + n, 0) / sentence_count) * 10) / 10
+    : 0;
+  const shortCount = lengths.filter((n) => n < 18).length;
+  const short_fragment_ratio = sentence_count ? Math.round((shortCount / sentence_count) * 100) / 100 : 0;
+
+  const causalHits = collectPatternMatches(plain, CAUSAL_MEDIATION_PATTERNS);
+  const subHits = collectPatternMatches(plain, SUBORDINATE_COMPLEX_PATTERNS);
+  return {
+    sentence_count,
+    avg_sentence_chars,
+    short_fragment_ratio,
+    causal_mediation_count: causalHits.length,
+    subordinate_clause_count: subHits.length,
+    complex_frame_samples: [...new Set([...causalHits, ...subHits])].slice(0, 8),
+  };
+}
+
 export interface SubstantiveDepthDiff {
   preserved: boolean;
   dropped_evidence_codes: string[];
@@ -1049,18 +1120,31 @@ export interface SubstantiveDepthDiff {
   dropped_designators: string[];
   dropped_ruling_out: string[];
   dropped_boundaries: string[];
+  causal_flattened: boolean;
+  syntactic_atomization: boolean;
+  syntactic_shift: {
+    before_avg_sentence_chars: number;
+    after_avg_sentence_chars: number;
+    before_complex_frames: number;
+    after_complex_frames: number;
+    after_short_fragment_ratio: number;
+  };
   /** 仅返回给 AI 做内部静默自查，不在前台打扰用户，也不计入阻断或篇幅考核 */
   silent_advisories: string[];
 }
 
 /**
- * 对比改写前后的实质学术深度守恒（零字数/句长考核）：
- * 只检查原稿已落纸的证据挂接、项目核心学理概念、精确文号限定、排他张力与边界命题是否被缩句抹掉。
+ * 对比改写前后的实质学术深度守恒（零总字数/总篇幅考核）：
+ * 检查原稿已落纸的证据挂接、项目核心学理概念、精确文号限定、排他张力、条件边界，
+ * 以及是否存在“保留了名词但把因果传导链压扁、把学术复句切碎成口水短句”的结构坍缩。
  */
 export function diffSubstantiveDepth(beforeMd: string, afterMd: string, projectConceptPool: string[] = []): SubstantiveDepthDiff {
   const before = extractSubstantiveMarkers(beforeMd, projectConceptPool);
   const after = extractSubstantiveMarkers(afterMd, projectConceptPool);
   const afterPlain = normalizeForStyle(afterMd);
+
+  const beforeDensity = measureSyntacticAndCausalDensity(beforeMd);
+  const afterDensity = measureSyntacticAndCausalDensity(afterMd);
 
   const afterEv = new Set(after.evidence_codes);
   const droppedEv = before.evidence_codes.filter((c) => !afterEv.has(c));
@@ -1072,6 +1156,23 @@ export function diffSubstantiveDepth(beforeMd: string, afterMd: string, projectC
 
   const droppedRulingOut = before.ruling_out_clauses.length > 0 && after.ruling_out_clauses.length === 0 ? before.ruling_out_clauses.slice(0, 3) : [];
   const droppedBoundaries = before.boundary_clauses.length > 0 && after.boundary_clauses.length === 0 ? before.boundary_clauses.slice(0, 3) : [];
+
+  const beforeComplex = beforeDensity.causal_mediation_count + beforeDensity.subordinate_clause_count;
+  const afterComplex = afterDensity.causal_mediation_count + afterDensity.subordinate_clause_count;
+  // 若改写后仍保留了排他或条件边界命题，视作至少保留了 1 处复杂学理关系，不误判精炼长句
+  const effectiveAfterComplex = afterComplex + (after.ruling_out_clauses.length > 0 ? 1 : 0) + (after.boundary_clauses.length > 0 ? 1 : 0);
+
+  const causal_flattened =
+    (beforeComplex >= 2 && effectiveAfterComplex === 0) ||
+    (beforeComplex >= 4 && afterComplex === 0 && effectiveAfterComplex <= 1);
+
+  const syntactic_atomization =
+    beforeDensity.sentence_count >= 2 &&
+    beforeDensity.avg_sentence_chars >= 28 &&
+    afterDensity.sentence_count >= 4 &&
+    afterDensity.avg_sentence_chars < 22 &&
+    afterDensity.avg_sentence_chars <= beforeDensity.avg_sentence_chars * 0.62 &&
+    afterDensity.short_fragment_ratio >= 0.45;
 
   const silent_advisories: string[] = [];
   if (droppedEv.length > 0) {
@@ -1093,6 +1194,19 @@ export function diffSubstantiveDepth(beforeMd: string, afterMd: string, projectC
       `原稿中的条件性传导/证据效力边界限定在新稿中全部消失（原句含：${droppedBoundaries.map((s) => `「${s.slice(0, 36)}」`).join('；')}）。`,
     );
   }
+  if (causal_flattened) {
+    silent_advisories.push(
+      `原稿包含多层因果传导与条件/让步复句结构（如${beforeDensity.complex_frame_samples
+        .slice(0, 2)
+        .map((s) => `「${s.slice(0, 30)}」`)
+        .join('、')}），改写后因果传导衔接被压扁为平铺直叙，请恢复 X → M → Y 的条件限定与传导谓语。`,
+    );
+  }
+  if (syntactic_atomization) {
+    silent_advisories.push(
+      `改写后出现明显的学术复句碎化坍缩（句均有效字数由 ${beforeDensity.avg_sentence_chars} 字骤降至 ${afterDensity.avg_sentence_chars} 字，短碎句占比达 ${Math.round(afterDensity.short_fragment_ratio * 100)}%）；消除模板词时应重组为带条件/范围限定从句的单主干学术复句，切忌拆碎成浅白口水短句。`,
+    );
+  }
 
   return {
     preserved: silent_advisories.length === 0,
@@ -1101,6 +1215,15 @@ export function diffSubstantiveDepth(beforeMd: string, afterMd: string, projectC
     dropped_designators: droppedDesignators,
     dropped_ruling_out: droppedRulingOut,
     dropped_boundaries: droppedBoundaries,
+    causal_flattened,
+    syntactic_atomization,
+    syntactic_shift: {
+      before_avg_sentence_chars: beforeDensity.avg_sentence_chars,
+      after_avg_sentence_chars: afterDensity.avg_sentence_chars,
+      before_complex_frames: beforeComplex,
+      after_complex_frames: afterComplex,
+      after_short_fragment_ratio: afterDensity.short_fragment_ratio,
+    },
     silent_advisories,
   };
 }
