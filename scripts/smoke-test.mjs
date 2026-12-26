@@ -67,7 +67,7 @@ const call = (token, name, args) => mcp(token, 'tools/call', { name, arguments: 
 
 console.log('— 健康检查与登录');
 check((await api('GET', '/healthz')).json.ok, 'healthz');
-check((await api('GET', '/healthz')).json.version === '0.9.4', 'healthz 版本 0.9.4');
+check((await api('GET', '/healthz')).json.version === '0.9.5', 'healthz 版本 0.9.5');
 check((await api('GET', '/api/overview')).status === 401, '未登录访问被拒');
 check((await api('GET', '/api/style-exemplars')).status === 401, '未登录不得读取改写正反例原句');
 check((await api('POST', '/api/auth/login', { username: USER, password: 'wrong' })).status === 401, '错误密码被拒');

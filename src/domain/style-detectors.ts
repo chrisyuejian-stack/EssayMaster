@@ -80,16 +80,23 @@ const QUOTED_METAPHOR_RE =
   /^(?:内循环|外循环|减震器|稳定器|撒手锏|组合拳|工具箱|风向标|压舱石|助推器|催化剂|分水岭|天花板|软肋|短板|底盘|基本盘|双刃剑|晴雨表|试金石|排头兵|领头羊|护城河|卡脖子|急先锋|拦路虎|敲门砖|牛鼻子|主心骨|顶梁柱)$/;
 
 const PROPER_QUOTE_AFTER_RE =
-  /^(?:号|星|星座|飞船|火箭|卫星|探测器|空间站|轨道站|工程|国家项目|项目|计划|规划|系统|法案|法律|条约|协定|协议|宣言|公报|决议|构想|学说|原则|倡议|工作组|委员会|论坛|峰会|公司|集团|企业|终端|平台|网络|舱段|工位|发射场|行动)/;
+  /^(?:号|星|星座|飞船|火箭|卫星|探测器|空间站|轨道站|工程|国家项目|项目|计划|规划|系统|法案|法律|条约|协定|协议|宣言|公报|决议|构想|学说|原则|倡议|工作组|委员会|论坛|峰会|公司|集团|企业|终端|平台|网络|舱段|工位|发射场|行动|专项|演习)/;
+
+const QUOTED_SPAN_RE =
+  /“([^”\n]{2,14})”|「([^」\n]{2,14})」|『([^』\n]{2,14})』|‘([^’\n]{2,14})’|"([^"\n]{2,14})"/g;
 
 const CAPITAL_NAMES_RE =
   /华盛顿|莫斯科|布鲁塞尔|基辅|伦敦|柏林|巴黎|东京|新德里|首尔|平壤|德黑兰|安卡拉|利雅得|耶路撒冷|特拉维夫|堪培拉|渥太华|华沙|马尼拉|北京/g;
 
 const CAPITAL_PROPER_AFTER_RE =
-  /^(?:[：:]|市|州|特区|郡|省|县|地区|郊|街头|市民|国立|大学|学院|理工|时报|邮报|日报|晚报|广播|电台|电视台|通讯社|条约|协定|协议|公约|宣言|公报|纪要|共识|路线图|章程|规则|峰会|会议|论坛|对话|谈判|会晤|世博会|奥运会|冬奥会|国际机场|机场|车站|港口|地铁|交易所|法院|法庭|总领馆|大使馆|使馆|代表处|办事处|分部|中心)/;
+  /^(?:[：:]|市|州|特区|郡|省|县|地区|郊|街头|市民|国立|大学|学院|理工|时报|邮报|日报|晚报|广播|电台|电视台|通讯社|条约|协定|协议|公约|宣言|公报|纪要|共识|路线图|章程|规则|峰会|会议|论坛|对话|谈判|会晤|世博会|奥运会|冬奥会|国际机场|机场|车站|港口|地铁|交易所|法院|法庭|总领馆|大使馆|使馆|代表处|办事处|分部|中心|时间|审判|金融城|公社)/;
+
+/** 首都名后隔着短专名前缀仍属机构专名，如“莫斯科国际关系学院”。 */
+const CAPITAL_PROPER_NEAR_RE =
+  /^(?:国立|国际|关系|师范|科技|工业|外交|国防|航空|航天|语言|财经|政法|民族|医科|理工){1,4}(?:大学|学院|研究所|研究院)/;
 
 const CAPITAL_LOCATIVE_BEFORE_RE =
-  /(?:位于|设在|设于|坐落于|驻|赴|前往|飞抵|抵达|访问|到访|造访|留在|回到|重返|离开|撤出|途经|迁往|迁至|定都|首都|首府|自|从|在|于)$/;
+  /(?:位于|设在|设于|坐落于|驻|赴|前往|飞抵|抵达|访问|到访|造访|留在|回到|重返|离开|撤出|途经|迁往|迁至|定都|首都|首府|自|从|在|于|至|往|飞到|赶到|来到)$/;
 
 const VAGUE_XIANGGUAN_RE =
   /(?<!利益|高度|密切|直接|正|负|强|弱|互)相关(?:部门|机构|机关|单位|方面|各方|国家|行为体|主体|政府|当局|官员|人员|人士|企业|公司|产业|行业|政策|战略|法案|法律|法规|文件|规定|制度|机制|安排|措施|举措|行动|活动|项目|工程|计划|规划|议题|问题|领域|事务|合作|谈判|协调|技术|能力|系统|设施|设备|资源|数据|信息|材料|报道|研究|文献|学者|专家)/g;
@@ -273,8 +280,9 @@ function runBuiltin(id: BuiltinDetectorId, text: string, params: Record<string, 
         const idx = m.index ?? 0;
         const before = text.slice(Math.max(0, idx - 6), idx);
         const after = text.slice(idx + cap.length, idx + cap.length + 10);
+        const afterWide = text.slice(idx + cap.length, idx + cap.length + 16);
         // 排除《莫斯科条约》、莫斯科国立大学、华盛顿邮报、布鲁塞尔峰会等专名
-        if (before.endsWith('《') || CAPITAL_PROPER_AFTER_RE.test(after)) continue;
+        if (before.endsWith('《') || CAPITAL_PROPER_AFTER_RE.test(after) || CAPITAL_PROPER_NEAR_RE.test(afterWide)) continue;
         // “在华盛顿看来 / 在莫斯科眼中”仍属借代；其余“位于/在/赴/自/驻……”为纯地理方位
         if (CAPITAL_LOCATIVE_BEFORE_RE.test(before) && !/^(?:看来|眼中|视角)/.test(after)) continue;
         hits.push({ excerpt: sentenceAt(text, idx), index: idx, match: cap });
@@ -289,8 +297,8 @@ function runBuiltin(id: BuiltinDetectorId, text: string, params: Record<string, 
         }
       }
       if (params.include_quoted !== false) {
-        for (const m of text.matchAll(/“([^”\n]{2,14})”/g)) {
-          const inner = m[1]!.trim();
+        for (const m of text.matchAll(QUOTED_SPAN_RE)) {
+          const inner = (m[1] ?? m[2] ?? m[3] ?? m[4] ?? m[5] ?? '').trim();
           const idx = m.index ?? 0;
           const after = text.slice(idx + m[0].length, idx + m[0].length + 12);
           const before = text.slice(Math.max(0, idx - 6), idx);
@@ -883,6 +891,7 @@ const CONCEPT_STOPWORDS = new Set([
 const RULING_OUT_PATTERNS: RegExp[] = [
   /(?:不能|难以|无法|不足以|不可)(?:仅|单|简单|单纯|只)?(?:由|归因于|归结为|用|靠|以|凭)[^。；！？\n]{2,48}(?:加以)?(?:解释|说明|概括|理解)?/g,
   /并非(?:单纯|简单|仅|只是)?[^。；！？\n]{2,48}而是[^。；！？\n]{2,48}/g,
+  /不是(?:单纯|简单|仅|只是)?[^。；！？\n]{2,48}而是[^。；！？\n]{2,48}/g,
   /(?:避免|切忌|不能)以[^。；！？\n]{2,36}(?:概括|替代|等同于)[^。；！？\n]{2,36}/g,
   /(?:不等于|不同于|区别于|而非(?:仅|单纯)?)[^。；！？，\n]{2,30}/g,
 ];
@@ -890,6 +899,7 @@ const RULING_OUT_PATTERNS: RegExp[] = [
 const BOUNDARY_PATTERNS: RegExp[] = [
   /(?:尚不足以|不能据此|并不意味着|不代表|不能替代|不足以证明|不能直接推出)[^。；！？\n]{2,48}/g,
   /(?:在何种条件下|唯有在|只有在|取决于|受制于|有赖于|系于)[^。；！？\n]{2,48}/g,
+  /以[^。；！？\n]{2,36}为(?:前提|条件)/g,
 ];
 
 const DESIGNATOR_RE =
@@ -965,8 +975,8 @@ export function extractSubstantiveMarkers(md: string, projectConceptPool: string
 
   const plain = normalizeForStyle(md);
   const quotedSet = new Set<string>();
-  for (const qm of plain.matchAll(/“([^”\n]{2,14})”/g)) {
-    const q = qm[1]!.trim();
+  for (const qm of plain.matchAll(QUOTED_SPAN_RE)) {
+    const q = (qm[1] ?? qm[2] ?? qm[3] ?? qm[4] ?? qm[5] ?? '').trim();
     if (!/[，。；：？！]/.test(q) && !CONCEPT_STOPWORDS.has(q) && !QUOTED_METAPHOR_RE.test(q) && !/底盘|基本盘|破网|建网/.test(q)) {
       quotedSet.add(q);
     }
@@ -1070,7 +1080,7 @@ function escapeRegexLiteral(raw: string): string {
 function compileSingleTermOrTemplate(raw: string): string | null {
   const cleaned = raw
     .trim()
-    .replace(/^[“"''「『]+|[”"''」』]+$/g, '')
+    .replace(/^[“"''「『‘’]+|[”"''」』‘’]+$/g, '')
     .trim();
   if (!cleaned) return null;
 
@@ -1107,13 +1117,15 @@ export function compileKeywordsToRegexDetector(
 ): DetectorSpec | null {
   const list = Array.isArray(rawInput)
     ? rawInput
-    : rawInput.split(/[、，,；;\n|]+/);
+    : rawInput.split(/[、，,；;\n]+/);
   const cleanedItems = list
     .map((s) => s.trim())
-    .filter((s) => s.length > 0);
+    .filter((s) => s.length > 0)
+    // 多项列表允许“仍”等单字连接词，但拒绝单个拉丁字母，避免 a|b 被拆成过宽匹配
+    .filter((s) => s.length >= 2 || /[\u4e00-\u9fff]/.test(s));
   if (cleanedItems.length === 0) return null;
   // 单项至少 2 个字符（多项列表允许含“仍”等单字连接词）
-  if (cleanedItems.length === 1 && cleanedItems[0]!.replace(/[“”"'….\s]/g, '').length < 2) {
+  if (cleanedItems.length === 1 && cleanedItems[0]!.replace(/[“”"'‘’….\s]/g, '').length < 2) {
     return null;
   }
 
@@ -1123,7 +1135,8 @@ export function compileKeywordsToRegexDetector(
     const br = compileSingleTermOrTemplate(item);
     if (!br || seen.has(br)) continue;
     const candidate = branches.length ? `${branches.join('|')}|${br}` : br;
-    if (candidate.length > MAX_REGEX_PATTERN_CHARS) break;
+    // 超长词表不得静默截断，否则后台会以为全部禁用词都已生效
+    if (candidate.length > MAX_REGEX_PATTERN_CHARS) return null;
     seen.add(br);
     branches.push(br);
   }
@@ -1149,7 +1162,7 @@ export function inferDetectorFromStatement(statement: string, ruleKind?: string)
   if (/首都.{0,10}(?:代指|借代|指代|代替)|以首都代指/.test(s)) {
     return { type: 'builtin', id: 'capital_metonymy' };
   }
-  if (/(?:双引号|引号).{0,18}(?:抽象|短语|名词|词汇|标签)/.test(s) || /(?:少用|不用|避免)[“"「]?相关(?:……|\.{2,})?/.test(s)) {
+  if (/(?:双引号|引号).{0,18}(?:抽象|短语|名词|词汇|标签)/.test(s) || /(?:少用|不用|避免)[“"「『‘’]?相关(?:……|\.{2,})?/.test(s)) {
     return { type: 'builtin', id: 'quoted_abstract_and_vague' };
   }
   if (/值得注意的是|总而言之|综上所述|不难发现|模板套话/.test(s)) {
@@ -1189,17 +1202,22 @@ export function inferDetectorFromStatement(statement: string, ruleKind?: string)
   if (!negMatch) return null;
   if (ruleKind === 'structure' && !/[“"”]|、|……/.test(negMatch[1]!)) return null;
 
-  const tail = negMatch[1]!.trim();
+  const tail = (negMatch[1]!.trim().split(/[，,]?(?:改用|改为|换成|而用|建议改用|建议用|宜改用|宜用)/)[0] ?? '').trim();
+  if (!tail) return null;
 
-  // 2a. 提取带双引号的具体禁用词或句型列表（如：不用“张力”、“底盘”、“基本盘”）
-  const quoted = [...tail.matchAll(/“([^”\n]{1,30})”/g)].map((m) => m[1]!.trim()).filter(Boolean);
+  // 2a. 提取带引号的具体禁用词或句型列表（如：不用“张力”、“底盘”、“基本盘”）
+  const quoted = [
+    ...tail.matchAll(/“([^”\n]{1,30})”|「([^」\n]{1,30})」|『([^』\n]{1,30})』|‘([^’\n]{1,30})’|"([^"\n]{1,30})"/g),
+  ]
+    .map((m) => (m[1] ?? m[2] ?? m[3] ?? m[4] ?? m[5] ?? '').trim())
+    .filter(Boolean);
   if (quoted.length >= 1) {
     const det = compileKeywordsToRegexDetector(quoted, '自动识别禁用词句');
     if (det) return det;
   }
 
   // 2b. 提取无引号但以顿号分隔、以“等……”收束的具体词表或模板句型（如：不用张力、底盘、基本盘等…… / 不用不在于……而在于……、不是……而是……等模板句式）
-  const beforeEtc = tail.split(/等(?:用户指出的)?(?:修饰|连接|比喻|模板|词|字|句|表达|套话|术语|指代|用法|表述)/)[0] ?? tail;
+  const beforeEtc = tail.split(/等(?:用户指出的)?(?:修饰|连接|比喻|模板|词|字|句|表达|套话|术语|指代|用法|表述|标签|说法|提法|用语|措辞|字眼)/)[0] ?? tail;
   if (beforeEtc.includes('、') || beforeEtc.includes('……')) {
     const rawParts = beforeEtc
       .split(/[、，,]+/)

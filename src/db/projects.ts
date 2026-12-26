@@ -909,18 +909,26 @@ export async function saveProjectArtifact(db: D1Database, input: SaveArtifactInp
 
   let depthRetention: SubstantiveDepthDiff | null = null;
   if (input.kind === 'section_draft' && version > 1) {
-    const prevBase = input.base_artifact_id
-      ? await getArtifact(db, input.base_artifact_id)
-      : await db
-          .prepare(
-            `SELECT content_md FROM project_artifacts
-             WHERE project_id = ? AND kind = 'section_draft' AND coalesce(section_key, '') = ? AND status != 'rejected'
-             ORDER BY version DESC LIMIT 1`,
-          )
-          .bind(project.id, sectionKey ?? '')
-          .first<{ content_md: string }>();
-    if (prevBase?.content_md) {
-      depthRetention = await checkProjectDepthRetention(db, project.id, prevBase.content_md, input.content_md, { section_key: sectionKey });
+    let baselineMd: string | null = null;
+    if (input.base_artifact_id) {
+      const base = await getArtifact(db, input.base_artifact_id);
+      if (!base || base.project_id !== project.id || base.kind !== 'section_draft' || (base.section_key ?? '') !== (sectionKey ?? '')) {
+        throw new DomainValidationError('invalid_content', 'base_artifact_id 必须指向本项目同一章节的分节稿，禁止跨节比对学术深度。');
+      }
+      baselineMd = base.content_md;
+    } else {
+      const prevBase = await db
+        .prepare(
+          `SELECT content_md FROM project_artifacts
+           WHERE project_id = ? AND kind = 'section_draft' AND coalesce(section_key, '') = ? AND status != 'rejected'
+           ORDER BY version DESC LIMIT 1`,
+        )
+        .bind(project.id, sectionKey ?? '')
+        .first<{ content_md: string }>();
+      baselineMd = prevBase?.content_md ?? null;
+    }
+    if (baselineMd) {
+      depthRetention = await checkProjectDepthRetention(db, project.id, baselineMd, input.content_md, { section_key: sectionKey });
       if (content.style_check && typeof content.style_check === 'object') {
         (content.style_check as Record<string, unknown>).depth_retention = depthRetention;
       }

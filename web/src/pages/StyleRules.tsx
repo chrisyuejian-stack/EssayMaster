@@ -91,10 +91,15 @@ const needsSection = (l: StyleScopeLevel) => l === 'section_type' || l === 'jour
 const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 /** 原句中把检测命中的片段加粗。 */
-function Highlighted({ text, matched }: { text: string; matched: string[] }) {
+export function splitHighlightedParts(text: string, matched: string[]): string[] {
   const terms = [...new Set(matched.map((m) => m.trim()).filter(Boolean))].sort((a, b) => b.length - a.length);
-  if (!terms.length) return <>{text}</>;
-  const parts = text.split(new RegExp(`(${terms.map(escapeRe).join('|')})`, 'g'));
+  if (!terms.length) return [text];
+  return text.split(new RegExp(`(${terms.map(escapeRe).join('|')})`, 'g'));
+}
+
+function Highlighted({ text, matched }: { text: string; matched: string[] }) {
+  const parts = splitHighlightedParts(text, matched);
+  if (parts.length === 1) return <>{text}</>;
   return (
     <>
       {parts.map((p, i) =>
@@ -488,7 +493,7 @@ function describeDetectorBadge(det: StyleDetectorSpec | null | undefined): {
   };
 }
 
-function buildDetectorSpecFromForm(args: {
+export function buildDetectorSpecFromForm(args: {
   mode: DetectorMode;
   statement: string;
   kind: StyleRuleKind;
@@ -1005,7 +1010,7 @@ function RuleCard({
 
       {editMode && (
         <RuleEditForm
-          key={`${rule.id}-${rule.version}-${rule.updated_at}`}
+          key={`${rule.id}-${rule.version}-${rule.updated_at}-${editMode}`}
           rule={rule}
           mode={editMode}
           note={note}
@@ -1104,7 +1109,7 @@ function RuleEditForm({
     setBuiltinId(nextDet.builtinId);
     setRegexPattern(nextDet.regexPattern);
     setDetectorLabel(nextDet.detectorLabel);
-  }, [rule.id, rule.version, rule.updated_at, rule.statement, rule.rule_kind, rule.applies_when, rule.exceptions, rule.scope_level, rule.journal_id, rule.section_type, rule.severity, rule.exempt_section_types, rule.detector]);
+  }, [mode, rule.id, rule.version, rule.updated_at, rule.statement, rule.rule_kind, rule.applies_when, rule.exceptions, rule.scope_level, rule.journal_id, rule.section_type, rule.severity, rule.exempt_section_types, rule.detector]);
 
   const levels = SCOPE_ORDER.filter((l) => l !== 'project' || Boolean(rule.project_id));
 
