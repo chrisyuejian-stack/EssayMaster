@@ -75,8 +75,13 @@ describe('P5.1/P5.2 红队加固回归（v0.9.5）', () => {
     expect(runDetector(escaped!, '出现 foo(bar) 与 foo.bar。').hits.map((h) => h.match)).toEqual(['foo(bar)', 'foo.bar']);
     expect(runDetector(escaped!, '这里出现字母 a 与张力。').hits).toHaveLength(0);
 
+    const pipeList = compileKeywordsToRegexDetector('张力|底盘');
+    expect(pipeList?.type === 'regex' ? pipeList.pattern : '').toBe('张力|底盘');
+    expect(runDetector(pipeList!, '两者存在张力并动摇底盘。').hits.map((h) => h.match)).toEqual(['张力', '底盘']);
+
+    expect(compileKeywordsToRegexDetector('a|b')).toBeNull();
     const piped = compileKeywordsToRegexDetector('a|b、张力');
-    expect(piped?.type === 'regex' && piped.pattern.includes('\\|')).toBe(true);
+    expect(piped?.type === 'regex' ? piped.pattern : '').toBe('张力');
     expect(runDetector(piped!, '这里出现字母 a 与张力。').hits.map((h) => h.match)).toEqual(['张力']);
 
     const consecutive = compileKeywordsToRegexDetector('A……B……C……D');
@@ -113,6 +118,37 @@ describe('P5.1/P5.2 红队加固回归（v0.9.5）', () => {
     const quotedBefore = '俄方依托财政“内循环”维持运转，落地仍取决于跨部门权限衔接。';
     const quotedAfter = '俄方依托财政内循环维持运转，落地仍取决于跨部门权限衔接。';
     expect(diffSubstantiveDepth(quotedBefore, quotedAfter).preserved).toBe(true);
+  });
+
+  it('把禁用的“不是……而是……”改成直接排他命题时保深通过，真正抹平排他主张时仍报 dropped_ruling_out', () => {
+    const rewrite1 = diffSubstantiveDepth(
+      '结果不是制度惯性，而是跨部门权限衔接失灵。',
+      '结果源于跨部门权限衔接失灵，制度惯性只是表象。',
+    );
+    expect(rewrite1.preserved).toBe(true);
+    expect(rewrite1.dropped_ruling_out).toEqual([]);
+
+    const rewrite2 = diffSubstantiveDepth(
+      '不是单纯的资源短缺，而是权限配置错位。',
+      '权限配置错位才是原因，资源短缺并非充分解释。',
+    );
+    expect(rewrite2.preserved).toBe(true);
+    expect(rewrite2.dropped_ruling_out).toEqual([]);
+
+    const rewrite3 = diffSubstantiveDepth(
+      '这一转向不是由总统更替决定，而是取决于跨部门权限衔接。',
+      '这一转向由跨部门权限衔接决定，总统更替不足以解释。',
+    );
+    expect(rewrite3.preserved).toBe(true);
+    expect(rewrite3.dropped_ruling_out).toEqual([]);
+    expect(rewrite3.dropped_boundaries).toEqual([]);
+
+    const flattened = diffSubstantiveDepth(
+      '结果不是制度惯性，而是跨部门权限衔接失灵。',
+      '结果与制度惯性和跨部门权限衔接都有关系。',
+    );
+    expect(flattened.preserved).toBe(false);
+    expect(flattened.dropped_ruling_out.length).toBeGreaterThanOrEqual(1);
   });
 
   it('Highlighted 对正则特殊字符与空命中安全，不会因空串拆分失控', () => {

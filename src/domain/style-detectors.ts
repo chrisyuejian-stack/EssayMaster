@@ -894,12 +894,15 @@ const RULING_OUT_PATTERNS: RegExp[] = [
   /不是(?:单纯|简单|仅|只是)?[^。；！？\n]{2,48}而是[^。；！？\n]{2,48}/g,
   /(?:避免|切忌|不能)以[^。；！？\n]{2,36}(?:概括|替代|等同于)[^。；！？\n]{2,36}/g,
   /(?:不等于|不同于|区别于|而非(?:仅|单纯)?)[^。；！？，\n]{2,30}/g,
+  // 风格规则要求去掉“不是……而是……”后，直接排他命题仍须视为排他张力守恒
+  /(?:只是表象|并非充分(?:解释|说明|条件)|不足以(?:解释|说明)|才是(?:原因|关键|实质))/g,
 ];
 
 const BOUNDARY_PATTERNS: RegExp[] = [
   /(?:尚不足以|不能据此|并不意味着|不代表|不能替代|不足以证明|不能直接推出)[^。；！？\n]{2,48}/g,
   /(?:在何种条件下|唯有在|只有在|取决于|受制于|有赖于|系于)[^。；！？\n]{2,48}/g,
   /以[^。；！？\n]{2,36}为(?:前提|条件)/g,
+  /由[^。；！？\n]{2,36}决定/g,
 ];
 
 const DESIGNATOR_RE =
@@ -1117,7 +1120,7 @@ export function compileKeywordsToRegexDetector(
 ): DetectorSpec | null {
   const list = Array.isArray(rawInput)
     ? rawInput
-    : rawInput.split(/[、，,；;\n]+/);
+    : rawInput.split(/[、，,；;\n|]+/);
   const cleanedItems = list
     .map((s) => s.trim())
     .filter((s) => s.length > 0)
