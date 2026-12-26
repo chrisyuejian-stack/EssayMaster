@@ -905,7 +905,9 @@ export function extractAnchorTermsFromTexts(sources: (string | null | undefined)
     if (!raw) continue;
     for (const qm of raw.matchAll(/[“「]([^”」\n]{2,14})[”」]/g)) {
       const term = qm[1]!.trim();
-      if (!/[，。；：？！]/.test(term) && !CONCEPT_STOPWORDS.has(term)) candidates.add(term);
+      if (!/[，。；：？！]/.test(term) && !CONCEPT_STOPWORDS.has(term) && !QUOTED_METAPHOR_RE.test(term) && !/底盘|基本盘|破网|建网/.test(term)) {
+        candidates.add(term);
+      }
     }
     const cleaned = raw
       .replace(/^[A-Za-z0-9一二三四五六七八九十]+[：:.、\s]+/gm, ' ')
@@ -918,7 +920,7 @@ export function extractAnchorTermsFromTexts(sources: (string | null | undefined)
         .replace(/^(?:的|了|着|与|和|及|在|对|从|向|把|将|被|揭示|强调|关注|聚焦|围绕|涉及)+/, '')
         .replace(/(?:的(?:变化|变迁|演进|调整|差异|联系|关系|逻辑|过程|问题|影响|作用)|等|了|着|的)+$/, '')
         .trim();
-      if (/^[\u4e00-\u9fff]{4,10}$/.test(t) && !CONCEPT_STOPWORDS.has(t)) {
+      if (/^[\u4e00-\u9fff]{4,10}$/.test(t) && !CONCEPT_STOPWORDS.has(t) && !QUOTED_METAPHOR_RE.test(t) && !/底盘|基本盘/.test(t)) {
         candidates.add(t);
       }
     }
@@ -965,7 +967,9 @@ export function extractSubstantiveMarkers(md: string, projectConceptPool: string
   const quotedSet = new Set<string>();
   for (const qm of plain.matchAll(/“([^”\n]{2,14})”/g)) {
     const q = qm[1]!.trim();
-    if (!/[，。；：？！]/.test(q) && !CONCEPT_STOPWORDS.has(q)) quotedSet.add(q);
+    if (!/[，。；：？！]/.test(q) && !CONCEPT_STOPWORDS.has(q) && !QUOTED_METAPHOR_RE.test(q) && !/底盘|基本盘|破网|建网/.test(q)) {
+      quotedSet.add(q);
+    }
   }
 
   const matched: string[] = [];
