@@ -3,6 +3,7 @@ import { guessSectionType } from '../domain/style-detectors';
 import { clip, parseJson } from '../lib/util';
 import type { SectionType } from '../shared/constants';
 import { SECTION_LABELS } from '../shared/constants';
+import { findJournalByName, isWepJournal } from './journals';
 
 export interface SectionOutlineSample {
   source_tag: '本刊实测' | '库内C刊参照';
@@ -160,15 +161,30 @@ export async function buildSectionArchitectureBlueprint(
     language?: 'zh' | 'en';
   },
 ): Promise<SectionArchitectureBlueprint> {
-  const lang = opts.language ?? 'zh';
   const secLabel = SECTION_LABELS[opts.section_type] ?? opts.section_type;
+  let journalId = opts.journal_id ?? null;
   let journalName = opts.journal_name ?? null;
-  if (!journalName && opts.journal_id) {
-    const j = await db.prepare('SELECT name_zh FROM journals WHERE id = ?').bind(opts.journal_id).first<{ name_zh: string }>();
-    journalName = j?.name_zh ?? null;
+  let journalLang: 'zh' | 'en' | null = null;
+  if (journalId) {
+    const j = await db
+      .prepare('SELECT id, name_zh, name_en, language FROM journals WHERE id = ?')
+      .bind(journalId)
+      .first<{ id: string; name_zh: string; name_en: string | null; language: 'zh' | 'en' }>();
+    if (j) {
+      journalName = j.name_zh;
+      journalLang = j.language;
+    }
+  } else if (journalName?.trim()) {
+    const j = await findJournalByName(db, journalName.trim());
+    if (j) {
+      journalId = j.id;
+      journalName = j.name_zh;
+      journalLang = j.language;
+    }
   }
+  const lang = opts.language ?? journalLang ?? 'zh';
 
-  const targetIsWep = Boolean(opts.journal_id === 'jn_zh_001' || journalName === '世界经济与政治');
+  const targetIsWep = isWepJournal({ id: journalId, name_zh: journalName });
 
   // 1. 拉取已精读论文的 section_outline（优先目标期刊 → 主流非《世界经济与政治》C刊重要文章 → 次要考虑《世界经济与政治》）
   const { results: outlineRows } = await db
@@ -192,7 +208,7 @@ export async function buildSectionArchitectureBlueprint(
                 p.pub_year DESC
        LIMIT 45`,
     )
-    .bind(lang, opts.journal_id ?? '', targetIsWep ? 1 : 0)
+    .bind(lang, journalId ?? '', targetIsWep ? 1 : 0)
     .all<{
       id: string;
       title: string;
@@ -211,7 +227,7 @@ export async function buildSectionArchitectureBlueprint(
   for (const row of outlineRows) {
     const outline = parseJson<RawOutlineEntry[]>(row.section_outline, []).filter((s) => s && typeof s.heading === 'string');
     if (outline.length < 2) continue;
-    const isTarget = Boolean(opts.journal_id && row.journal_id === opts.journal_id);
+    const isTarget = Boolean(journalId && row.journal_id === journalId);
     if (isTarget) targetPaperHits++;
     else refPaperHits++;
 
@@ -247,10 +263,10 @@ export async function buildSectionArchitectureBlueprint(
   let enumP50 = 1.6;
   let rhythmBasis = `库内中文核心期刊「${secLabel}」通用基线`;
 
-  if (opts.journal_id) {
+  if (journalId) {
     const jb = await db
       .prepare('SELECT metrics_json FROM journal_style_metrics WHERE journal_id = ? AND section_type = ?')
-      .bind(opts.journal_id, opts.section_type)
+      .bind(journalId, opts.section_type)
       .first<{ metrics_json: string }>();
     const parsed = jb ? parseJson<StyleBaseline | null>(jb.metrics_json, null) : null;
     if (parsed && parsed.samples >= 1) {
@@ -258,7 +274,7 @@ export async function buildSectionArchitectureBlueprint(
       avgSentP90 = Math.round(parsed.avg_sentence_len?.p90 || avgSentP90);
       avgParaP50 = Math.max(160, Math.round(avgSentP50 * 5.5));
       enumP50 = Math.round((parsed.densities?.dense_enumeration?.p50 ?? enumP50) * 100) / 100;
-      rhythmBasis = `《${journalName ?? opts.journal_id}》「${secLabel}」实测基线（${parsed.samples} 篇）`;
+      rhythmBasis = `《${journalName ?? journalId}》「${secLabel}」实测基线（${parsed.samples} 篇）`;
     }
   }
   if (rhythmBasis.includes('通用基线')) {
@@ -275,7 +291,7 @@ export async function buildSectionArchitectureBlueprint(
       .all<{ metrics_json: string; journal_id: string; name_zh: string | null; tier: string | null }>();
     const filteredRows = targetIsWep
       ? allMetrics
-      : allMetrics.filter((r) => r.journal_id !== 'jn_zh_001' && r.name_zh !== '世界经济与政治');
+      : allMetrics.filter((r) => !isWepJournal({ id: r.journal_id, name_zh: r.name_zh }));
     const useRows = filteredRows.length > 0 ? filteredRows : allMetrics;
     const parsedList = useRows
       .map((r) => parseJson<StyleBaseline | null>(r.metrics_json, null))
@@ -300,7 +316,7 @@ export async function buildSectionArchitectureBlueprint(
        FROM style_cards sc
        JOIN papers p ON p.id = sc.paper_id
        LEFT JOIN taxonomy_terms t ON t.id = sc.move_term_id
-       LEFT JOIN journals j ON j.id = sc.journal_id
+       LEFT JOIN journals j ON j.id = coalesce(sc.journal_id, p.journal_id)
        WHERE sc.language = ? AND sc.section_type = ? AND sc.review_status != 'rejected'
          AND NOT EXISTS (
            SELECT 1 FROM style_rule_card_links l
@@ -308,8 +324,8 @@ export async function buildSectionArchitectureBlueprint(
            WHERE l.card_id = sc.id AND l.relation = 'tension' AND r.status IN ('active', 'narrowed')
          )
        ORDER BY CASE
-                  WHEN sc.journal_id = ? THEN 0
-                  WHEN (? = 0 AND (sc.journal_id = 'jn_zh_001' OR j.name_zh = '世界经济与政治')) THEN 3
+                  WHEN coalesce(sc.journal_id, p.journal_id) = ? THEN 0
+                  WHEN (? = 0 AND (coalesce(sc.journal_id, p.journal_id) = 'jn_zh_001' OR j.name_zh = '世界经济与政治')) THEN 3
                   WHEN j.tier IN ('CSSCI', 'SSCI') THEN 1
                   WHEN j.tier = 'CSSCI_EXT' THEN 2
                   ELSE 4
@@ -319,7 +335,7 @@ export async function buildSectionArchitectureBlueprint(
                 sc.updated_at DESC
        LIMIT 16`,
     )
-    .bind(lang, opts.section_type, opts.journal_id ?? '', targetIsWep ? 1 : 0)
+    .bind(lang, opts.section_type, journalId ?? '', targetIsWep ? 1 : 0)
     .all<{ abstract_skeleton: string; move_name: string | null; journal_name: string | null }>();
 
   const seenOpeners = new Set<string>();

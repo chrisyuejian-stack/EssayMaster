@@ -252,7 +252,7 @@ const GENERIC_CASE_WORDS = new Set([
 ]);
 
 const COMMON_PROPER_NOUN_RE =
-  /(?:美国|中国|俄罗斯|苏联|日本|德国|英国|法国|印度|朝鲜|韩国|越南|菲律宾|印度尼西亚|印尼|马来西亚|新加坡|泰国|缅甸|澳大利亚|加拿大|巴西|伊朗|以色列|沙特|土耳其|乌克兰|欧盟|东盟|北约|联合国|世贸组织|世界银行|国际货币基金组织|亚投行|一带一路|门罗主义|冷战|二战|一战|特朗普|拜登|奥巴马|普京)(?![^\[]*\])/g;
+  /(?:美国|中国|俄罗斯|苏联|日本|德国|英国|法国|印度|朝鲜|韩国|越南|菲律宾|印度尼西亚|印尼|马来西亚|新加坡|泰国|缅甸|澳大利亚|加拿大|巴西|伊朗|以色列|沙特|土耳其|乌克兰|欧盟|东盟|北约|联合国|世贸组织|世界银行|国际货币基金组织|亚投行|一带一路|门罗主义|冷战|二战|(?<![这统同])一战(?![略场线役])|特朗普|拜登|奥巴马|普京)(?![^\[]*\])/g;
 
 /** 英文句法骨架里常见的句首/功能词，避免把普通大写词一律当成人名。 */
 const ENGLISH_SKELETON_STOPWORDS = new Set(
@@ -617,6 +617,18 @@ const GENERIC_ATTRIBUTION_SUBJECTS = new Set([
   '西方学者',
   '国内学者',
   '国外学者',
+  '前者',
+  '后者',
+  '随后',
+  '其后',
+  '此前',
+  '此后',
+  '以上',
+  '以下',
+  '上文',
+  '下文',
+  '前文',
+  '后文',
 ]);
 
 const GENERIC_SUBJECT_TAIL_RE =
@@ -653,7 +665,9 @@ function isGenericAcademicSubject(han: string): boolean {
     GENERIC_ATTRIBUTION_SUBJECTS.has(han) ||
     GENERIC_SUBJECT_TAIL_RE.test(han) ||
     GENERIC_SUBJECT_PREFIX_RE.test(han) ||
-    GENERIC_SUBJECT_MODIFIER_RE.test(han)
+    GENERIC_SUBJECT_MODIFIER_RE.test(han) ||
+    /^(?:前者|后者|随后|其后|此前|此后|以上|以下|上文|下文|前文|后文)/u.test(han) ||
+    /[虽但却也又还已正将则就]$/u.test(han)
   );
 }
 

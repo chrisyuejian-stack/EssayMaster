@@ -95,23 +95,45 @@ export interface RelayDiagnosisReport {
 const HEADING_LINE_RE =
   /^(?:#{1,3}\s+(.+)|([一二三四五六七八九十]+、\s*.+)|((?:引言|导论|问题的提出|文献综述|理论框架|分析框架|研究设计|结语|结论|余论)(?:[：:\s].*)?))$/;
 
+const MAX_RELAY_SECTIONS = 36;
+const MAX_RELAY_PAIRWISE_PARAS = 150;
+const TERMINAL_PUNCT_RE = /[。！？!?．.；;）)\]］】”"」』’']$/;
+
 const PIVOT_OPENER_RE =
   /^(?:然而|但|不过|与此同时|在此基础上|与上述|相较而言|进一步看|从|就|在|围绕|针对|伴随|随着|尽管|虽然|固然|受制于|依托|除|这一|上述|由此|因此|可见)/;
 
 const MECHANICAL_ENUM_OPENER_RE = /^(?:第一[，,、]|第二[，,、]|第三[，,、]|第四[，,、]|首先[，,、]|其次[，,、]|再次[，,、]|最后[，,、]|其一[，,、]|其二[，,、]|一是|二是|三是)/;
 
+function isRelayHeadingLine(trimmed: string): boolean {
+  if (!trimmed || trimmed.length > 64) return false;
+  if (/^>/.test(trimmed) || /^[-*+]\s+/.test(trimmed) || /^\|/.test(trimmed)) return false;
+  if (/[。！？!?；;]$/.test(trimmed)) return false;
+  return HEADING_LINE_RE.test(trimmed);
+}
+
 function parseRawMarkdownIntoSections(rawMd: string): RelaySectionInput[] {
   const lines = rawMd.replace(/\r\n/g, '\n').split('\n');
   const buckets: { heading: string; lines: string[] }[] = [];
   let current: { heading: string; lines: string[] } | null = null;
+  let inFence = false;
 
   for (const line of lines) {
     const trimmed = line.trim();
-    const m = HEADING_LINE_RE.exec(trimmed);
-    if (m && trimmed.length <= 64) {
+    if (/^```/.test(trimmed)) {
+      inFence = !inFence;
+      if (!current) current = { heading: '引言', lines: [] };
+      current.lines.push(line);
+      continue;
+    }
+    const m = !inFence ? HEADING_LINE_RE.exec(trimmed) : null;
+    if (m && isRelayHeadingLine(trimmed)) {
       const heading = (m[1] ?? m[2] ?? m[3] ?? trimmed).replace(/^#+\s*/, '').trim();
       if (current && current.lines.join('\n').trim().length > 0) {
         buckets.push(current);
+      } else if (current && current.heading && current.heading !== '引言') {
+        // 误切出的空标题行回灌为正文，避免短句“一、……”被吞掉
+        if (!buckets.length) buckets.push({ heading: '引言', lines: [current.heading] });
+        else buckets[buckets.length - 1]!.lines.push(current.heading);
       }
       current = { heading, lines: [] };
       continue;
@@ -124,10 +146,24 @@ function parseRawMarkdownIntoSections(rawMd: string): RelaySectionInput[] {
   }
   if (current && current.lines.join('\n').trim().length > 0) {
     buckets.push(current);
+  } else if (current && current.heading && current.lines.join('\n').trim().length === 0 && current.heading !== '引言') {
+    if (!buckets.length) buckets.push({ heading: '引言', lines: [current.heading] });
+    else buckets[buckets.length - 1]!.lines.push(current.heading);
   }
 
   if (buckets.length === 0 && rawMd.trim()) {
     buckets.push({ heading: '正文', lines: [rawMd.trim()] });
+  }
+
+  if (buckets.length > MAX_RELAY_SECTIONS) {
+    const kept = buckets.slice(0, MAX_RELAY_SECTIONS - 1);
+    const overflow = buckets.slice(MAX_RELAY_SECTIONS - 1);
+    kept.push({
+      heading: overflow[0]?.heading ?? '其余章节',
+      lines: overflow.flatMap((b) => [b.heading, ...b.lines]),
+    });
+    buckets.length = 0;
+    buckets.push(...kept);
   }
 
   return buckets.map((b, idx) => {
@@ -196,6 +232,7 @@ export async function diagnoseRelayManuscript(
 ): Promise<RelayDiagnosisReport> {
   let journalId = input.journal_id ?? null;
   let journalName: string | null = null;
+  let journalLang: 'zh' | 'en' = 'zh';
   const projectId = input.project_id?.trim() || null;
 
   if (projectId) {
@@ -208,15 +245,20 @@ export async function diagnoseRelayManuscript(
     if (!j) throw new DomainValidationError('journal_not_found', `未找到期刊“${input.journal}”。`);
     journalId = j.id;
     journalName = j.name_zh;
+    journalLang = j.language;
   }
   if (journalId && !journalName) {
-    const j = await db.prepare('SELECT name_zh FROM journals WHERE id = ?').bind(journalId).first<{ name_zh: string }>();
+    const j = await db
+      .prepare('SELECT name_zh, language FROM journals WHERE id = ?')
+      .bind(journalId)
+      .first<{ name_zh: string; language: 'zh' | 'en' }>();
     journalName = j?.name_zh ?? null;
+    if (j?.language) journalLang = j.language;
   }
 
   let sections: RelaySectionInput[] = [];
   if (input.raw_markdown?.trim()) {
-    sections = parseRawMarkdownIntoSections(input.raw_markdown.trim());
+    sections = parseRawMarkdownIntoSections(input.raw_markdown.trim().slice(0, 200_000));
   } else if (projectId) {
     const outlineRow = await db
       .prepare(
@@ -269,6 +311,17 @@ export async function diagnoseRelayManuscript(
     }
     loaded.sort((a, b) => a.order - b.order || a.section_key.localeCompare(b.section_key));
     sections = loaded.map(({ order: _o, ...rest }) => rest);
+    if (sections.length > MAX_RELAY_SECTIONS) {
+      const overflow = sections.slice(MAX_RELAY_SECTIONS - 1);
+      sections = [
+        ...sections.slice(0, MAX_RELAY_SECTIONS - 1),
+        {
+          ...overflow[0]!,
+          heading: overflow[0]!.heading,
+          content_md: overflow.map((s) => `${s.heading}\n${s.content_md}`).join('\n\n'),
+        },
+      ];
+    }
   }
 
   if (sections.length === 0) {
@@ -308,13 +361,13 @@ export async function diagnoseRelayManuscript(
     const [styleEval, arch] = await Promise.all([
       evaluateDraftStyle(db, {
         md: sec.content_md,
-        ctx: { journal_id: journalId, section_type: sec.section_type, language: 'zh', project_id: projectId },
+        ctx: { journal_id: journalId, section_type: sec.section_type, language: journalLang, project_id: projectId },
       }),
       buildSectionArchitectureBlueprint(db, {
         journal_id: journalId,
         journal_name: journalName,
         section_type: sec.section_type,
-        language: 'zh',
+        language: journalLang,
       }),
     ]);
 
@@ -414,7 +467,7 @@ export async function diagnoseRelayManuscript(
     const rawTrimmed = sec.content_md.trim();
     const isLastSection = sIdx === sections.length - 1;
     const hasTodoMarker = /(?:TODO|待补|待续|未完|【待|……$|\.\.\.$)/i.test(rawTrimmed);
-    const missingTerminalPunct = rawTrimmed.length > 0 && !/[。！？）”」\]\d]$/.test(rawTrimmed);
+    const missingTerminalPunct = rawTrimmed.length > 0 && !TERMINAL_PUNCT_RE.test(rawTrimmed) && !/\d$/.test(rawTrimmed);
     if (hasTodoMarker || missingTerminalPunct || (isLastSection && words < 450)) {
       coherenceGaps.push({
         kind: 'unfinished_tail',
@@ -432,12 +485,16 @@ export async function diagnoseRelayManuscript(
     }
   }
 
-  // 跨节与非相邻段落重复论述扫描
+  // 跨节与非相邻段落重复论述扫描：超长稿件只保留最长段落，避免 O(N^2) 拖垮 Worker CPU
+  const parasForPairwise =
+    allParas.length <= MAX_RELAY_PAIRWISE_PARAS
+      ? allParas
+      : [...allParas].sort((a, b) => countChars(b.text) - countChars(a.text)).slice(0, MAX_RELAY_PAIRWISE_PARAS);
   const redundancies: RelayRedundancyHit[] = [];
-  for (let i = 0; i < allParas.length; i++) {
-    for (let j = i + 1; j < allParas.length; j++) {
-      const A = allParas[i]!;
-      const B = allParas[j]!;
+  for (let i = 0; i < parasForPairwise.length; i++) {
+    for (let j = i + 1; j < parasForPairwise.length; j++) {
+      const A = parasForPairwise[i]!;
+      const B = parasForPairwise[j]!;
       if (A.section_key === B.section_key && Math.abs(A.para_idx - B.para_idx) < 2) continue;
 
       const triSim = jaccard(A.trigrams, B.trigrams);

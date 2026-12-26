@@ -35,7 +35,7 @@ import {
 } from '../domain/style-detectors';
 import { detectSkeletonFactLeaks } from '../domain/excerpt';
 import { activityStmt } from './activity';
-import { findJournalByName } from './journals';
+import { findJournalByName, isWepJournal } from './journals';
 import { buildSectionArchitectureBlueprint } from './section-architecture';
 import { DomainValidationError } from './theory';
 
@@ -299,15 +299,26 @@ export async function resolveApplicableRules(db: D1Database, ctx: StyleContext):
     if (r.suppression_level >= 1) sev = 'warn';
     out.push({ rule: r, priority: rulePriority(r), effective_severity: sev, exempt_here: exempt, candidate_local: candidate });
   }
-  // 作用域更具体者优先；同级再看抑制等级、候选试行殿后、再按新近
-  out.sort(
-    (a, b) =>
-      b.priority - a.priority ||
-      b.rule.suppression_level - a.rule.suppression_level ||
-      Number(a.candidate_local) - Number(b.candidate_local) ||
-      (b.rule.updated_at > a.rule.updated_at ? 1 : -1),
-  );
+  // Jasmine 已固化 user_* 规则优先于期刊档案/内置检测，避免 40 条上限把她的习惯挤掉；
+  // 同组内再按抑制等级、作用域权重与新近排序。候选试行殿后。
+  out.sort((a, b) => compareApplicableRules(a, b));
   return out;
+}
+
+function originPackRank(origin: StyleRuleOrigin, candidateLocal: boolean): number {
+  if (candidateLocal) return 0;
+  if (origin.startsWith('user_')) return 3;
+  if (origin === 'journal_profile' || origin === 'corpus_mined') return 2;
+  return 1;
+}
+
+function compareApplicableRules(a: ApplicableRule, b: ApplicableRule): number {
+  return (
+    originPackRank(b.rule.origin, b.candidate_local) - originPackRank(a.rule.origin, a.candidate_local) ||
+    b.rule.suppression_level - a.rule.suppression_level ||
+    b.priority - a.priority ||
+    (b.rule.updated_at > a.rule.updated_at ? 1 : -1)
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -1950,7 +1961,17 @@ export async function styleMemoryDigest(db: D1Database, opts: { project_id?: str
   const { results } = await db.prepare(`${RULE_SELECT} WHERE r.status IN ('active', 'narrowed', 'candidate')`).all<RawRule>();
   const rules = results.map(hydrateRule);
   const userRules = rules.filter((r) => r.origin !== 'system_builtin');
-  const active = userRules.filter((r) => r.status !== 'candidate').sort((a, b) => rulePriority(b) - rulePriority(a));
+  const active = userRules
+    .filter((r) => r.status !== 'candidate')
+    .sort((a, b) => {
+      const userRank = (r: StyleRuleRow) => (r.origin.startsWith('user_') ? 1 : 0);
+      return (
+        userRank(b) - userRank(a) ||
+        b.suppression_level - a.suppression_level ||
+        rulePriority(b) - rulePriority(a) ||
+        (b.updated_at > a.updated_at ? 1 : -1)
+      );
+    });
   const weekAgo = new Date(Date.now() - 7 * 86400_000).toISOString();
   const recent = userRules.filter((r) => r.updated_at >= weekAgo);
   const candidates = userRules.filter((r) => r.status === 'candidate');
@@ -2468,6 +2489,105 @@ export async function checkFirstDraftFrameworkLanding(
 // 库内改写建议（suggest_rewrites）
 // ---------------------------------------------------------------------------
 
+interface SuggestRewriteCardRow {
+  id: string;
+  paper_id: string;
+  journal_id: string | null;
+  abstract_skeleton: string;
+  original_excerpt: string;
+  connectors: string;
+  usage_notes: string | null;
+  excerpt_pdf_page: number;
+  review_status: string;
+  move_name: string | null;
+  paper_title: string;
+  pub_year: number | null;
+  paper_status: string;
+  printed_page: string | null;
+  journal: string | null;
+  journal_tier: string | null;
+  has_approved_model: number;
+}
+
+async function fetchSuggestRewriteCardPool(
+  db: D1Database,
+  opts: {
+    lang: 'zh' | 'en';
+    sectionType: SectionType | null;
+    journalId: string | null;
+    targetIsWep: boolean;
+    preferBoundaryMoves: boolean;
+  },
+): Promise<SuggestRewriteCardRow[]> {
+  const where = ["sc.review_status != 'rejected'", 'sc.language = ?'];
+  const binds: unknown[] = [opts.lang];
+  if (opts.sectionType) {
+    where.push('sc.section_type = ?');
+    binds.push(opts.sectionType);
+  }
+  const journalExpr = 'coalesce(sc.journal_id, p.journal_id)';
+  const orderSql = `
+         CASE WHEN ${journalExpr} = ? THEN 0
+              WHEN (? = 0 AND (${journalExpr} = 'jn_zh_001' OR j.name_zh = '世界经济与政治')) THEN 3
+              WHEN j.tier IN ('CSSCI', 'SSCI') THEN 1
+              WHEN j.tier = 'CSSCI_EXT' THEN 2
+              ELSE 4
+         END,
+         CASE sc.review_status WHEN 'approved' THEN 0 ELSE 1 END,
+         CASE p.status WHEN 'reviewed' THEN 0 WHEN 'style_done' THEN 1 ELSE 2 END,
+         sc.updated_at DESC`;
+
+  const run = async (extraWhere: string[], extraBinds: unknown[], limit: number) => {
+    const { results } = await db
+      .prepare(
+        `SELECT sc.id, sc.paper_id, ${journalExpr} AS journal_id, sc.abstract_skeleton, sc.original_excerpt, sc.connectors, sc.usage_notes,
+                sc.excerpt_pdf_page, sc.review_status, t.name AS move_name,
+                p.title AS paper_title, p.pub_year, p.status AS paper_status,
+                pg.printed_page, j.name_zh AS journal, j.tier AS journal_tier,
+                EXISTS (SELECT 1 FROM theory_models tm WHERE tm.paper_id = p.id AND tm.review_status = 'approved') AS has_approved_model
+         FROM style_cards sc
+         JOIN papers p ON p.id = sc.paper_id
+         LEFT JOIN journals j ON j.id = ${journalExpr}
+         LEFT JOIN taxonomy_terms t ON t.id = sc.move_term_id
+         LEFT JOIN paper_pages pg ON pg.paper_id = sc.paper_id AND pg.pdf_page = sc.excerpt_pdf_page
+         WHERE ${[...where, ...extraWhere].join(' AND ')}
+         ORDER BY ${orderSql}
+         LIMIT ?`,
+      )
+      .bind(...binds, ...extraBinds, opts.journalId ?? '', opts.targetIsWep ? 1 : 0, limit)
+      .all<SuggestRewriteCardRow>();
+    return results;
+  };
+
+  const out: SuggestRewriteCardRow[] = [];
+  const seen = new Set<string>();
+  const take = (rows: SuggestRewriteCardRow[]) => {
+    for (const row of rows) {
+      if (seen.has(row.id)) continue;
+      seen.add(row.id);
+      out.push(row);
+    }
+  };
+
+  if (opts.journalId) take(await run([`${journalExpr} = ?`], [opts.journalId], 40));
+  if (opts.preferBoundaryMoves) {
+    take(
+      await run(
+        ["(t.name LIKE '%排他%' OR t.name LIKE '%边界%' OR t.name LIKE '%限度%' OR t.name LIKE '%黑箱%' OR t.name LIKE '%商榷%' OR t.name LIKE '%局限%')"],
+        [],
+        24,
+      ),
+    );
+  }
+  if (!opts.targetIsWep) {
+    take(await run([`(${journalExpr} IS NULL OR (${journalExpr} != 'jn_zh_001' AND coalesce(j.name_zh, '') != '世界经济与政治'))`], [], 60));
+    take(await run([`(${journalExpr} = 'jn_zh_001' OR j.name_zh = '世界经济与政治')`], [], 16));
+  } else {
+    take(await run([], [], 50));
+  }
+  return out.slice(0, 120);
+}
+
 const SILENT_NON_DEGRADATION_RULES = [
   '1. 【第一主基准：重点学习库内 C 刊重要文章真实文法与句法】正面学术文风与“去模板腔且不降学理深度”的首要标准，是向 journal_paths 中目标期刊及库内主流 CSSCI 核心期刊重要文章学习句法推进骨架、分句衔接逻辑与 reference_only_excerpt 的学术书面语密度（个人随手文笔偏好让位于库内主流 C 刊论文风格）；特别注意：《世界经济与政治》风格高度理论化独特，仅在主投《世界经济与政治》时重点参考，投其他期刊时次要考虑该刊风格。',
   '2. 【对话协同指令必执行、习惯要求必固化】对话协同论文时，Jasmine 当场下达的修改指令与已固化行文要求（applicable_rules）必须严格执行，她提出的新习惯与要求必须记住、沉淀并固化；落笔兑现其要求时以库内主流 C 刊的厚重学术复句承载（历史改写范例 your_exemplars 仅作次要句式纠偏参考，不在正面文笔上覆盖 C 刊成熟学术句式）。',
@@ -2506,14 +2626,19 @@ export async function suggestRewrites(
     if (!journalId) journalId = parseJson<string[]>(p.target_journal_ids, [])[0] ?? null;
     projectAnchors = await loadProjectAcademicAnchors(db, p.id, { section_key: input.section_key ?? null, text });
   }
-  if (journalId && !targetJournalName) {
-    const jRow = await db.prepare('SELECT name_zh FROM journals WHERE id = ?').bind(journalId).first<{ name_zh: string }>();
-    targetJournalName = jRow?.name_zh ?? null;
+  let targetJournalLang: 'zh' | 'en' | null = null;
+  if (journalId) {
+    const jRow = await db
+      .prepare('SELECT name_zh, name_en, language FROM journals WHERE id = ?')
+      .bind(journalId)
+      .first<{ name_zh: string; name_en: string | null; language: 'zh' | 'en' }>();
+    targetJournalName = jRow?.name_zh ?? targetJournalName;
+    targetJournalLang = jRow?.language ?? null;
   }
-  const targetIsWep = Boolean(journalId === 'jn_zh_001' || targetJournalName === '世界经济与政治');
+  const targetIsWep = isWepJournal({ id: journalId, name_zh: targetJournalName });
 
   const resolvedSectionType: SectionType | null = input.section_type ?? projectAnchors?.section_plan?.section_type ?? null;
-  const lang = input.language ?? 'zh';
+  const lang = input.language ?? targetJournalLang ?? 'zh';
   const ctx: StyleContext = {
     journal_id: journalId,
     section_type: resolvedSectionType,
@@ -2535,72 +2660,28 @@ export async function suggestRewrites(
 
   const conceptPool = projectAnchors?.concept_pool ?? [];
   const sourcePassageLocks: SubstantiveMarkers = extractSubstantiveMarkers(text, conceptPool);
+  const hasRulingOut = sourcePassageLocks.ruling_out_clauses.length > 0;
+  const hasBoundary = sourcePassageLocks.boundary_clauses.length > 0;
 
   // 联合召回「目标期刊 + 库内主流 C 刊重要文章」真实文法路径：
-  // 1) 主投《世界经济与政治》时重点召回该刊；2) 主投其他刊或未指定时，优先目标刊与主流非《世界经济与政治》CSSCI 核心期刊重要文章（reviewed / 含认可理论模型），《世界经济与政治》降为次要参考
-  const where = ["sc.review_status != 'rejected'", 'sc.language = ?'];
-  const binds: unknown[] = [lang];
-  if (ctx.section_type) {
-    where.push('sc.section_type = ?');
-    binds.push(ctx.section_type);
-  }
-  const { results: cards } = await db
-    .prepare(
-      `SELECT sc.id, sc.paper_id, sc.journal_id, sc.abstract_skeleton, sc.original_excerpt, sc.connectors, sc.usage_notes,
-              sc.excerpt_pdf_page, sc.review_status, t.name AS move_name,
-              p.title AS paper_title, p.pub_year, p.status AS paper_status,
-              pg.printed_page, j.name_zh AS journal, j.tier AS journal_tier,
-              EXISTS (SELECT 1 FROM theory_models tm WHERE tm.paper_id = p.id AND tm.review_status = 'approved') AS has_approved_model
-       FROM style_cards sc
-       JOIN papers p ON p.id = sc.paper_id
-       LEFT JOIN journals j ON j.id = sc.journal_id
-       LEFT JOIN taxonomy_terms t ON t.id = sc.move_term_id
-       LEFT JOIN paper_pages pg ON pg.paper_id = sc.paper_id AND pg.pdf_page = sc.excerpt_pdf_page
-       WHERE ${where.join(' AND ')}
-       ORDER BY
-         CASE WHEN sc.journal_id = ? THEN 0
-              WHEN (? = 0 AND (sc.journal_id = 'jn_zh_001' OR j.name_zh = '世界经济与政治')) THEN 3
-              WHEN j.tier IN ('CSSCI', 'SSCI') THEN 1
-              WHEN j.tier = 'CSSCI_EXT' THEN 2
-              ELSE 4
-         END,
-         CASE sc.review_status WHEN 'approved' THEN 0 ELSE 1 END,
-         CASE p.status WHEN 'reviewed' THEN 0 WHEN 'style_done' THEN 1 ELSE 2 END,
-         sc.updated_at DESC
-       LIMIT 90`,
-    )
-    .bind(...binds, journalId ?? '', targetIsWep ? 1 : 0)
-    .all<{
-      id: string;
-      paper_id: string;
-      journal_id: string | null;
-      abstract_skeleton: string;
-      original_excerpt: string;
-      connectors: string;
-      usage_notes: string | null;
-      excerpt_pdf_page: number;
-      review_status: string;
-      move_name: string | null;
-      paper_title: string;
-      pub_year: number | null;
-      paper_status: string;
-      printed_page: string | null;
-      journal: string | null;
-      journal_tier: string | null;
-      has_approved_model: number;
-    }>();
+  // 分池拉取，避免单一 LIMIT 90 + 新近排序把匹配当前排他/边界修辞动作的旧卡挤出样本池。
+  const cards = await fetchSuggestRewriteCardPool(db, {
+    lang,
+    sectionType: resolvedSectionType,
+    journalId,
+    targetIsWep,
+    preferBoundaryMoves: hasRulingOut || hasBoundary,
+  });
 
   const ann = await annotateCards(db, cards.map((c) => c.id), applicable);
   const triggered = new Set(evaluation.triggered_rule_ids);
-  const hasRulingOut = sourcePassageLocks.ruling_out_clauses.length > 0;
-  const hasBoundary = sourcePassageLocks.boundary_clauses.length > 0;
 
   const scored = cards
     .filter((c) => !ann.get(c.id)?.excluded)
     .map((c) => {
       const a = ann.get(c.id)!;
       const isTarget = Boolean(journalId && c.journal_id === journalId);
-      const cardIsWep = Boolean(c.journal_id === 'jn_zh_001' || c.journal === '世界经济与政治');
+      const cardIsWep = isWepJournal({ id: c.journal_id, name_zh: c.journal });
       const conflictsWithTriggered = a.tension.some((t) => triggered.has(t.rule_id));
 
       // 主权重：目标刊 > 主流非WEP核心C刊重要文章 > 其他非WEP > WEP次要参考
