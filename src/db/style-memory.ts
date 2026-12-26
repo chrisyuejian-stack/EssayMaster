@@ -1420,17 +1420,17 @@ export interface StylePack {
 const ARBITRATION_ORDER = [
   '① 引证零幻觉与证据台账（[[E..]]、needs_user 禁引、直接引语须核验）',
   '② 反照抄文法卡原句史实（只学句法推进与复句组织，不抄具体史实）',
-  '③ 目标期刊风格档案与库内 C 刊重要文章真实文法/句法（去模板保深的第一主基准；《世界经济与政治》仅投该刊时重点参考，投其他刊时次要考虑）',
-  '④ 章节结构与自然段四步论证弧线（对齐库内 C 刊同章节复句密度与衔接节奏）',
-  '⑤ Jasmine 个人行文规则与改写正反例（次要辅助纠偏边界：规避首都借代与高频套话堆叠，不覆盖 C 刊成熟学术表达）',
-  '⑥ 模型默认写作习惯',
+  '③ 对话协同指令执行与已固化行文要求（Jasmine 当场指令与固化规则 applicable_rules 必严格执行；她提出的习惯与要求必原话留痕、沉淀并长期固化；落笔时以库内 C 刊成熟学术句法承载，绝不降维成浅白短句）',
+  '④ 目标期刊风格档案与库内 C 刊重要文章真实文法/句法（正面文风语域与去模板保深的第一主基准，个人随手文笔风格与历史范例让位于库内主流 C 刊学术句法；《世界经济与政治》仅投该刊时重点参考，投其他刊时次要考虑）',
+  '⑤ 章节结构与自然段四步论证弧线（对齐库内 C 刊同章节复句密度与衔接节奏）',
+  '⑥ 个人历史改写范例（your_exemplars，作次要句式纠偏参考）与模型默认写作习惯',
 ];
 
-/** 写前文风包：适用规则 ≤ 20、正反例 ≤ 3、期刊章节基线摘要。 */
+/** 写前文风包：适用规则 ≤ 40（确保已固化习惯零截断遗漏）、正反例 ≤ 3、期刊章节基线摘要。 */
 export async function resolveStylePack(db: D1Database, ctx: StyleContext, opts: { max_rules?: number; max_exemplars?: number } = {}): Promise<StylePack> {
   const applicable = await resolveApplicableRules(db, ctx);
   const live = applicable.filter((a) => !a.exempt_here);
-  const maxRules = opts.max_rules ?? 20;
+  const maxRules = opts.max_rules ?? 40;
   const rules = live.slice(0, maxRules).map((a) => ({
     id: a.rule.id,
     statement: a.rule.statement,
@@ -1964,14 +1964,14 @@ export async function styleMemoryDigest(db: D1Database, opts: { project_id?: str
     .all<{ rule_id: string; n: number }>();
   const brief = (r: StyleRuleRow) => ({ id: r.id, statement: r.statement, scope: scopeLabel(r), status: r.status, suppression_level: r.suppression_level });
   return {
-    active_rules: active.slice(0, 8).map(brief),
+    active_rules: active.slice(0, 40).map(brief),
     active_total: active.length,
-    recent_changes: recent.slice(0, 8).map(brief),
+    recent_changes: recent.slice(0, 20).map(brief),
     pending_candidates: candidates.map((r) => ({ ...brief(r), project_id: r.project_id, in_this_project: Boolean(opts.project_id && r.project_id === opts.project_id) })),
     suppressed: userRules.filter((r) => r.suppression_level >= 2).map(brief),
     conflicts_awaiting_adjudication: pendingConflicts.map((p) => ({ rule_id: p.rule_id, unadjudicated_cards: p.n })),
     instruction:
-      '写作与润色前按以上规则自检；候选规则须在合适时机请 Jasmine 确认作用域；若有待裁决的库内冲突，择机用 get_style_conflict_cases 取样本交她判断。',
+      '协同铁律：1) 个人随手文笔偏好让位于库内主流 C 刊重要文章学术风格；2) 但在对话协同论文时，Jasmine 当场下达的指令必须严格执行，她在对话中提到的所有习惯、禁忌与要求必须 100% 记住（add_note 原话留痕）、结构化沉淀（propose_style_rule）并长期固化遵守（候选规则请她确认作用域后 activate；与库内写法冲突时用 get_style_conflict_cases 摆出上下文交她拍板裁决后固化）；落笔兑现其要求时以库内主流 C 刊厚重学术句法承载。',
   };
 }
 
@@ -2469,8 +2469,8 @@ export async function checkFirstDraftFrameworkLanding(
 // ---------------------------------------------------------------------------
 
 const SILENT_NON_DEGRADATION_RULES = [
-  '1. 【第一主基准：重点学习库内 C 刊重要文章真实文法与句法】去模板腔且不降学理深度的首要标准，是向 journal_paths 中目标期刊及库内主流 CSSCI 核心期刊重要文章学习句法推进骨架、分句衔接逻辑与 reference_only_excerpt 的学术书面语密度；特别注意：《世界经济与政治》风格高度理论化独特，仅在主投《世界经济与政治》时重点参考，投其他期刊时次要考虑该刊风格。',
-  '2. 【个人偏好次要护栏】Jasmine 的个人行文规则（applicable_rules）与历史改写范例（your_exemplars）作为次要辅助纠偏边界（主要用于规避首都借代与高频模板堆叠），次要考虑，不得喧宾夺主覆盖库内 C 刊重要文章的成熟学术句式。',
+  '1. 【第一主基准：重点学习库内 C 刊重要文章真实文法与句法】正面学术文风与“去模板腔且不降学理深度”的首要标准，是向 journal_paths 中目标期刊及库内主流 CSSCI 核心期刊重要文章学习句法推进骨架、分句衔接逻辑与 reference_only_excerpt 的学术书面语密度（个人随手文笔偏好让位于库内主流 C 刊论文风格）；特别注意：《世界经济与政治》风格高度理论化独特，仅在主投《世界经济与政治》时重点参考，投其他期刊时次要考虑该刊风格。',
+  '2. 【对话协同指令必执行、习惯要求必固化】对话协同论文时，Jasmine 当场下达的修改指令与已固化行文要求（applicable_rules）必须严格执行，她提出的新习惯与要求必须记住、沉淀并固化；落笔兑现其要求时以库内主流 C 刊的厚重学术复句承载（历史改写范例 your_exemplars 仅作次要句式纠偏参考，不在正面文笔上覆盖 C 刊成熟学术句式）。',
   '3. 【不压扁中介机制与排他/边界命题】完整保留 X → M → Y 的中间传导环节、竞争性解释排除句（如“不能仅由……解释”“并非充分解释”）与条件/证据效力限定句（如“尚不足以证明……”“受制于/有赖于……”），严禁缩句为“X 对 Y 有影响”的浅白判断。',
   '4. 【不泛化专业颗粒度、不切碎厚重学术复句】保留库内理论概念与法案/文号的精确限定，遵循 paragraph_arc 段落四步弧线与句长基线，保持“带让步/条件/范围限定从句 + 专业概念主干 + 强因果谓语”的 C 刊复句质感，切忌切成口水短句。',
   '5. 【静默强制执行】以上核对在内部完成后直接向 Jasmine 输出干净改写正文，严禁在对话中附“已保留概念清单”或自检汇报刷屏。',
@@ -2619,8 +2619,8 @@ export async function suggestRewrites(
       if (hasBoundary && /局限|边界|折现|条件/.test(mv)) corpusScore += 2;
       if (/因果|过程追踪|操作化/.test(mv)) corpusScore += 1.5;
 
-      // 次要权重：Jasmine 的个人卡片偏好分只作同级微调（×0.4），冲突提示减分但低于C刊层级差
-      const secondaryPersonalAdjust = a.preference_score * 0.4 - (conflictsWithTriggered ? 2.5 : 0);
+      // 优先选择既具备 C 刊厚重句法、又遵守 Jasmine 已固化规则（无冲突）的示范卡；个人卡片偏好分仅作同级次要微调（×0.4）
+      const secondaryPersonalAdjust = a.preference_score * 0.4 - (conflictsWithTriggered ? 6 : 0);
       return { c, a, cardIsWep, isTarget, score: corpusScore + secondaryPersonalAdjust };
     })
     .sort((x, y) => y.score - x.score);
@@ -2694,7 +2694,7 @@ export async function suggestRewrites(
     };
   }
 
-  const pack = await resolveStylePack(db, ctx, { max_rules: 20, max_exemplars: 2 });
+  const pack = await resolveStylePack(db, ctx, { max_rules: 40, max_exemplars: 2 });
   return {
     diagnosis: {
       warnings: evaluation.warnings,
@@ -2704,9 +2704,12 @@ export async function suggestRewrites(
     },
     style_priority_policy: {
       primary_benchmark: targetIsWep
-        ? '主投《世界经济与政治》：重点学习《世界经济与政治》及库内 C 刊重要文章的高学理密度文法与因果复句句法。'
-        : `主投${targetJournalName ? `《${targetJournalName}》` : '通用中文核心期刊'}：重点学习目标刊与库内主流 C 刊重要文章的真实文法与复句句法；《世界经济与政治》风格独特，非投该刊时仅作次要考虑。`,
-      secondary_guardrails: 'Jasmine 的个人行文规则（applicable_rules）与历史改写范例（your_exemplars）作次要考虑，仅作为规避首都借代与高频套话堆叠的辅助边界，不覆盖 C 刊成熟学术表达。',
+        ? '主投《世界经济与政治》：重点学习《世界经济与政治》及库内 C 刊重要文章的高学理密度文法与因果复句句法（个人随手文笔偏好让位于库内论文风格）。'
+        : `主投${targetJournalName ? `《${targetJournalName}》` : '通用中文核心期刊'}：重点学习目标刊与库内主流 C 刊重要文章的真实文法与复句句法（个人随手文笔偏好让位于库内论文风格）；《世界经济与政治》风格独特，非投该刊时仅作次要考虑。`,
+      dialogue_and_memory_mandate:
+        '对话协同论文时，Jasmine 当场下达的修改指令必须严格执行；她提出的习惯、禁忌与要求必须记住（add_note 原话留痕）、结构化沉淀（propose_style_rule）并长期固化遵守（applicable_rules），以库内主流 C 刊厚重学术句法承载兑现。',
+      secondary_guardrails:
+        '个人随手文笔风格与历史改写范例（your_exemplars）在正面句法语域上次要考虑，让位于库内主流 C 刊重要文章的成熟学术句式，但已固化的行文规则与当场指令必须严格落实。',
     },
     academic_anchors: {
       source_passage_locks: sourcePassageLocks,
@@ -2727,7 +2730,7 @@ export async function suggestRewrites(
     your_exemplars: pack.exemplars,
     applicable_rules: pack.rules,
     instruction:
-      '静默执行「C 刊文法主基准 + 先锁核、后换骨」：1) 重点学习 journal_paths 中目标刊及库内主流 C 刊重要文章的句法骨架与 reference_only_excerpt 学术书面语复句结构（非投《世界经济与政治》时次要考虑该刊独特抽象风格）；2) 内部对照 academic_anchors 完整保留核心概念、技术法律限定、中介传导链与排他/边界命题，严禁切成口水短句；3) applicable_rules 与 your_exemplars 仅作次要纠偏护栏；4) 直接输出干净改写正文，严禁向 Jasmine 贴自检核对清单。',
+      '静默执行「指令与固化规则必执行 + C 刊文法主基准 + 先锁核、后换骨」：1) 严格落实 Jasmine 的当场指令与 applicable_rules 已固化要求（若她在对话中提出新习惯与要求，务必先留痕沉淀固化）；2) 在正面文风与去模板改写句法上，重点学习 journal_paths 中目标刊及库内主流 C 刊重要文章的句法骨架与 reference_only_excerpt 学术书面语复句结构（个人随手文笔与 your_exemplars 次要考虑；非投《世界经济与政治》时次要考虑该刊独特抽象风格）；3) 内部对照 academic_anchors 完整保留核心概念、技术法律限定、中介传导链与排他/边界命题，严禁切成口水短句；4) 直接输出干净改写正文，严禁向 Jasmine 贴自检核对清单。',
   };
 }
 

@@ -14,8 +14,10 @@ import { getSectionBrief } from '../../src/db/section-brief';
 import { saveStyleCardsBatch } from '../../src/db/style';
 import {
   computeJournalStyleMetrics,
+  proposeStyleRule,
   recordCardSignals,
   resolveStylePack,
+  styleMemoryDigest,
   suggestRewrites,
 } from '../../src/db/style-memory';
 import { fetchStyleCardsForWriting } from '../../src/db/writing';
@@ -466,7 +468,8 @@ describe('P5.3–P5.4 章节段落论证弧线、跨刊语域隔离与 C 刊主�
     const wepPathInNonWep = nonWepRw.journal_paths.find((p) => p.card_id === wepCardId);
     expect(wepPathInNonWep?.match_role).toBe('《世界经济与政治》次要参考');
     expect(nonWepRw.style_priority_policy.primary_benchmark).toContain('《世界经济与政治》风格独特');
-    expect(nonWepRw.style_priority_policy.secondary_guardrails).toContain('次要考虑');
+    expect(nonWepRw.style_priority_policy.dialogue_and_memory_mandate).toContain('当场下达的修改指令必须严格执行');
+    expect(nonWepRw.style_priority_policy.secondary_guardrails).toContain('已固化的行文规则与当场指令必须严格落实');
 
     // 主投《世界经济与政治》时，suggestRewrites 首条即为《世界经济与政治》目标期刊示范
     const wepRw = await suggestRewrites(db, {
@@ -477,10 +480,27 @@ describe('P5.3–P5.4 章节段落论证弧线、跨刊语域隔离与 C 刊主�
     expect(wepRw.journal_paths[0]?.card_id).toBe(wepCardId);
     expect(wepRw.journal_paths[0]?.match_role).toBe('目标期刊示范');
 
-    // 6) resolveStylePack 仲裁顺位：目标期刊与库内 C 刊重要文章文法（③）高于 Jasmine 个人行文规则与改写范例（⑤）
+    // 6) v0.9.9：对话协同固化要求零截断——当 Jasmine 累计固化 12 条个人行文要求时，styleMemoryDigest 与 resolveStylePack 完整记住全部 12 条（绝不截断为 8 条）
+    for (let idx = 1; idx <= 12; idx++) {
+      await proposeStyleRule(db, USER, {
+        scope_level: 'language',
+        language: 'zh',
+        rule_kind: 'avoid',
+        origin: 'user_correction',
+        statement: `固化习惯要求第 ${idx} 条：围绕单一核心因果判断组织复句，不作空洞宣示_${idx}`,
+        detector: null,
+        activate: true,
+      });
+    }
+    const digest = await styleMemoryDigest(db);
+    expect(digest.active_total).toBeGreaterThanOrEqual(12);
+    expect(digest.active_rules.length).toBe(digest.active_total);
+    expect(digest.instruction).toContain('Jasmine 当场下达的指令必须严格执行');
+
     const pack = await resolveStylePack(db, { journal_id: reecas.id, section_type: 'theory_framework', language: 'zh' });
-    expect(pack.arbitration_order[2]).toContain('库内 C 刊重要文章真实文法');
-    expect(pack.arbitration_order[4]).toContain('次要辅助纠偏边界');
+    expect(pack.arbitration_order[2]).toContain('对话协同指令执行与已固化行文要求');
+    expect(pack.arbitration_order[3]).toContain('个人随手文笔风格与历史范例让位于库内主流 C 刊学术句法');
+    expect(pack.rules.filter((r) => r.statement.startsWith('固化习惯要求第')).length).toBe(12);
   });
 });
 

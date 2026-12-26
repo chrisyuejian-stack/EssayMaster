@@ -435,7 +435,7 @@ export async function getSectionBrief(db: D1Database, projectId: string, rawSect
       '2. 直接引语红线：凡加双引号直接引述库内文献原话，所挂 [[E..]] 必须是 library_quote（exact_quote_verified=true）；对 library_paraphrase 只能用自己的学术语言转述，不得伪装为直接引语。',
       '3. 只学骨架不抄史实：借鉴 style_skeletons 时只学 abstract_skeleton 的分句逻辑与 connectors，严禁照搬 reference_only_excerpt 中的具体国家/事件或连续超过 10 个汉字的原句片段（保存时服务器将自动比对报警）；请在 content_json.style_card_ids_referenced 中如实填入参考的卡片 ID。',
       `4. 文法第一主基准（库内 C 刊重要文章）与《世界经济与政治》跨刊隔离：参考区间约 ${Math.round(sec.word_budget * 0.85)}–${Math.round(sec.word_budget * 1.15)} 字；正面立文与去模板保深须重点学习目标期刊档案、style_skeletons 中库内 CSSCI 核心期刊重要文章的真实句法结构与 reference_only_excerpt 学术语域密度，并遵循 section_architecture.paragraph_arc 的四步论证弧线（核心判断起笔 → 中介机制展开 → 文献/一手证据咬合 → 边界限定与尾首承接）。特别注意：《世界经济与政治》风格高度理论化独特，仅在主投《世界经济与政治》时重点参考，投其他期刊时次要考虑该刊风格。`,
-      '5. 个人行文记忆次要护栏：Jasmine 的个人行文规则（style_memory.rules）与改写范例（style_memory.exemplars）作为次要辅助纠偏边界（主要用于规避首都借代与高频套话堆叠），不覆盖目标刊及库内主流 C 刊的成熟学术句式与论证深度；确有实质理由保留受限写法时，在 content_json.style_overrides 中写明 rule_id 与理由。引证诚信永远居于最高优先级。',
+      '5. 协同指令必执行、行文习惯必固化（个人文笔让位 C 刊风格，明确要求严格落实）：对话协同写作中 Jasmine 当场下达的修改指令与已固化行文规则（style_memory.rules）必须严格执行，她在对话中提到的新习惯与要求须原话留痕并沉淀固化；同时在正面文风语域与句法组织上，个人随手文笔与历史改写范例（style_memory.exemplars）次要考虑、让位于目标刊及库内主流 C 刊重要文章的成熟学术句式（即“按她的指令和固化要求改，用 C 刊的厚重学术文法写”）；确有实质学术理由保留受限句式时，在 content_json.style_overrides 中写明 rule_id 与理由。引证诚信永远居于最高优先级。',
     ],
   };
 }

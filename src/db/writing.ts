@@ -272,7 +272,7 @@ export function isWepJournal(j: { id?: string | null; name_zh?: string | null } 
 const WRITING_CONSTRAINTS = [
   '1. 【第一主基准：库内 C 刊重要文章文法】重点学习库内 CSSCI 核心期刊重要文章的 abstract_skeleton 句法推进骨架、单主干长复句分句结构、connectors 转折搭配及 reference_only_excerpt 的学术书面语密度，填入当前议题的全新论证内容。',
   '2. 【《世界经济与政治》跨刊隔离】《世界经济与政治》文风偏高度理论化与抽象化，仅在主投该刊时重点参考；投其他期刊或通用写作时优先学习目标刊与其他主流 C 刊文法，对该刊风格仅作次要参考。',
-  '3. 【个人偏好次要护栏与零抄袭】Jasmine 的个人行文规则与改写范例作为次要辅助纠偏边界（避免首都借代与高频套话堆叠），不覆盖 C 刊成熟学术表达；严禁照搬 reference_only_excerpt 中的具体国家、事件或连续超过 8 个汉字的原句表述。',
+  '3. 【指令必执行、习惯必固化，个人文笔让位 C 刊文法】对话协同中 Jasmine 当场下达的指令与已固化行文要求必须严格执行，她提出的新习惯与要求必须原话留痕、沉淀并固化；同时个人随手文笔偏好让位于库内主流 C 刊成熟学术句法（即“按她的指令和固化要求改，用 C 刊的厚重学术复句写”），严禁照搬 reference_only_excerpt 中的具体国家、事件或连续超过 8 个汉字的原句表述。',
 ];
 
 export async function fetchStyleCardsForWriting(db: D1Database, q: FetchWritingCardsQuery) {
