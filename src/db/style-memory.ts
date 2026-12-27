@@ -14,6 +14,7 @@ import { diagnoseWeakVerbFrames } from '../domain/discourse-topology';
 import { clip, newId, nowIso, parseJson } from '../lib/util';
 import { SECTION_LABELS, SECTION_TYPES, type SectionType } from '../shared/constants';
 import { fetchDiscourseUnitsForWriting } from './discourse-units';
+import { searchSemanticIsomorphism, type SemanticIsomorphismHit } from './semantic-index';
 import {
   aggregateStyleMetrics,
   bigramJaccard,
@@ -2720,14 +2721,54 @@ export async function suggestRewrites(
   const hasBoundary = sourcePassageLocks.boundary_clauses.length > 0;
 
   // 联合召回「目标期刊 + 库内主流 C 刊重要文章」真实文法路径：
-  // 分池拉取，避免单一 LIMIT 90 + 新近排序把匹配当前排他/边界修辞动作的旧卡挤出样本池。
-  const cards = await fetchSuggestRewriteCardPool(db, {
-    lang,
-    sectionType: resolvedSectionType,
-    journalId,
-    targetIsWep,
-    preferBoundaryMoves: hasRulingOut || hasBoundary,
-  });
+  // 分池拉取 + 去事实化因果与句法逻辑骨型同构召回，确保无论新旧均能精准命中与当前草稿逻辑结构同构的 C 刊示范卡。
+  const [pooledCards, isoCardRes] = await Promise.all([
+    fetchSuggestRewriteCardPool(db, {
+      lang,
+      sectionType: resolvedSectionType,
+      journalId,
+      targetIsWep,
+      preferBoundaryMoves: hasRulingOut || hasBoundary,
+    }),
+    searchSemanticIsomorphism(db, {
+      entity_type: 'style_card',
+      query_text: text,
+      language: lang,
+      section_type: resolvedSectionType,
+      top_k: 36,
+      min_similarity: 0.12,
+    }),
+  ]);
+
+  const isoCardMap = new Map<string, SemanticIsomorphismHit>(isoCardRes.hits.map((h) => [h.entity_id, h]));
+  const cards = [...pooledCards];
+  if (isoCardRes.hits.length > 0) {
+    const haveCardIds = new Set(cards.map((c) => c.id));
+    const missingIsoCardIds = isoCardRes.hits
+      .slice(0, 24)
+      .map((h) => h.entity_id)
+      .filter((id) => !haveCardIds.has(id));
+    if (missingIsoCardIds.length > 0) {
+      const journalExpr = 'coalesce(sc.journal_id, p.journal_id)';
+      const { results: extraCards } = await db
+        .prepare(
+          `SELECT sc.id, sc.paper_id, ${journalExpr} AS journal_id, sc.abstract_skeleton, sc.original_excerpt, sc.connectors, sc.usage_notes,
+                  sc.excerpt_pdf_page, sc.review_status, t.name AS move_name,
+                  p.title AS paper_title, p.pub_year, p.status AS paper_status,
+                  pg.printed_page, j.name_zh AS journal, j.tier AS journal_tier,
+                  EXISTS (SELECT 1 FROM theory_models tm WHERE tm.paper_id = p.id AND tm.review_status = 'approved') AS has_approved_model
+           FROM style_cards sc
+           JOIN papers p ON p.id = sc.paper_id
+           LEFT JOIN journals j ON j.id = ${journalExpr}
+           LEFT JOIN taxonomy_terms t ON t.id = sc.move_term_id
+           LEFT JOIN paper_pages pg ON pg.paper_id = sc.paper_id AND pg.pdf_page = sc.excerpt_pdf_page
+           WHERE sc.review_status != 'rejected' AND sc.id IN (${missingIsoCardIds.map(() => '?').join(',')})`,
+        )
+        .bind(...missingIsoCardIds)
+        .all<SuggestRewriteCardRow>();
+      cards.push(...extraCards);
+    }
+  }
 
   const ann = await annotateCards(db, cards.map((c) => c.id), applicable);
   const triggered = new Set(evaluation.triggered_rule_ids);
@@ -2739,6 +2780,7 @@ export async function suggestRewrites(
       const isTarget = Boolean(journalId && c.journal_id === journalId);
       const cardIsWep = isWepJournal({ id: c.journal_id, name_zh: c.journal });
       const conflictsWithTriggered = a.tension.some((t) => triggered.has(t.rule_id));
+      const isoHit = isoCardMap.get(c.id);
 
       // 主权重：目标刊 > 主流非WEP核心C刊重要文章 > 其他非WEP > WEP次要参考
       let corpusScore = 0;
@@ -2756,9 +2798,15 @@ export async function suggestRewrites(
       if (hasBoundary && /局限|边界|折现|条件/.test(mv)) corpusScore += 2;
       if (/因果|过程追踪|操作化/.test(mv)) corpusScore += 1.5;
 
+      // 逻辑骨型同构加分（上限 +6.5，确保在同刊级内将因果/句法最同构的示范排至第 1，同时绝不颠覆目标刊 +14 与《世经政》-9 跨刊隔离）
+      const isoBoost = isoHit
+        ? Math.min(6.5, isoHit.similarity * 7.5 + Math.min(2, isoHit.shared_axes.length * 0.6))
+        : 0;
+      corpusScore += isoBoost;
+
       // 优先选择既具备 C 刊厚重句法、又遵守 Jasmine 已固化规则（无冲突）的示范卡；个人卡片偏好分仅作同级次要微调（×0.4）
       const secondaryPersonalAdjust = a.preference_score * 0.4 - (conflictsWithTriggered ? 6 : 0);
-      return { c, a, cardIsWep, isTarget, score: corpusScore + secondaryPersonalAdjust };
+      return { c, a, cardIsWep, isTarget, isoHit, score: corpusScore + secondaryPersonalAdjust };
     })
     .sort((x, y) => y.score - x.score);
 
@@ -2772,6 +2820,8 @@ export async function suggestRewrites(
     path: string;
     connectors: string[];
     usage_notes: string | null;
+    isomorphism_score?: number;
+    shared_logic_axes?: string[];
     source: string;
     tension: string[];
     reference_only_excerpt: {
@@ -2784,7 +2834,7 @@ export async function suggestRewrites(
   }[] = [];
 
   const pushPathItem = (entry: (typeof scored)[number]) => {
-    const { c, a, cardIsWep, isTarget } = entry;
+    const { c, a, cardIsWep, isTarget, isoHit } = entry;
     seenPapers.add(c.paper_id);
     seenMoves.add(c.move_name ?? c.id);
     if (!isTarget && c.journal_id) {
@@ -2802,6 +2852,8 @@ export async function suggestRewrites(
       path: c.abstract_skeleton,
       connectors: parseJson<string[]>(c.connectors, []),
       usage_notes: c.usage_notes,
+      ...(isoHit ? { isomorphism_score: isoHit.similarity } : {}),
+      ...(isoHit && isoHit.shared_axes.length > 0 ? { shared_logic_axes: isoHit.shared_axes } : {}),
       source: `${c.journal ? `《${c.journal}》` : ''}${c.paper_title}${c.pub_year ? `（${c.pub_year}）` : ''}，${c.printed_page ? `第${c.printed_page}页` : `PDF 第${c.excerpt_pdf_page}页`}`,
       tension: a.tension.map((t) => t.guidance),
       reference_only_excerpt: {
@@ -2858,6 +2910,7 @@ export async function suggestRewrites(
     fetchDiscourseUnitsForWriting(db, {
       journal_id: journalId,
       section_type: resolvedSectionType,
+      query_text: text,
       language: lang,
       limit: 2,
       project_id: input.project_id ?? null,

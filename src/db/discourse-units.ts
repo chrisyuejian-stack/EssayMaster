@@ -8,6 +8,11 @@ import { countChars, parseDetector, runDetector } from '../domain/style-detector
 import { newId, nowIso, parseJson } from '../lib/util';
 import { SECTION_LABELS, type SectionType } from '../shared/constants';
 import { findJournalByName, getJournal, isWepJournal, type JournalRow } from './journals';
+import {
+  rebuildSemanticVectors,
+  searchSemanticIsomorphism,
+  type SemanticIsomorphismHit,
+} from './semantic-index';
 import { resolveApplicableRules } from './style-memory';
 import { findTerm } from './taxonomy';
 import { DomainValidationError } from './theory';
@@ -470,6 +475,14 @@ export async function mineDiscourseUnitsFromCorpus(
     if (stmts.length) await db.batch(stmts);
   }
 
+  if (unitsUpserted > 0) {
+    await rebuildSemanticVectors(db, {
+      paper_id: opts.paper_id ?? null,
+      journal_id: opts.journal_id ?? null,
+      entity_types: ['discourse_unit'],
+    }).catch(() => {});
+  }
+
   return {
     papers_scanned: papers.length,
     units_upserted: unitsUpserted,
@@ -519,6 +532,8 @@ export interface DiscourseUnitForWriting {
   role_sequence: SentenceDiscourseRole[];
   inter_sentence_links: string[];
   paragraph_skeleton: string;
+  isomorphism_score?: number;
+  shared_logic_axes?: string[];
   register_caution?: string;
   reference_only_paragraph: {
     do_not_copy: true;
@@ -534,6 +549,7 @@ export async function fetchDiscourseUnitsForWriting(
     journal_id?: string | null;
     section_type?: SectionType | null;
     rhetorical_move?: string | null;
+    query_text?: string | null;
     language?: 'zh' | 'en' | null;
     limit?: number;
     project_id?: string | null;
@@ -577,9 +593,7 @@ export async function fetchDiscourseUnitsForWriting(
   }
 
   const journalExpr = 'coalesce(du.journal_id, p.journal_id)';
-  const { results: rawRows } = await db
-    .prepare(
-      `SELECT du.id, du.paper_id, p.title AS paper_title, p.pub_year, p.status AS paper_status,
+  const selectCols = `SELECT du.id, du.paper_id, p.title AS paper_title, p.pub_year, p.status AS paper_status,
               ${journalExpr} AS journal_id, j.name_zh AS journal_name, j.tier AS journal_tier,
               du.language, du.section_type, du.move_name, du.pdf_page, du.printed_page,
               du.sentence_count, du.char_count, du.cadence_type, du.cadence_label,
@@ -587,23 +601,56 @@ export async function fetchDiscourseUnitsForWriting(
               du.paragraph_skeleton, du.original_paragraph, du.quality_score
        FROM style_discourse_units du
        JOIN papers p ON p.id = du.paper_id
-       LEFT JOIN journals j ON j.id = ${journalExpr}
-       WHERE ${where.join(' AND ')}
-       ORDER BY
-         CASE WHEN ${journalExpr} = ? THEN 0
-              WHEN (? = 0 AND (${journalExpr} = 'jn_zh_001' OR j.name_zh = '世界经济与政治')) THEN 3
-              WHEN j.tier IN ('CSSCI', 'SSCI') THEN 1
-              WHEN j.tier = 'CSSCI_EXT' THEN 2
-              ELSE 4
-         END,
-         CASE WHEN (? != '' AND du.move_name = ?) THEN 0 ELSE 1 END,
-         CASE p.status WHEN 'reviewed' THEN 0 WHEN 'style_done' THEN 1 ELSE 2 END,
-         du.quality_score DESC,
-         du.updated_at DESC
-       LIMIT 60`,
-    )
-    .bind(...binds, targetJournal?.id ?? '', targetIsWep ? 1 : 0, resolvedMoveName ?? '', resolvedMoveName ?? '')
-    .all<RawDiscourseUnitRow>();
+       LEFT JOIN journals j ON j.id = ${journalExpr}`;
+
+  const [{ results: initialRows }, isoRes] = await Promise.all([
+    db
+      .prepare(
+        `${selectCols}
+         WHERE ${where.join(' AND ')}
+         ORDER BY
+           CASE WHEN ${journalExpr} = ? THEN 0
+                WHEN (? = 0 AND (${journalExpr} = 'jn_zh_001' OR j.name_zh = '世界经济与政治')) THEN 3
+                WHEN j.tier IN ('CSSCI', 'SSCI') THEN 1
+                WHEN j.tier = 'CSSCI_EXT' THEN 2
+                ELSE 4
+           END,
+           CASE WHEN (? != '' AND du.move_name = ?) THEN 0 ELSE 1 END,
+           CASE p.status WHEN 'reviewed' THEN 0 WHEN 'style_done' THEN 1 ELSE 2 END,
+           du.quality_score DESC,
+           du.updated_at DESC
+         LIMIT 60`,
+      )
+      .bind(...binds, targetJournal?.id ?? '', targetIsWep ? 1 : 0, resolvedMoveName ?? '', resolvedMoveName ?? '')
+      .all<RawDiscourseUnitRow>(),
+    q.query_text?.trim()
+      ? searchSemanticIsomorphism(db, {
+          entity_type: 'discourse_unit',
+          query_text: q.query_text,
+          language: lang,
+          section_type: q.section_type ?? null,
+          top_k: 60,
+          min_similarity: 0.05,
+        })
+      : Promise.resolve({ query_axes: [] as string[], hits: [] as SemanticIsomorphismHit[] }),
+  ]);
+
+  const isoMap = new Map<string, SemanticIsomorphismHit>(isoRes.hits.map((h) => [h.entity_id, h]));
+  const rawRows = [...initialRows];
+  if (isoRes.hits.length > 0) {
+    const haveIds = new Set(rawRows.map((r) => r.id));
+    const missingIsoIds = isoRes.hits
+      .slice(0, 24)
+      .map((h) => h.entity_id)
+      .filter((id) => !haveIds.has(id));
+    if (missingIsoIds.length > 0) {
+      const { results: extraRows } = await db
+        .prepare(`${selectCols} WHERE du.id IN (${missingIsoIds.map(() => '?').join(',')})`)
+        .bind(...missingIsoIds)
+        .all<RawDiscourseUnitRow>();
+      rawRows.push(...extraRows);
+    }
+  }
 
   // 运行时强抑制规则过滤：确保当前情境下被 Jasmine 3 次坚决否定的写法绝不进入段落拓扑推荐
   const applicable = await resolveApplicableRules(db, {
@@ -619,6 +666,24 @@ export async function fetchDiscourseUnitsForWriting(
   const cleanRows = rawRows.filter(
     (r) => !hardSuppressed.some((det) => runDetector(det, r.original_paragraph).hits.length > 0),
   );
+
+  // 若传入 query_text，在严格守住「目标刊 > 主流非WEP核心C刊 > WEP次要兜底」层级的前提下，按因果/句群逻辑骨型同构度重排各刊内部候选
+  if (isoMap.size > 0) {
+    const tierRankOf = (r: RawDiscourseUnitRow): number => {
+      if (targetJournal && r.journal_id === targetJournal.id) return 0;
+      if (!targetIsWep && isWepJournal({ id: r.journal_id, name_zh: r.journal_name })) return 3;
+      if (r.journal_tier === 'CSSCI' || r.journal_tier === 'SSCI') return 1;
+      if (r.journal_tier === 'CSSCI_EXT') return 2;
+      return 4;
+    };
+    const compositeOf = (r: RawDiscourseUnitRow): number => {
+      const hit = isoMap.get(r.id);
+      const simBoost = hit ? hit.similarity * 26 + Math.min(6, hit.shared_axes.length * 1.8) : 0;
+      const moveBoost = resolvedMoveName && r.move_name === resolvedMoveName ? 8 : 0;
+      return r.quality_score + simBoost + moveBoost;
+    };
+    cleanRows.sort((a, b) => tierRankOf(a) - tierRankOf(b) || compositeOf(b) - compositeOf(a));
+  }
 
   // 分离「主流非《世界经济与政治》池」与「《世界经济与政治》次要兜底池」（主投《世经政》时不分离）
   let picked: RawDiscourseUnitRow[];
@@ -655,6 +720,7 @@ export async function fetchDiscourseUnitsForWriting(
       : unitIsWep && !targetIsWep
         ? '《世界经济与政治》次要段落参考'
         : '主流C刊均衡段落拓扑';
+    const isoHit = isoMap.get(r.id);
     return {
       id: r.id,
       match_role: matchRole,
@@ -667,6 +733,8 @@ export async function fetchDiscourseUnitsForWriting(
       role_sequence: parseJson<SentenceDiscourseRole[]>(r.role_sequence, []),
       inter_sentence_links: parseJson<string[]>(r.inter_sentence_links, []),
       paragraph_skeleton: r.paragraph_skeleton,
+      ...(isoHit ? { isomorphism_score: isoHit.similarity } : {}),
+      ...(isoHit && isoHit.shared_axes.length > 0 ? { shared_logic_axes: isoHit.shared_axes } : {}),
       ...(!targetIsWep && unitIsWep
         ? {
             register_caution:

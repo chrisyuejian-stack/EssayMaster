@@ -141,11 +141,24 @@ export async function getSectionBrief(db: D1Database, projectId: string, rawSect
     }
   }
 
+  const semanticQuery = [
+    sec.heading,
+    sec.purpose,
+    ...sec.moves.slice(0, 4),
+    typeof argument?.content_json?.core_argument === 'string' ? argument.content_json.core_argument : '',
+    typeof topicCard?.content_json?.research_question === 'string' ? topicCard.content_json.research_question : '',
+    project.direction,
+  ]
+    .filter(Boolean)
+    .join(' ')
+    .slice(0, 360);
+
   if (styleCards.length < 3) {
     try {
       const fallback = await fetchStyleCardsForWriting(db, {
         journal: primaryJournalName ?? undefined,
         section_type: sectionType,
+        q: semanticQuery.slice(0, 180) || undefined,
         limit: 5,
         project_id: project.id,
       });
@@ -177,7 +190,7 @@ export async function getSectionBrief(db: D1Database, projectId: string, rawSect
     }
   }
 
-  // 相关库内理论模型：优先取题卡/论证框架点名的论文，再按选题方向补齐
+  // 相关库内理论模型：优先取题卡/论证框架点名的论文，再按去国别化因果机制同构方向跨议题补齐
   const anchorPaperIds = new Set<string>();
   if (topicCard) collectLinkedPaperIds(topicCard.content_json, anchorPaperIds);
   if (argument) collectLinkedPaperIds(argument.content_json, anchorPaperIds);
@@ -237,7 +250,10 @@ export async function getSectionBrief(db: D1Database, projectId: string, rawSect
   }
 
   if (theoryModels.length < 4) {
-    const matrix = await queryTheoryMatrix(db, { topic: project.direction.slice(0, 40), limit: 4 }).catch(() => null);
+    const matrix = await queryTheoryMatrix(db, {
+      topic: semanticQuery || project.direction.slice(0, 80),
+      limit: 4,
+    }).catch(() => null);
     for (const m of matrix?.items ?? []) {
       if (seenModelIds.has(m.model_id)) continue;
       seenModelIds.add(m.model_id);
@@ -283,6 +299,7 @@ export async function getSectionBrief(db: D1Database, projectId: string, rawSect
       journal_id: primaryJournalId,
       journal: primaryJournalName,
       section_type: sectionType,
+      query_text: semanticQuery,
       limit: 3,
       project_id: project.id,
     }).catch(() => ({ count: 0, journals_represented: [] as string[], units: [] })),

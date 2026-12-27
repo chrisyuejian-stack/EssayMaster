@@ -42,6 +42,7 @@ import {
 } from '../db/papers';
 import { addNote, deleteNote, getAnalysis, listNotes, listSessions, reviewAnalysis } from '../db/reading';
 import { corpusOverview, searchFulltext } from '../db/search';
+import { rebuildSemanticVectors } from '../db/semantic-index';
 import {
   approveDraftStyleCardsForPaper,
   deleteStyleCard,
@@ -1284,7 +1285,21 @@ api.post('/style-memory/baselines', async (c) => {
     computeJournalStyleMetrics(c.env.DB, { journal_id: journalId }),
     mineDiscourseUnitsFromCorpus(c.env.DB, { journal_id: journalId }),
   ]);
-  return c.json({ ok: true, ...metrics, discourse_units: discourse });
+  const semantic = await rebuildSemanticVectors(c.env.DB, { journal_id: journalId });
+  return c.json({ ok: true, ...metrics, discourse_units: discourse, semantic_vectors: semantic });
+});
+
+api.post('/style-memory/semantic-vectors', async (c) => {
+  const body = await parseBody(
+    c,
+    z.object({
+      journal_id: z.string().trim().max(64).nullable().optional(),
+      paper_id: z.string().trim().max(64).nullable().optional(),
+      entity_types: z.array(z.enum(['theory_model', 'discourse_unit', 'style_card'])).min(1).max(3).optional(),
+    }),
+  );
+  if (body instanceof Response) return body;
+  return c.json({ ok: true, ...(await rebuildSemanticVectors(c.env.DB, body)) });
 });
 
 api.post('/style-memory/discourse-units', async (c) => {
@@ -1310,6 +1325,7 @@ api.get('/style-memory/discourse-units', async (c) => {
       journal_id: q.journal_id || null,
       section_type: sectionType?.data ?? null,
       rhetorical_move: q.rhetorical_move || null,
+      query_text: q.q || null,
       language: q.language === 'en' ? 'en' : 'zh',
       limit: q.limit ? Number(q.limit) : 4,
       project_id: q.project_id || null,

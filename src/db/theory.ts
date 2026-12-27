@@ -4,6 +4,7 @@ import type { Facet, ReviewStatus } from '../shared/constants';
 import type { TheoryModelPayload } from '../schemas';
 import { activityStmt } from './activity';
 import type { PaperRow } from './papers';
+import { rebuildSemanticVectors } from './semantic-index';
 import { findTerm, getTerm, type TermRow } from './taxonomy';
 
 export class DomainValidationError extends Error {
@@ -330,6 +331,11 @@ export async function saveTheoryModel(
     ]);
   }
 
+  await rebuildSemanticVectors(db, {
+    paper_id: paper.id,
+    entity_types: ['theory_model'],
+  }).catch(() => {});
+
   const saved = (await getTheoryModel(db, id))!;
   return { id, created: !existing, model: saved };
 }
@@ -354,6 +360,18 @@ export async function reviewTheoryModel(
       summary: existing.label,
     }),
   ]);
+  if (status === 'rejected') {
+    await db
+      .prepare("DELETE FROM semantic_vectors WHERE entity_type = 'theory_model' AND entity_id = ?")
+      .bind(id)
+      .run()
+      .catch(() => {});
+  } else {
+    await rebuildSemanticVectors(db, {
+      paper_id: existing.paper_id,
+      entity_types: ['theory_model'],
+    }).catch(() => {});
+  }
   return getTheoryModel(db, id);
 }
 
@@ -373,6 +391,7 @@ export async function deleteTheoryModel(
   }
   await db.batch([
     db.prepare("DELETE FROM notes WHERE target_type = 'theory_model' AND target_id = ?").bind(id),
+    db.prepare("DELETE FROM semantic_vectors WHERE entity_type = 'theory_model' AND entity_id = ?").bind(id),
     db.prepare('DELETE FROM theory_models WHERE id = ?').bind(id),
     activityStmt(db, actor, {
       action: 'delete',

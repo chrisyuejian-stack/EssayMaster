@@ -168,9 +168,10 @@ import {
 } from '../shared/constants';
 import type { PaperStatus } from '../shared/constants';
 import { mineDiscourseUnitsFromCorpus } from '../db/discourse-units';
+import { rebuildSemanticVectors } from '../db/semantic-index';
 import { GUIDE_STAGES, GUIDES } from './guides';
 
-export const SERVER_VERSION = '0.9.11';
+export const SERVER_VERSION = '0.9.12';
 
 const INSTRUCTIONS = `EssayMaster：管理员兼研究者 Jasmine 的国际关系（中文 CSSCI / 英文 SSCI）论文资料库、深度解构与协同写作引擎。
 【自然语言指令路由】用户（Jasmine）只用简短日常自然语言下达指令（如“开始精读新上传的论文”“精读《某刊》一次10篇”“归纳《世界经济与政治》风格档案”“帮我按《外交评论》风格写一段文献综述”），无需用户输入工具名或流程细节。你必须自动识别意图，并在进入任一环节前主动调用 get_reading_guide(stage) 拉取内部质量标准严格执行：
@@ -2415,8 +2416,8 @@ export function buildServer(ctx: Ctx): McpServer {
   server.registerTool(
     'refresh_style_baselines',
     {
-      title: '重算期刊章节文风基线与段落句群拓扑',
-      description: '用已精读论文正文（按 section_outline 切分章节并回溯文法卡锚定自然段）重算各期刊 × 章节类型的文风基线与原刊段落级句群拓扑库（style_discourse_units）。精读入库一批后或档案更新时调用。',
+      title: '重算期刊章节文风基线、段落句群拓扑与语义同构向量索引',
+      description: '用已精读论文正文（按 section_outline 切分章节并回溯文法卡锚定自然段）重算各期刊 × 章节类型的文风基线、原刊段落级句群拓扑库（style_discourse_units）以及去事实化因果机制与修辞骨架同构向量索引（semantic_vectors）。精读入库一批后或档案更新时调用。',
       inputSchema: { journal: z.string().trim().max(200).optional() },
       annotations: { readOnlyHint: false, destructiveHint: false },
     },
@@ -2432,7 +2433,8 @@ export function buildServer(ctx: Ctx): McpServer {
           computeJournalStyleMetrics(db, { journal_id: journalId }),
           mineDiscourseUnitsFromCorpus(db, { journal_id: journalId }),
         ]);
-        return ok({ ...metrics, discourse_units: discourse });
+        const semantic = await rebuildSemanticVectors(db, { journal_id: journalId });
+        return ok({ ...metrics, discourse_units: discourse, semantic_vectors: semantic });
       }),
   );
 

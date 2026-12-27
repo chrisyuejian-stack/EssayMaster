@@ -12,6 +12,7 @@ import type { StyleCardPayload } from '../schemas';
 import type { ReviewStatus, SectionType } from '../shared/constants';
 import { activityStmt } from './activity';
 import type { PaperRow } from './papers';
+import { rebuildSemanticVectors } from './semantic-index';
 import { DomainValidationError, resolveActiveFacetTerm, type EmpiricalCase } from './theory';
 
 export interface StyleCardRow {
@@ -402,6 +403,10 @@ export async function saveStyleCardsBatch(
     for (let i = 0; i < stmts.length; i += CHUNK) {
       await db.batch(stmts.slice(i, i + CHUNK));
     }
+    await rebuildSemanticVectors(db, {
+      paper_id: paper.id,
+      entity_types: ['style_card'],
+    }).catch(() => {});
   }
 
   return {
@@ -431,6 +436,18 @@ export async function reviewStyleCard(
       summary: `${existing.section_type} · ${existing.move_name ?? ''}`,
     }),
   ]);
+  if (status === 'rejected') {
+    await db
+      .prepare("DELETE FROM semantic_vectors WHERE entity_type = 'style_card' AND entity_id = ?")
+      .bind(id)
+      .run()
+      .catch(() => {});
+  } else {
+    await rebuildSemanticVectors(db, {
+      paper_id: existing.paper_id,
+      entity_types: ['style_card'],
+    }).catch(() => {});
+  }
   return getStyleCard(db, id);
 }
 
@@ -530,6 +547,7 @@ export async function deleteStyleCard(
   }
   await db.batch([
     db.prepare("DELETE FROM notes WHERE target_type = 'style_card' AND target_id = ?").bind(id),
+    db.prepare("DELETE FROM semantic_vectors WHERE entity_type = 'style_card' AND entity_id = ?").bind(id),
     db.prepare('DELETE FROM style_cards WHERE id = ?').bind(id),
     activityStmt(db, actor, {
       action: 'delete',

@@ -12,6 +12,7 @@ import {
   type JournalRow,
 } from './journals';
 import type { Author } from './papers';
+import { searchSemanticIsomorphism, type SemanticIsomorphismHit } from './semantic-index';
 import { annotateCards, rerankCards, resolveApplicableRules } from './style-memory';
 import { findTerm } from './taxonomy';
 import {
@@ -69,36 +70,39 @@ function formatPrintedPage(pdfPage: number, offset: number | null): string {
 }
 
 export async function queryTheoryMatrix(db: D1Database, q: TheoryMatrixQuery) {
-  const where: string[] = ["tm.review_status != 'rejected'"];
-  const params: unknown[] = [];
+  const baseWhere: string[] = ["tm.review_status != 'rejected'"];
+  const baseParams: unknown[] = [];
 
   if (q.only_approved) {
-    where.push("tm.review_status = 'approved'");
+    baseWhere.push("tm.review_status = 'approved'");
   }
   if (q.journal) {
     const j = await findJournalByName(db, q.journal);
     if (!j) throw new DomainValidationError('journal_not_found', `未找到期刊“${q.journal}”。`);
-    where.push('p.journal_id = ?');
-    params.push(j.id);
+    baseWhere.push('p.journal_id = ?');
+    baseParams.push(j.id);
   }
   if (q.paradigm) {
     const t = await findTerm(db, 'paradigm', q.paradigm);
     if (!t) throw new DomainValidationError('term_not_found', `词表（paradigm）中未找到“${q.paradigm}”。`);
-    where.push('(tm.paradigm_term_id = ? OR EXISTS (SELECT 1 FROM paper_tags pt WHERE pt.paper_id = p.id AND pt.term_id = ?))');
-    params.push(t.id, t.id);
+    baseWhere.push('(tm.paradigm_term_id = ? OR EXISTS (SELECT 1 FROM paper_tags pt WHERE pt.paper_id = p.id AND pt.term_id = ?))');
+    baseParams.push(t.id, t.id);
   }
   if (q.subfield) {
     const t = await findTerm(db, 'subfield', q.subfield);
     if (!t) throw new DomainValidationError('term_not_found', `词表（subfield）中未找到“${q.subfield}”。`);
-    where.push('EXISTS (SELECT 1 FROM paper_tags pt WHERE pt.paper_id = p.id AND pt.term_id = ?)');
-    params.push(t.id);
+    baseWhere.push('EXISTS (SELECT 1 FROM paper_tags pt WHERE pt.paper_id = p.id AND pt.term_id = ?)');
+    baseParams.push(t.id);
   }
   if (q.methodology) {
     const t = await findTerm(db, 'methodology', q.methodology);
     if (!t) throw new DomainValidationError('term_not_found', `词表（methodology）中未找到“${q.methodology}”。`);
-    where.push('EXISTS (SELECT 1 FROM paper_tags pt WHERE pt.paper_id = p.id AND pt.term_id = ?)');
-    params.push(t.id);
+    baseWhere.push('EXISTS (SELECT 1 FROM paper_tags pt WHERE pt.paper_id = p.id AND pt.term_id = ?)');
+    baseParams.push(t.id);
   }
+
+  const where = [...baseWhere];
+  const params = [...baseParams];
 
   const tokens = (q.topic ?? '')
     .split(/\s+/)
@@ -134,9 +138,7 @@ export async function queryTheoryMatrix(db: D1Database, q: TheoryMatrixQuery) {
   }
 
   const limit = Math.min(Math.max(q.limit ?? 12, 1), 30);
-  const { results } = await db
-    .prepare(
-      `SELECT tm.*, t.name AS paradigm_name,
+  const selectSql = `SELECT tm.*, t.name AS paradigm_name,
               p.title AS paper_title, p.subtitle AS paper_subtitle, p.authors AS paper_authors,
               j.name_zh AS journal_name, p.pub_year, p.issue, p.page_start, p.page_end, p.printed_page_offset,
               pa.core_question, pa.core_argument, pa.research_design
@@ -144,16 +146,61 @@ export async function queryTheoryMatrix(db: D1Database, q: TheoryMatrixQuery) {
        JOIN papers p ON p.id = tm.paper_id
        LEFT JOIN journals j ON j.id = p.journal_id
        LEFT JOIN taxonomy_terms t ON t.id = tm.paradigm_term_id
-       LEFT JOIN paper_analysis pa ON pa.paper_id = p.id
-       WHERE ${where.join(' AND ')}
-       ORDER BY CASE tm.review_status WHEN 'approved' THEN 0 ELSE 1 END, coalesce(p.pub_year, 0) DESC, tm.updated_at DESC
-       LIMIT ?`,
-    )
-    .bind(...params, limit)
-    .all<RawMatrixRow>();
+       LEFT JOIN paper_analysis pa ON pa.paper_id = p.id`;
+
+  const [{ results: literalResults }, isoRes] = await Promise.all([
+    db
+      .prepare(
+        `${selectSql}
+         WHERE ${where.join(' AND ')}
+         ORDER BY CASE tm.review_status WHEN 'approved' THEN 0 ELSE 1 END, coalesce(p.pub_year, 0) DESC, tm.updated_at DESC
+         LIMIT ?`,
+      )
+      .bind(...params, limit)
+      .all<RawMatrixRow>(),
+    q.topic?.trim()
+      ? searchSemanticIsomorphism(db, {
+          entity_type: 'theory_model',
+          query_text: q.topic,
+          top_k: Math.max(limit * 3, 24),
+          min_similarity: 0.22,
+        })
+      : Promise.resolve({ query_axes: [] as string[], hits: [] as SemanticIsomorphismHit[] }),
+  ]);
+
+  const isoMap = new Map<string, SemanticIsomorphismHit>(isoRes.hits.map((h) => [h.entity_id, h]));
+  const combinedRows: { row: RawMatrixRow; match_mode: 'exact_keyword' | 'causal_isomorphism' }[] =
+    literalResults.map((row) => ({ row, match_mode: 'exact_keyword' }));
+
+  // 当字面关键词检索未满 limit（尤其是跨国别/跨议题零字面交集，如“半导体出口管制 vs 俄罗斯航天禁运”）时，按去国别化因果机制同构向量补齐
+  if (combinedRows.length < limit && isoRes.hits.length > 0) {
+    const seenModelIds = new Set(combinedRows.map((x) => x.row.id));
+    const requireAxisOverlap = isoRes.query_axes.length > 0;
+    const candidateIds = isoRes.hits
+      .filter((h) => !seenModelIds.has(h.entity_id) && (!requireAxisOverlap || h.shared_axes.length >= 1))
+      .map((h) => h.entity_id)
+      .slice(0, 40);
+    if (candidateIds.length > 0) {
+      const semWhere = [...baseWhere, `tm.id IN (${candidateIds.map(() => '?').join(',')})`];
+      const { results: semRows } = await db
+        .prepare(`${selectSql} WHERE ${semWhere.join(' AND ')}`)
+        .bind(...baseParams, ...candidateIds)
+        .all<RawMatrixRow>();
+      semRows.sort((a, b) => {
+        const simA = isoMap.get(a.id)?.similarity ?? 0;
+        const simB = isoMap.get(b.id)?.similarity ?? 0;
+        if (Math.abs(simB - simA) > 0.01) return simB - simA;
+        return (a.review_status === 'approved' ? 0 : 1) - (b.review_status === 'approved' ? 0 : 1);
+      });
+      for (const row of semRows) {
+        if (combinedRows.length >= limit) break;
+        combinedRows.push({ row, match_mode: 'causal_isomorphism' });
+      }
+    }
+  }
 
   const paradigmsSeen = new Map<string, number>();
-  const items = results.map((r) => {
+  const items = combinedRows.map(({ row: r, match_mode }) => {
     const ivs = parseJson<IndependentVar[]>(r.independent_vars, []);
     const mechs = parseJson<MechanismStep[]>(r.mechanism_chain, []);
     const comps = parseJson<CompetingExplanation[]>(r.competing_explanations, []);
@@ -165,10 +212,14 @@ export async function queryTheoryMatrix(db: D1Database, q: TheoryMatrixQuery) {
     const xPart = ivs.map((v) => v.name).join(' + ') || '（未单列 X）';
     const mPart = mechs.map((m) => m.step).join(' → ') || '（直接关联/未拆中介）';
     const yPart = r.dependent_var ?? '（未单列 Y）';
+    const isoHit = isoMap.get(r.id);
 
     return {
       model_id: r.id,
       review_status: r.review_status,
+      match_mode,
+      ...(isoHit ? { isomorphism_score: isoHit.similarity } : {}),
+      ...(isoHit && isoHit.shared_axes.length > 0 ? { shared_causal_axes: isoHit.shared_axes } : {}),
       label: r.label,
       paradigm: r.paradigm_name,
       paper: {
@@ -198,6 +249,7 @@ export async function queryTheoryMatrix(db: D1Database, q: TheoryMatrixQuery) {
 
   return {
     count: items.length,
+    ...(isoRes.query_axes.length > 0 ? { query_causal_axes: isoRes.query_axes } : {}),
     paradigm_breakdown: Object.fromEntries(paradigmsSeen.entries()),
     items,
     synthesis_guidance:
@@ -461,6 +513,104 @@ export async function fetchStyleCardsForWriting(db: D1Database, q: FetchWritingC
     }
   }
 
+  // 当传入 q 检索句法/因果意图但字面 FTS5/LIKE 未凑够 limit 时，按去事实化句法骨架同构向量补齐
+  const cardIsoMap = new Map<string, SemanticIsomorphismHit>();
+  if (q.q?.trim() && chosen.length < limit) {
+    const lang = (q.language ?? targetJournal?.language ?? null) as 'zh' | 'en' | null;
+    const isoRes = await searchSemanticIsomorphism(db, {
+      entity_type: 'style_card',
+      query_text: q.q,
+      language: lang,
+      section_type: q.section_type ?? null,
+      top_k: Math.max(limit * 4, 32),
+      min_similarity: 0.14,
+    });
+    for (const h of isoRes.hits) cardIsoMap.set(h.entity_id, h);
+    const seenIds = new Set(chosen.map((c) => c.row.id));
+    const missingIds = isoRes.hits
+      .map((h) => h.entity_id)
+      .filter((id) => !seenIds.has(id))
+      .slice(0, 40);
+
+    if (missingIds.length > 0) {
+      const semWhere: string[] = [
+        "sc.review_status != 'rejected'",
+        `sc.id IN (${missingIds.map(() => '?').join(',')})`,
+      ];
+      const semParams: unknown[] = [...missingIds];
+      if (q.only_approved) semWhere.push("sc.review_status = 'approved'");
+      if (q.section_type) (semWhere.push('sc.section_type = ?'), semParams.push(q.section_type));
+      if (moveTermId) (semWhere.push('sc.move_term_id = ?'), semParams.push(moveTermId));
+      if (lang) (semWhere.push('sc.language = ?'), semParams.push(lang));
+      if (targetJournal && q.allow_group_fallback === false) {
+        semWhere.push('coalesce(sc.journal_id, p.journal_id) = ?');
+        semParams.push(targetJournal.id);
+      }
+
+      const { results: semRows } = await db
+        .prepare(
+          `SELECT sc.id, sc.paper_id, p.title AS paper_title, p.pub_year, p.status AS paper_status,
+                  coalesce(sc.journal_id, p.journal_id) AS journal_id, j.name_zh AS journal_name, j.journal_group, j.tier AS journal_tier,
+                  sc.language, sc.section_type, t.name AS move_name, sc.abstract_skeleton, sc.original_excerpt,
+                  sc.excerpt_pdf_page, pg.printed_page, sc.connectors, sc.usage_notes,
+                  sc.review_status, sc.validation_warnings
+           FROM style_cards sc
+           JOIN papers p ON p.id = sc.paper_id
+           LEFT JOIN journals j ON j.id = coalesce(sc.journal_id, p.journal_id)
+           LEFT JOIN taxonomy_terms t ON t.id = sc.move_term_id
+           LEFT JOIN paper_pages pg ON pg.paper_id = sc.paper_id AND pg.pdf_page = sc.excerpt_pdf_page
+           WHERE ${semWhere.join(' AND ')}`,
+        )
+        .bind(...semParams)
+        .all<RawWritingCard & { journal_group: string | null; journal_tier: string | null; paper_status: string }>();
+
+      semRows.sort((a, b) => (cardIsoMap.get(b.id)?.similarity ?? 0) - (cardIsoMap.get(a.id)?.similarity ?? 0));
+
+      const exactSem = targetJournal ? semRows.filter((r) => r.journal_id === targetJournal.id) : [];
+      const nonWepSem = semRows.filter(
+        (r) =>
+          (!targetJournal || r.journal_id !== targetJournal.id) &&
+          !isWepJournal({ id: r.journal_id, name_zh: r.journal_name }),
+      );
+      const wepSem = semRows.filter(
+        (r) =>
+          (!targetJournal || r.journal_id !== targetJournal.id) &&
+          isWepJournal({ id: r.journal_id, name_zh: r.journal_name }),
+      );
+
+      for (const row of diversifyByPaper(exactSem, limit - chosen.length)) {
+        chosen.push({ row, match_tier: 'target_journal', tier_rank: 0 });
+      }
+      if (chosen.length < limit) {
+        const pickedSem = diversifyByJournalAndPaper(nonWepSem, limit - chosen.length, {
+          targetJournalId: targetJournal?.id ?? null,
+          maxPerNonTargetJournal: 2,
+        });
+        for (const row of pickedSem) {
+          const sameGroup = Boolean(
+            targetJournal &&
+              ((targetJournal.journal_group && row.journal_group === targetJournal.journal_group) ||
+                (!targetJournal.journal_group && row.journal_tier === targetJournal.tier)),
+          );
+          chosen.push({
+            row,
+            match_tier: sameGroup ? 'same_journal_group' : 'corpus',
+            tier_rank: sameGroup ? 1 : 2,
+          });
+        }
+      }
+      if (chosen.length < limit && wepSem.length > 0) {
+        for (const row of diversifyByPaper(wepSem, limit - chosen.length)) {
+          chosen.push({
+            row,
+            match_tier: targetJournal ? 'same_journal_group' : 'corpus',
+            tier_rank: targetIsWep ? 0 : 3,
+          });
+        }
+      }
+    }
+  }
+
   const profileBundle = targetJournal ? await getJournalProfileBundle(db, targetJournal.id, { include_stats: false }) : null;
   const activeProfile = profileBundle?.current_profile;
 
@@ -504,9 +654,12 @@ export async function fetchStyleCardsForWriting(db: D1Database, q: FetchWritingC
       : {}),
     cards: chosen.map(({ row, match_tier }) => {
       const cardIsWep = isWepJournal({ id: row.journal_id, name_zh: row.journal_name });
+      const isoHit = cardIsoMap.get(row.id);
       return {
         id: row.id,
         match_tier,
+        ...(isoHit ? { isomorphism_score: isoHit.similarity } : {}),
+        ...(isoHit && isoHit.shared_axes.length > 0 ? { shared_logic_axes: isoHit.shared_axes } : {}),
         ...(!targetIsWep && cardIsWep
           ? {
               register_caution:
