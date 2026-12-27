@@ -13,14 +13,17 @@ import {
   normalizeForStyle,
   splitParagraphs,
 } from '../domain/style-detectors';
+import { buildCoherenceEvidenceMap } from '../domain/manuscript-lint';
 import { clip, parseJson } from '../lib/util';
 import type { SectionType } from '../shared/constants';
 import { SECTION_LABELS, SECTION_TYPES } from '../shared/constants';
 import { findJournalByName } from './journals';
 import { getWritingProject } from './projects';
 import { buildSectionArchitectureBlueprint, loadJournalSectionShareBaseline } from './section-architecture';
+import { listTrustedSources } from './sources';
 import { evaluateDraftStyle, loadProjectAcademicAnchors } from './style-memory';
 import { DomainValidationError } from './theory';
+import type { ExternalBibliography } from './writing';
 
 export interface RelaySectionInput {
   section_key: string;
@@ -576,6 +579,41 @@ export async function diagnoseRelayManuscript(
     }
   }
 
+  let evidenceByCode: ReturnType<typeof buildCoherenceEvidenceMap> | undefined;
+  if (projectId) {
+    const [{ results: rawEvRows }, trustedSources] = await Promise.all([
+      db
+        .prepare(
+          `SELECT code, kind, status, claim_or_summary, source_citation, bib_json
+           FROM evidence_items WHERE project_id = ? ORDER BY id ASC`,
+        )
+        .bind(projectId)
+        .all<{
+          code: string;
+          kind: string;
+          status: string;
+          claim_or_summary: string | null;
+          source_citation: string | null;
+          bib_json: string | null;
+        }>(),
+      listTrustedSources(db, { enabled_only: false }),
+    ]);
+    evidenceByCode = buildCoherenceEvidenceMap(
+      rawEvRows.map((r) => {
+        const bib = parseJson<ExternalBibliography>(r.bib_json ?? '{}', {});
+        return {
+          code: r.code,
+          kind: r.kind,
+          status: r.status,
+          claim_or_summary: r.claim_or_summary,
+          source_citation: r.source_citation,
+          bib_url: bib.url ?? null,
+        };
+      }),
+      trustedSources,
+    );
+  }
+
   const macroCoherence = runMacroManuscriptCoherenceAudit({
     sections: sections.map((s, idx) => ({
       section_key: s.section_key,
@@ -587,6 +625,7 @@ export async function diagnoseRelayManuscript(
     core_concepts: globalConceptPool.slice(0, 18),
     argument_spec: macroSpec,
     section_share_baseline: sectionShareBaseline,
+    evidence_by_code: evidenceByCode,
   });
 
   return {

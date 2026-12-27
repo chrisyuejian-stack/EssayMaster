@@ -2837,6 +2837,16 @@ export async function suggestRewrites(
       .filter((id) => !haveCardIds.has(id));
     if (missingIsoCardIds.length > 0) {
       const journalExpr = 'coalesce(sc.journal_id, p.journal_id)';
+      const extraWhere = [
+        "sc.review_status != 'rejected'",
+        'sc.language = ?',
+        `sc.id IN (${missingIsoCardIds.map(() => '?').join(',')})`,
+      ];
+      const extraBinds: unknown[] = [lang, ...missingIsoCardIds];
+      if (resolvedSectionType) {
+        extraWhere.push('sc.section_type = ?');
+        extraBinds.push(resolvedSectionType);
+      }
       const { results: extraCards } = await db
         .prepare(
           `SELECT sc.id, sc.paper_id, ${journalExpr} AS journal_id, sc.abstract_skeleton, sc.original_excerpt, sc.connectors, sc.usage_notes,
@@ -2849,9 +2859,9 @@ export async function suggestRewrites(
            LEFT JOIN journals j ON j.id = ${journalExpr}
            LEFT JOIN taxonomy_terms t ON t.id = sc.move_term_id
            LEFT JOIN paper_pages pg ON pg.paper_id = sc.paper_id AND pg.pdf_page = sc.excerpt_pdf_page
-           WHERE sc.review_status != 'rejected' AND sc.id IN (${missingIsoCardIds.map(() => '?').join(',')})`,
+           WHERE ${extraWhere.join(' AND ')}`,
         )
-        .bind(...missingIsoCardIds)
+        .bind(...extraBinds)
         .all<SuggestRewriteCardRow>();
       cards.push(...extraCards);
     }
@@ -2895,7 +2905,11 @@ export async function suggestRewrites(
       const secondaryPersonalAdjust = a.preference_score * 0.4 - (conflictsWithTriggered ? 6 : 0);
       return { c, a, cardIsWep, isTarget, isoHit, score: corpusScore + secondaryPersonalAdjust };
     })
-    .sort((x, y) => y.score - x.score);
+    .sort((x, y) => {
+      // 非主投《世经政》时，同构加分不得把 WEP 卡抬进第一示范位；仅当库内没有任何非 WEP 候选时才回退。
+      if (!targetIsWep && x.cardIsWep !== y.cardIsWep) return x.cardIsWep ? 1 : -1;
+      return y.score - x.score;
+    });
 
   const seenMoves = new Set<string>();
   const seenPapers = new Set<string>();

@@ -309,23 +309,61 @@ export async function rebuildSemanticVectors(
   };
 }
 
-/** 若某类实体已有业务数据但尚未建过向量索引（如测试库直插后首次查询），自动即时补齐索引。 */
+const VECTOR_SYNC_SQL: Record<
+  SemanticEntityType,
+  { missingOrStale: string; orphan: string }
+> = {
+  theory_model: {
+    missingOrStale: `SELECT COUNT(*) AS cnt FROM theory_models tm
+      WHERE tm.review_status != 'rejected'
+        AND NOT EXISTS (
+          SELECT 1 FROM semantic_vectors sv
+          WHERE sv.entity_type = 'theory_model' AND sv.entity_id = tm.id
+            AND sv.updated_at >= tm.updated_at
+        )`,
+    orphan: `SELECT COUNT(*) AS cnt FROM semantic_vectors sv
+      WHERE sv.entity_type = 'theory_model'
+        AND NOT EXISTS (
+          SELECT 1 FROM theory_models tm
+          WHERE tm.id = sv.entity_id AND tm.review_status != 'rejected'
+        )`,
+  },
+  discourse_unit: {
+    missingOrStale: `SELECT COUNT(*) AS cnt FROM style_discourse_units du
+      WHERE NOT EXISTS (
+        SELECT 1 FROM semantic_vectors sv
+        WHERE sv.entity_type = 'discourse_unit' AND sv.entity_id = du.id
+          AND sv.updated_at >= du.updated_at
+      )`,
+    orphan: `SELECT COUNT(*) AS cnt FROM semantic_vectors sv
+      WHERE sv.entity_type = 'discourse_unit'
+        AND NOT EXISTS (SELECT 1 FROM style_discourse_units du WHERE du.id = sv.entity_id)`,
+  },
+  style_card: {
+    missingOrStale: `SELECT COUNT(*) AS cnt FROM style_cards sc
+      WHERE sc.review_status != 'rejected'
+        AND NOT EXISTS (
+          SELECT 1 FROM semantic_vectors sv
+          WHERE sv.entity_type = 'style_card' AND sv.entity_id = sc.id
+            AND sv.updated_at >= sc.updated_at
+        )`,
+    orphan: `SELECT COUNT(*) AS cnt FROM semantic_vectors sv
+      WHERE sv.entity_type = 'style_card'
+        AND NOT EXISTS (
+          SELECT 1 FROM style_cards sc
+          WHERE sc.id = sv.entity_id AND sc.review_status != 'rejected'
+        )`,
+  },
+};
+
+/** 若某类实体缺向量、向量过期（原地 UPDATE）或存在孤儿向量（删旧建新后计数碰巧相等），立即重建该类索引。 */
 async function ensureEntityVectorsSynced(db: D1Database, entityType: SemanticEntityType): Promise<void> {
-  const tableMap: Record<SemanticEntityType, string> = {
-    theory_model: "SELECT COUNT(*) AS cnt FROM theory_models WHERE review_status != 'rejected'",
-    discourse_unit: 'SELECT COUNT(*) AS cnt FROM style_discourse_units',
-    style_card: "SELECT COUNT(*) AS cnt FROM style_cards WHERE review_status != 'rejected'",
-  };
-  const [vecRow, srcRow] = await Promise.all([
-    db
-      .prepare('SELECT COUNT(*) AS cnt FROM semantic_vectors WHERE entity_type = ?')
-      .bind(entityType)
-      .first<{ cnt: number }>(),
-    db.prepare(tableMap[entityType]).first<{ cnt: number }>(),
+  const spec = VECTOR_SYNC_SQL[entityType];
+  const [missingRow, orphanRow] = await Promise.all([
+    db.prepare(spec.missingOrStale).first<{ cnt: number }>(),
+    db.prepare(spec.orphan).first<{ cnt: number }>(),
   ]);
-  const vCnt = vecRow?.cnt ?? 0;
-  const sCnt = srcRow?.cnt ?? 0;
-  if (sCnt > 0 && vCnt < sCnt) {
+  if ((missingRow?.cnt ?? 0) > 0 || (orphanRow?.cnt ?? 0) > 0) {
     await rebuildSemanticVectors(db, { entity_types: [entityType] });
   }
 }

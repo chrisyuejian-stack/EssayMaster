@@ -7,7 +7,7 @@ import {
   type PageExcerptSource,
 } from '../domain/excerpt';
 import type { Actor } from '../env';
-import { newId, nowIso, parseJson } from '../lib/util';
+import { d1LikePattern, newId, nowIso, parseJson } from '../lib/util';
 import type { StyleCardPayload } from '../schemas';
 import type { ReviewStatus, SectionType } from '../shared/constants';
 import { activityStmt } from './activity';
@@ -110,7 +110,7 @@ export async function listStyleCards(
   const shortTerms = terms.filter((t) => [...t].length < 3);
 
   for (const term of shortTerms) {
-    const like = `%${term}%`;
+    const like = d1LikePattern(term);
     where.push('(sc.abstract_skeleton LIKE ? OR sc.connectors LIKE ? OR sc.usage_notes LIKE ? OR sc.original_excerpt LIKE ?)');
     params.push(like, like, like, like);
   }

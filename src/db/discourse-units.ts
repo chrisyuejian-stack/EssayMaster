@@ -644,9 +644,15 @@ export async function fetchDiscourseUnitsForWriting(
       .map((h) => h.entity_id)
       .filter((id) => !haveIds.has(id));
     if (missingIsoIds.length > 0) {
+      const extraWhere = ['du.language = ?', `du.id IN (${missingIsoIds.map(() => '?').join(',')})`];
+      const extraBinds: unknown[] = [lang, ...missingIsoIds];
+      if (q.section_type) {
+        extraWhere.push('du.section_type = ?');
+        extraBinds.push(q.section_type);
+      }
       const { results: extraRows } = await db
-        .prepare(`${selectCols} WHERE du.id IN (${missingIsoIds.map(() => '?').join(',')})`)
-        .bind(...missingIsoIds)
+        .prepare(`${selectCols} WHERE ${extraWhere.join(' AND ')}`)
+        .bind(...extraBinds)
         .all<RawDiscourseUnitRow>();
       rawRows.push(...extraRows);
     }

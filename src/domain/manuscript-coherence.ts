@@ -131,23 +131,101 @@ function countSub(haystack: string, needle: string): number {
   return n;
 }
 
-function extractMatchAnchorTokens(label: string): string[] {
-  const cleaned = label
+const COMPETING_DISCOURSE_PREFIX_RE =
+  /^(?:既有研究提出|既有研究认为|既有文献提出|传统观点认为|有观点认为|一种观点认为|学界通常认为)/;
+
+function stripCompetingDiscoursePrefix(label: string): string {
+  return label.replace(COMPETING_DISCOURSE_PREFIX_RE, '').trim();
+}
+
+function cleanTargetLabel(label: string): string {
+  return stripCompetingDiscoursePrefix(label)
     .replace(/[“”"「」『』（）()【】[\]]/g, ' ')
     .replace(/(?:假说|视角|解释|理论|路径|模型|机制|框架|观点|论)$/g, '')
+    .replace(/^(?:单纯依赖|仅仅依靠|完全依赖|一味强调)/, '')
     .trim();
+}
+
+function extractMatchAnchorTokens(label: string): string[] {
+  const cleaned = cleanTargetLabel(label);
   const tokens: string[] = [];
   if (cleaned.length >= 2 && cleaned.length <= 10) tokens.push(cleaned);
-  const hanChunks = cleaned.match(/[\u4e00-\u9fff]{2,12}/g) ?? [];
+  const hanChunks = cleaned.match(/[\u4e00-\u9fff]{2,}/g) ?? [];
   for (const chunk of hanChunks) {
-    if (chunk.length >= 2 && chunk.length <= 6) {
+    if (chunk.length >= 2 && chunk.length <= 10) {
       tokens.push(chunk);
-    } else if (chunk.length > 6) {
-      tokens.push(chunk.slice(0, 4), chunk.slice(-4));
+    } else if (chunk.length > 10) {
+      // 长描述性靶点改用重叠四字词根，避免只取首尾四字导致真实回扣被判“立靶未打”，
+      // 同时避免切出“市场/外部”这类过宽二字词造成假闭合。
+      for (let i = 0; i <= chunk.length - 4; i++) {
+        const gram = chunk.slice(i, i + 4);
+        if (/[的了和与及或在]/.test(gram)) continue;
+        tokens.push(gram);
+      }
     }
   }
-  const stop = new Set(['既有研究', '传统解释', '单一因素', '外部因素', '国内因素', '核心机制', '传导机制']);
-  return [...new Set(tokens.filter((t) => t.length >= 2 && !stop.has(t)))];
+  const stop = new Set([
+    '既有研究',
+    '传统解释',
+    '单一因素',
+    '外部因素',
+    '国内因素',
+    '核心机制',
+    '传导机制',
+    '市场',
+    '外部',
+    '内部',
+    '依赖',
+    '替代',
+    '观点',
+  ]);
+  return [...new Set(tokens.filter((t) => t.length >= 2 && t.length <= 12 && !stop.has(t)))];
+}
+
+const CLAIM_BEARING_SPAN_RE = /(?:替代|弥补|依赖|即可|难以|无法|不足以|不能仅|单向|决定)/;
+
+/** 短标签仍按词根命中；长描述性靶点必须出现带论断谓语的 ≥6 字回扣，避免“外部商业航天”这类议题名词短语被当成已经打靶。机制步骤不套用竞争性解释的论断谓语门槛。 */
+function targetAnsweredInText(target: string, text: string, mode: 'competing' | 'mechanism' = 'competing'): boolean {
+  const cleaned = cleanTargetLabel(target);
+  const canonical = stripCompetingDiscoursePrefix(target);
+  if (canonical.length >= 3 && text.includes(canonical)) return true;
+  if (cleaned.length >= 4 && text.includes(cleaned)) return true;
+  if (cleaned.length <= 10) {
+    const anchors = extractMatchAnchorTokens(target);
+    return anchors.some((tok) => text.includes(tok));
+  }
+  const maxSpan = Math.min(cleaned.length, 12);
+  for (let n = maxSpan; n >= 6; n--) {
+    for (let i = 0; i <= cleaned.length - n; i++) {
+      const span = cleaned.slice(i, i + n);
+      if (/[的了]/.test(span)) continue;
+      if (mode === 'competing' && !CLAIM_BEARING_SPAN_RE.test(span)) continue;
+      if (text.includes(span)) return true;
+    }
+  }
+  return false;
+}
+
+function isNoisyExtractedMechanismFragment(fragment: string): boolean {
+  return /(?:经由|依托|通过)/.test(fragment);
+}
+
+function normalizeExtractedMechanismFragment(fragment: string): string {
+  return fragment.replace(/的中介$/, '').trim();
+}
+
+/** 去掉围栏代码、行内代码、图片与 Markdown 表格，并把链接还原为可见文本，避免 markup 干扰概念追踪。 */
+function proseForConceptScan(md: string): string {
+  return md
+    .replace(/\r\n/g, '\n')
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/~~~[\s\S]*?~~~/g, ' ')
+    .replace(/`[^`\n]+`/g, ' ')
+    .replace(/!\[[^\]]*\]\([^)]+\)/g, ' ')
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/\[([^\]]+)\]\[[^\]]*\]/g, '$1')
+    .replace(/^\s*\|.*\|\s*$/gm, ' ')
+    .replace(/^\s*\|?[\s:|-]+\|[\s:|-]*$/gm, ' ');
 }
 
 // ---------------------------------------------------------------------------
@@ -191,18 +269,23 @@ export function auditMacroArgumentClosure(
 
   // 1a. 竞争性解释“立靶未打”检测
   const competingCandidates: string[] = [...(spec.competing_explanations ?? [])];
-  for (const m of setupText.matchAll(/(?:相较于|不同于|有别于|既有研究多从|传统的?|单一的?)?[“「]?([\u4e00-\u9fff]{2,10}(?:决定论|霸权论|衰退论|依附论|均势论|威慑论|扩散论|制度论|惰性论|假说))[”」]?/g)) {
+  for (const m of setupText.matchAll(/(?:相较于|不同于|有别于|既有研究多从|既有研究提出|传统的?|单一的?)?[“「]?([\u4e00-\u9fff]{2,10}(?:决定论|霸权论|衰退论|依附论|均势论|威慑论|扩散论|制度论|惰性论|假说))[”」]?/g)) {
     if (m[1]) competingCandidates.push(m[1]);
   }
-  const uniqCompeting = [...new Set(competingCandidates.map((c) => c.trim()).filter((c) => c.length >= 3 && c.length <= 28))].slice(0, 8);
+  const uniqCompeting = [
+    ...new Set(
+      competingCandidates
+        .map((c) => stripCompetingDiscoursePrefix(c.trim()))
+        .filter((c) => c.length >= 3 && c.length <= 28),
+    ),
+  ].slice(0, 8);
   const unclosedCompeting: string[] = [];
 
   if (countChars(verifyCloseText) >= 40) {
     for (const target of uniqCompeting) {
       const anchors = extractMatchAnchorTokens(target);
-      if (anchors.length === 0) continue;
-      const hitInClosure = anchors.some((tok) => verifyCloseText.includes(tok));
-      if (!hitInClosure) {
+      if (anchors.length === 0 && cleanTargetLabel(target).length < 4) continue;
+      if (!targetAnsweredInText(target, verifyCloseText)) {
         unclosedCompeting.push(target);
       }
     }
@@ -226,7 +309,9 @@ export function auditMacroArgumentClosure(
     .map((s) => s.content_md)
     .join('\n');
   for (const m of theoryText.matchAll(/(?:经由|依托|通过)[“「]?([\u4e00-\u9fff]{3,10})(?:的)?(?:中介|筛选|传导|过滤|挤出|锁定)[”」]?/g)) {
-    if (m[1]) mechCandidates.push(m[1]);
+    if (!m[1] || isNoisyExtractedMechanismFragment(m[1])) continue;
+    const normalized = normalizeExtractedMechanismFragment(m[1]);
+    if (normalized.length >= 3) mechCandidates.push(normalized);
   }
   const uniqMech = [...new Set(mechCandidates.map((c) => c.trim()).filter((c) => c.length >= 3 && c.length <= 28))].slice(0, 8);
   const unlandedMech: string[] = [];
@@ -234,9 +319,8 @@ export function auditMacroArgumentClosure(
   if (empiricalSecs.length > 0 && countChars(empiricalText) >= 40) {
     for (const step of uniqMech) {
       const anchors = extractMatchAnchorTokens(step);
-      if (anchors.length === 0) continue;
-      const landed = anchors.some((tok) => empiricalText.includes(tok));
-      if (!landed) {
+      if (anchors.length === 0 && cleanTargetLabel(step).length < 4) continue;
+      if (!targetAnsweredInText(step, empiricalText, 'mechanism')) {
         unlandedMech.push(step);
       }
     }
@@ -473,8 +557,8 @@ export function auditConceptDrift(
     laterSecs = nonEmpty.slice(mid);
   }
 
-  const setupJoined = setupSecs.map((s) => s.content_md).join('\n');
-  const laterJoined = laterSecs.map((s) => s.content_md).join('\n');
+  const setupJoined = setupSecs.map((s) => proseForConceptScan(s.content_md)).join('\n');
+  const laterJoined = laterSecs.map((s) => proseForConceptScan(s.content_md)).join('\n');
 
   // 3a. 核心概念立论后中途断层失踪检测
   const quotedInSetup: string[] = [];
@@ -485,7 +569,13 @@ export function auditConceptDrift(
     ...new Set(
       [...seedConcepts, ...quotedInSetup]
         .map((c) => c.trim())
-        .filter((c) => c.length >= 3 && c.length <= 14 && !/[，。；、\s]/.test(c)),
+        .filter((c) => {
+          if (c.length < 3 || c.length > 48) return false;
+          if (/[，。；、]/.test(c)) return false;
+          // 中文概念保持紧凑；英文多种子允许空格，避免 capability differentiation 被整词丢弃。
+          if (/[\u4e00-\u9fff]/.test(c) && /\s/.test(c)) return false;
+          return true;
+        }),
     ),
   ].slice(0, 18);
 
@@ -495,7 +585,7 @@ export function auditConceptDrift(
       let setupHits = 0;
       const hitKeys: string[] = [];
       for (const s of setupSecs) {
-        const c = countSub(s.content_md, concept);
+        const c = countSub(proseForConceptScan(s.content_md), concept);
         if (c > 0) {
           setupHits += c;
           hitKeys.push(s.section_key);
@@ -524,9 +614,10 @@ export function auditConceptDrift(
     const activeScholarly = rule.scholarly.find((term) => setupJoined.includes(term));
     if (!activeScholarly) continue;
     for (const sec of laterSecs) {
-      const hasAnyScholarly = rule.scholarly.some((term) => sec.content_md.includes(term));
+      const prose = proseForConceptScan(sec.content_md);
+      const hasAnyScholarly = rule.scholarly.some((term) => prose.includes(term));
       if (hasAnyScholarly) continue;
-      const m = rule.colloquial_substitutes.exec(sec.content_md);
+      const m = rule.colloquial_substitutes.exec(prose);
       if (m?.[0]) {
         colloquialDrifts.push({
           scholarly_concept: activeScholarly,
@@ -563,7 +654,38 @@ const OVERCLAIM_TRIGGER_RE =
   /(?:彻底(?:扭转|打破|瓦解|解决|摆脱|消除|重塑|终结|摧毁)|全面(?:实现|建成|取代|瓦解|崩溃|掌控|重塑)|完全(?:摆脱|消除|掌控|重塑|失效|瓦解)|根本上(?:扭转|解决|重塑|改变|打破)|已成定局|毫无悬念|不可逆转地|唯一(?:动因|原因|决定因素|解释)|必然导致|足以证明|真实意图在于彻底)/;
 
 const NEGATED_OR_HEDGED_GUARD_RE =
-  /(?:并未|未能|未曾|难以|无法|不能|尚未|远未|绝非|并非|不足以|未必|不可能|很难|怎能|岂能)[^，。！？；]{0,10}(?:彻底|全面|完全|根本上|唯一|必然|足以证明)|尚不足以证明|并非唯一/;
+  /(?:并未|未能|未曾|难以|无法|不能|尚未|远未|绝非|并非|不足以|未必|不可能|很难|怎能|岂能)[^，。！？；]{0,16}(?:彻底|全面|完全|根本上|唯一|必然|足以证明)|尚不足以证明|并非唯一|是否足以证明|能否证明/;
+
+const EPISTEMIC_QUESTION_OR_DOUBT_RE =
+  /(?:是否|能否|可否|难道|何以)[^。！？?]{0,28}(?:足以证明|彻底|全面|完全|必然)|(?:彻底|全面|完全|足以证明)[^。！？?]{0,24}(?:仍存疑问|尚待检验|值得商榷)|仍存疑问/;
+
+function stripQuotedSpans(sentence: string): string {
+  return sentence
+    .replace(/[“「『][^”」』]{1,120}[”」』]/g, ' ')
+    .replace(/[‘][^’]{1,120}[’]/g, ' ')
+    .replace(/"[^"]{1,120}"/g, ' ')
+    .replace(/'[^']{1,120}'/g, ' ');
+}
+
+const REPORTED_OR_CRITIQUED_QUOTE_RE =
+  /(?:宣称|声称|扬言|报道称|公报称|官员|官方|媒体报道|这一说法|该说法|这一判断|该判断|误当作|混淆了|报告写道|写道|报告称|报告指出)/;
+
+const AUTHOR_ENDORSED_QUOTE_RE =
+  /(?:本文|笔者|本研究|核心判断|我们的判断|可以认定|作者认为)/;
+
+/** 引语中的绝对化表述：作者转述/批评时豁免，作者自己背书的加引号判断仍计入。 */
+function textForOverclaimScan(sentence: string): string {
+  const stripped = stripQuotedSpans(sentence);
+  const triggerInFull = OVERCLAIM_TRIGGER_RE.test(sentence);
+  OVERCLAIM_TRIGGER_RE.lastIndex = 0;
+  const triggerOutsideQuotes = OVERCLAIM_TRIGGER_RE.test(stripped);
+  OVERCLAIM_TRIGGER_RE.lastIndex = 0;
+  if (!triggerInFull) return stripped;
+  if (triggerOutsideQuotes) return sentence;
+  if (AUTHOR_ENDORSED_QUOTE_RE.test(sentence)) return sentence;
+  if (REPORTED_OR_CRITIQUED_QUOTE_RE.test(sentence)) return stripped;
+  return sentence;
+}
 
 const PRIMARY_DESIGNATOR_HINT_RE =
   /(?:法案|总统令|行政令|决议|白皮书|公报|预算|统计|年鉴|条款|第\s*\d+\s*(?:号|条)|《[^》]{2,36}》)/;
@@ -572,11 +694,20 @@ const MEDIA_CITATION_HINT_RE =
   /(?:新华网|人民网|环球网|参考消息|路透社|彭博|纽约时报|华盛顿邮报|金融时报|卫报|塔斯社|俄新社|卫星通讯社|Reuters|Bloomberg|New York Times|Washington Post|Financial Times|TASS|Sputnik|BBC|CNN)/i;
 
 function splitAuditSentences(md: string): string[] {
-  return md
+  const raw = md
     .replace(/\r\n/g, '\n')
     .split(/(?<=[。！？!?])\s*|\n+/)
     .map((s) => s.trim())
-    .filter((s) => s.length >= 12 && !s.startsWith('#'));
+    .filter(Boolean);
+  const merged: string[] = [];
+  for (const part of raw) {
+    if (merged.length > 0 && /^\[\[(?:[^\]]+)\]\]/.test(part)) {
+      merged[merged.length - 1] = `${merged[merged.length - 1]}${part}`;
+    } else {
+      merged.push(part);
+    }
+  }
+  return merged.filter((s) => s.length >= 12 && !s.startsWith('#'));
 }
 
 export function auditEpistemicOverclaims(
@@ -594,8 +725,10 @@ export function auditEpistemicOverclaims(
     const sentences = splitAuditSentences(sec.content_md);
 
     for (const sent of sentences) {
-      if (NEGATED_OR_HEDGED_GUARD_RE.test(sent)) continue;
-      const m = OVERCLAIM_TRIGGER_RE.exec(sent);
+      if (NEGATED_OR_HEDGED_GUARD_RE.test(sent) || EPISTEMIC_QUESTION_OR_DOUBT_RE.test(sent)) continue;
+      const scanText = textForOverclaimScan(sent);
+      const m = OVERCLAIM_TRIGGER_RE.exec(scanText);
+      OVERCLAIM_TRIGGER_RE.lastIndex = 0;
       if (!m?.[0]) continue;
       const phrase = m[0];
 
@@ -870,7 +1003,8 @@ const ATTRIBUTION_FAMILIES: readonly AttributionFamilySpec[] = [
       exceptions: '“并未彻底/难以全面/尚未完全”等否定边界限定句除外',
       detector: {
         type: 'regex',
-        pattern: '彻底(?:扭转|打破|解决|摆脱)|全面(?:实现|取代|瓦解)|完全(?:摆脱|掌控|消除)|必然导致',
+        pattern:
+          '(?<!(?:并未|未能|未曾|难以|无法|不能|尚未|远未|绝非|并非|很难|是否))(?:彻底(?:扭转|打破|解决|摆脱)|全面(?:实现|取代|瓦解)|完全(?:摆脱|掌控|消除)|必然导致)',
         min_in_window: 1,
         window_chars: 240,
       },

@@ -190,7 +190,7 @@ export const ISOMORPHISM_AXES: IsomorphismAxisDef[] = [
     index: 27,
     kind: 'rhetorical_bone',
     label: '必要条件与阈值触发骨型（唯有……方能 / 一旦……便）',
-    re: /(?:唯有(?:当|通过|依托|经由)?[^。]{2,42}(?:方能|才)|一旦[^，。]{2,32}(?:越过|突破|丧失|解除)[^。]{2,36}(?:便|将|势必)|only when|once .* threshold)/gi,
+    re: /(?:唯有(?:当|通过|依托|经由)?[^。]{2,42}(?:方能|才)|一旦[^，。]{2,32}(?:越过|突破|丧失|解除)[^。]{2,36}(?:便|将|势必)|only when|once .{0,48} threshold)/gi,
   },
   {
     index: 28,
@@ -332,8 +332,13 @@ export interface EncodedIsomorphismVector {
 /**
  * 将任意学术文本（理论模型因果链、段落句群骨架或待改写正文）编码为 256 维去事实化同构向量。
  */
+const MAX_ISO_ENCODE_CHARS = 8000;
+
 export function encodeIsomorphismVector(rawText: string, extraStructuralHints = ''): EncodedIsomorphismVector {
-  const combinedRaw = `${rawText} ${extraStructuralHints}`.replace(TEMPLATE_BOILERPLATE_STRIP_RE, ' ').trim();
+  const combinedRaw = `${rawText} ${extraStructuralHints}`
+    .replace(TEMPLATE_BOILERPLATE_STRIP_RE, ' ')
+    .trim()
+    .slice(0, MAX_ISO_ENCODE_CHARS);
   const defact = defactualizeForIsomorphism(combinedRaw);
   const floatVec = new Float32Array(SEMANTIC_VECTOR_DIM);
 

@@ -377,6 +377,59 @@ const EN_AI_CLICHES = [
   "in today's world",
 ];
 
+const EVIDENCE_TIER_RANK: Record<string, number> = {
+  tier1_official: 0,
+  tier2_scholarly_thinktank: 1,
+  tier3_media: 2,
+  unlisted: 3,
+  blocked: 4,
+};
+
+/** 综合 source_citation 与 bib_url 判定证据层级：跳过 unlisted，取已识别信源中的最高权威层级。 */
+export function resolveEvidenceEffectiveTier(
+  sourceCitation: string | null | undefined,
+  bibUrl: string | null | undefined,
+  trustedSources: TrustedSourceRow[] | null | undefined,
+): string | null {
+  if (!trustedSources || trustedSources.length === 0) return null;
+  const urls = [...new Set([...extractUrlsFromText(sourceCitation), ...(bibUrl?.trim() ? [bibUrl.trim()] : [])])];
+  let best: string | null = null;
+  for (const u of urls) {
+    const evaluated = evaluateUrlAgainstWhitelist(u, trustedSources);
+    const tier = evaluated.effective_tier;
+    if (!tier) continue;
+    if (best == null || (EVIDENCE_TIER_RANK[tier] ?? 9) < (EVIDENCE_TIER_RANK[best] ?? 9)) {
+      best = tier;
+    }
+  }
+  return best;
+}
+
+export function buildCoherenceEvidenceMap(
+  evidence: Array<{
+    code: string;
+    kind: string;
+    status: string;
+    source_citation: string | null;
+    claim_or_summary?: string | null;
+    bib_url?: string | null;
+  }>,
+  trustedSources: TrustedSourceRow[] | null | undefined,
+): Map<string, CoherenceEvidenceBinding> {
+  const coherenceEvMap = new Map<string, CoherenceEvidenceBinding>();
+  for (const e of evidence) {
+    coherenceEvMap.set(e.code.toUpperCase(), {
+      code: e.code.toUpperCase(),
+      kind: e.kind,
+      status: e.status,
+      source_citation: e.source_citation,
+      claim_or_summary: e.claim_or_summary ?? null,
+      effective_tier: resolveEvidenceEffectiveTier(e.source_citation, e.bib_url, trustedSources),
+    });
+  }
+  return coherenceEvMap;
+}
+
 export function runDeterministicManuscriptLint(input: RunManuscriptLintInput): ManuscriptLintResult {
   const issues: LintIssue[] = [];
 
@@ -944,28 +997,7 @@ export function runDeterministicManuscriptLint(input: RunManuscriptLintInput): M
   }
 
   // 8. P5.7 统稿级跨节论证靶点闭合、分刊章节篇幅配比、核心概念漂移与证据效力过载体检（仅在统稿阶段运行，零硬阻断）
-  const coherenceEvMap = new Map<string, CoherenceEvidenceBinding>();
-  for (const e of input.evidence) {
-    let effTier: string | null = null;
-    if (input.trusted_sources && input.trusted_sources.length > 0) {
-      const urls = [...new Set([...extractUrlsFromText(e.source_citation), ...(e.bib_url?.trim() ? [e.bib_url.trim()] : [])])];
-      for (const u of urls) {
-        const evaluated = evaluateUrlAgainstWhitelist(u, input.trusted_sources);
-        if (evaluated.effective_tier) {
-          effTier = evaluated.effective_tier;
-          break;
-        }
-      }
-    }
-    coherenceEvMap.set(e.code.toUpperCase(), {
-      code: e.code.toUpperCase(),
-      kind: e.kind,
-      status: e.status,
-      source_citation: e.source_citation,
-      claim_or_summary: e.claim_or_summary ?? null,
-      effective_tier: effTier,
-    });
-  }
+  const coherenceEvMap = buildCoherenceEvidenceMap(input.evidence, input.trusted_sources);
 
   const wordMap = new Map(sectionBreakdown.map((b) => [b.section_key, b.word_count]));
   const macroCoherence = runMacroManuscriptCoherenceAudit({
