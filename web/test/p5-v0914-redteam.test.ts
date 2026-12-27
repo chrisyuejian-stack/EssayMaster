@@ -414,6 +414,47 @@ describe('P5 v0.9.14 红队回归：同构检索隔离、统稿语义边界、LI
     expect(prefixed.summary.competing_targets_checked).not.toContain('既有研究提出技术决定论');
     expect(prefixed.summary.unclosed_competing_targets).toEqual([]);
 
+    const mech = '外部冲击经由国内制度筛选改变政策响应的中介环节';
+    const landed = auditMacroArgumentClosure(
+      [
+        {
+          section_key: 's1',
+          heading: '理论',
+          section_type: 'theory_framework',
+          content_md: `本文提出${mech}。经由外部冲击经由国内制度筛选，政策响应随之变化。补充足够字数以满足闭合文本门槛。`.repeat(2),
+        },
+        {
+          section_key: 's2',
+          heading: '案例',
+          section_type: 'case_tracing',
+          content_md: '案例显示国内制度筛选改变了政策响应，中介环节得到过程证据支持。补充足够字数以满足闭合文本门槛。'.repeat(2),
+        },
+      ],
+      { mechanism_steps: [mech] },
+    );
+    expect(landed.summary.mechanism_steps_checked).toContain(mech);
+    expect(landed.summary.mechanism_steps_checked).not.toContain('外部冲击经由国内制度');
+    expect(landed.summary.unlanded_mechanism_steps).not.toContain(mech);
+
+    const absentMech = auditMacroArgumentClosure(
+      [
+        {
+          section_key: 's1',
+          heading: '理论',
+          section_type: 'theory_framework',
+          content_md: `本文提出${mech}。补充足够字数以满足闭合文本门槛。`.repeat(2),
+        },
+        {
+          section_key: 's2',
+          heading: '案例',
+          section_type: 'case_tracing',
+          content_md: '案例只罗列年度发射次数与发射场建设，没有展开该中介过程。补充足够字数以满足闭合文本门槛。'.repeat(2),
+        },
+      ],
+      { mechanism_steps: [mech] },
+    );
+    expect(absentMech.summary.unlanded_mechanism_steps).toContain(mech);
+
     const quoted = auditEpistemicOverclaims([
       {
         section_key: 's2',
@@ -423,6 +464,16 @@ describe('P5 v0.9.14 红队回归：同构检索隔离、统稿语义边界、LI
       },
     ]);
     expect(quoted.items).toEqual([]);
+
+    const reportWrote = auditEpistemicOverclaims([
+      {
+        section_key: 's2',
+        heading: '案例',
+        section_type: 'case_tracing',
+        content_md: '报告写道“该国已彻底打破封锁”，随后列出相反的交付数据。',
+      },
+    ]);
+    expect(reportWrote.items).toEqual([]);
 
     const endorsedQuoted = auditEpistemicOverclaims([
       {

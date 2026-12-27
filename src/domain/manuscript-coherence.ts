@@ -184,8 +184,8 @@ function extractMatchAnchorTokens(label: string): string[] {
 
 const CLAIM_BEARING_SPAN_RE = /(?:替代|弥补|依赖|即可|难以|无法|不足以|不能仅|单向|决定)/;
 
-/** 短标签仍按词根命中；长描述性靶点必须出现带论断谓语的 ≥6 字回扣，避免“外部商业航天”这类议题名词短语被当成已经打靶。 */
-function targetAnsweredInText(target: string, text: string): boolean {
+/** 短标签仍按词根命中；长描述性靶点必须出现带论断谓语的 ≥6 字回扣，避免“外部商业航天”这类议题名词短语被当成已经打靶。机制步骤不套用竞争性解释的论断谓语门槛。 */
+function targetAnsweredInText(target: string, text: string, mode: 'competing' | 'mechanism' = 'competing'): boolean {
   const cleaned = cleanTargetLabel(target);
   const canonical = stripCompetingDiscoursePrefix(target);
   if (canonical.length >= 3 && text.includes(canonical)) return true;
@@ -199,11 +199,15 @@ function targetAnsweredInText(target: string, text: string): boolean {
     for (let i = 0; i <= cleaned.length - n; i++) {
       const span = cleaned.slice(i, i + n);
       if (/[的了]/.test(span)) continue;
-      if (!CLAIM_BEARING_SPAN_RE.test(span)) continue;
+      if (mode === 'competing' && !CLAIM_BEARING_SPAN_RE.test(span)) continue;
       if (text.includes(span)) return true;
     }
   }
   return false;
+}
+
+function isNoisyExtractedMechanismFragment(fragment: string): boolean {
+  return /(?:经由|依托|通过)/.test(fragment);
 }
 
 /** 去掉围栏代码、行内代码、图片与 Markdown 表格，并把链接还原为可见文本，避免 markup 干扰概念追踪。 */
@@ -301,7 +305,7 @@ export function auditMacroArgumentClosure(
     .map((s) => s.content_md)
     .join('\n');
   for (const m of theoryText.matchAll(/(?:经由|依托|通过)[“「]?([\u4e00-\u9fff]{3,10})(?:的)?(?:中介|筛选|传导|过滤|挤出|锁定)[”」]?/g)) {
-    if (m[1]) mechCandidates.push(m[1]);
+    if (m[1] && !isNoisyExtractedMechanismFragment(m[1])) mechCandidates.push(m[1]);
   }
   const uniqMech = [...new Set(mechCandidates.map((c) => c.trim()).filter((c) => c.length >= 3 && c.length <= 28))].slice(0, 8);
   const unlandedMech: string[] = [];
@@ -310,7 +314,7 @@ export function auditMacroArgumentClosure(
     for (const step of uniqMech) {
       const anchors = extractMatchAnchorTokens(step);
       if (anchors.length === 0 && cleanTargetLabel(step).length < 4) continue;
-      if (!targetAnsweredInText(step, empiricalText)) {
+      if (!targetAnsweredInText(step, empiricalText, 'mechanism')) {
         unlandedMech.push(step);
       }
     }
@@ -658,7 +662,7 @@ function stripQuotedSpans(sentence: string): string {
 }
 
 const REPORTED_OR_CRITIQUED_QUOTE_RE =
-  /(?:宣称|声称|扬言|报道称|公报称|官员|官方|媒体报道|这一说法|该说法|这一判断|该判断|误当作|混淆了)/;
+  /(?:宣称|声称|扬言|报道称|公报称|官员|官方|媒体报道|这一说法|该说法|这一判断|该判断|误当作|混淆了|报告写道|写道|报告称|报告指出)/;
 
 const AUTHOR_ENDORSED_QUOTE_RE =
   /(?:本文|笔者|本研究|核心判断|我们的判断|可以认定|作者认为)/;
