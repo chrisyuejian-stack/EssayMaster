@@ -211,7 +211,7 @@ function isNoisyExtractedMechanismFragment(fragment: string): boolean {
 }
 
 function normalizeExtractedMechanismFragment(fragment: string): string {
-  return fragment.replace(/(?:的)?中介$/, '').trim();
+  return fragment.replace(/的中介$/, '').trim();
 }
 
 /** 去掉围栏代码、行内代码、图片与 Markdown 表格，并把链接还原为可见文本，避免 markup 干扰概念追踪。 */
@@ -313,9 +313,7 @@ export function auditMacroArgumentClosure(
     const normalized = normalizeExtractedMechanismFragment(m[1]);
     if (normalized.length >= 3) mechCandidates.push(normalized);
   }
-  const uniqMech = [
-    ...new Set(mechCandidates.map((c) => normalizeExtractedMechanismFragment(c.trim())).filter((c) => c.length >= 3 && c.length <= 28)),
-  ].slice(0, 8);
+  const uniqMech = [...new Set(mechCandidates.map((c) => c.trim()).filter((c) => c.length >= 3 && c.length <= 28))].slice(0, 8);
   const unlandedMech: string[] = [];
 
   if (empiricalSecs.length > 0 && countChars(empiricalText) >= 40) {

@@ -490,6 +490,46 @@ describe('P5 v0.9.14 红队回归：同构检索隔离、统稿语义边界、LI
     ]);
     expect(extractedAbsent.summary.unlanded_mechanism_steps).toContain('国内制度筛选');
 
+    const namedZhongjieAbsent = auditMacroArgumentClosure(
+      [
+        {
+          section_key: 's1',
+          heading: '理论',
+          section_type: 'theory_framework',
+          content_md: '本文提出制度中介作为核心机制。补充足够字数以满足闭合文本门槛。'.repeat(2),
+        },
+        {
+          section_key: 's2',
+          heading: '案例',
+          section_type: 'case_tracing',
+          content_md: '案例只讨论一般背景，没有追踪该机制。补充足够字数以满足闭合文本门槛。'.repeat(2),
+        },
+      ],
+      { mechanism_steps: ['制度中介'] },
+    );
+    expect(namedZhongjieAbsent.summary.mechanism_steps_checked).toEqual(['制度中介']);
+    expect(namedZhongjieAbsent.summary.unlanded_mechanism_steps).toEqual(['制度中介']);
+
+    const domesticZhongjie = auditMacroArgumentClosure(
+      [
+        {
+          section_key: 's1',
+          heading: '理论',
+          section_type: 'theory_framework',
+          content_md: '本文提出国内制度中介作为核心机制。补充足够字数以满足闭合文本门槛。'.repeat(2),
+        },
+        {
+          section_key: 's2',
+          heading: '案例',
+          section_type: 'case_tracing',
+          content_md: '案例讨论了国内制度的一般背景，但没有追踪该中介。补充足够字数以满足闭合文本门槛。'.repeat(2),
+        },
+      ],
+      { mechanism_steps: ['国内制度中介'] },
+    );
+    expect(domesticZhongjie.summary.mechanism_steps_checked).toEqual(['国内制度中介']);
+    expect(domesticZhongjie.summary.unlanded_mechanism_steps).toEqual(['国内制度中介']);
+
     const quoted = auditEpistemicOverclaims([
       {
         section_key: 's2',
