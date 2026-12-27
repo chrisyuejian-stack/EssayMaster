@@ -131,8 +131,15 @@ function countSub(haystack: string, needle: string): number {
   return n;
 }
 
+const COMPETING_DISCOURSE_PREFIX_RE =
+  /^(?:既有研究提出|既有研究认为|既有文献提出|传统观点认为|有观点认为|一种观点认为|学界通常认为)/;
+
+function stripCompetingDiscoursePrefix(label: string): string {
+  return label.replace(COMPETING_DISCOURSE_PREFIX_RE, '').trim();
+}
+
 function cleanTargetLabel(label: string): string {
-  return label
+  return stripCompetingDiscoursePrefix(label)
     .replace(/[“”"「」『』（）()【】[\]]/g, ' ')
     .replace(/(?:假说|视角|解释|理论|路径|模型|机制|框架|观点|论)$/g, '')
     .replace(/^(?:单纯依赖|仅仅依靠|完全依赖|一味强调)/, '')
@@ -175,10 +182,13 @@ function extractMatchAnchorTokens(label: string): string[] {
   return [...new Set(tokens.filter((t) => t.length >= 2 && t.length <= 12 && !stop.has(t)))];
 }
 
-/** 短标签仍按词根命中；长描述性靶点必须出现 ≥6 字连续回扣，避免“商业航天/军用缺口”这类议题名词被当成已经打靶。 */
+const CLAIM_BEARING_SPAN_RE = /(?:替代|弥补|依赖|即可|难以|无法|不足以|不能仅|单向|决定)/;
+
+/** 短标签仍按词根命中；长描述性靶点必须出现带论断谓语的 ≥6 字回扣，避免“外部商业航天”这类议题名词短语被当成已经打靶。 */
 function targetAnsweredInText(target: string, text: string): boolean {
   const cleaned = cleanTargetLabel(target);
-  if (target.length >= 3 && text.includes(target)) return true;
+  const canonical = stripCompetingDiscoursePrefix(target);
+  if (canonical.length >= 3 && text.includes(canonical)) return true;
   if (cleaned.length >= 4 && text.includes(cleaned)) return true;
   if (cleaned.length <= 10) {
     const anchors = extractMatchAnchorTokens(target);
@@ -189,13 +199,14 @@ function targetAnsweredInText(target: string, text: string): boolean {
     for (let i = 0; i <= cleaned.length - n; i++) {
       const span = cleaned.slice(i, i + n);
       if (/[的了]/.test(span)) continue;
+      if (!CLAIM_BEARING_SPAN_RE.test(span)) continue;
       if (text.includes(span)) return true;
     }
   }
   return false;
 }
 
-/** 去掉围栏代码、行内代码与图片，并把 Markdown 链接还原为可见文本，避免 markup 干扰概念追踪。 */
+/** 去掉围栏代码、行内代码、图片与 Markdown 表格，并把链接还原为可见文本，避免 markup 干扰概念追踪。 */
 function proseForConceptScan(md: string): string {
   return md
     .replace(/\r\n/g, '\n')
@@ -204,7 +215,9 @@ function proseForConceptScan(md: string): string {
     .replace(/`[^`\n]+`/g, ' ')
     .replace(/!\[[^\]]*\]\([^)]+\)/g, ' ')
     .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
-    .replace(/\[([^\]]+)\]\[[^\]]*\]/g, '$1');
+    .replace(/\[([^\]]+)\]\[[^\]]*\]/g, '$1')
+    .replace(/^\s*\|.*\|\s*$/gm, ' ')
+    .replace(/^\s*\|?[\s:|-]+\|[\s:|-]*$/gm, ' ');
 }
 
 // ---------------------------------------------------------------------------
@@ -248,10 +261,16 @@ export function auditMacroArgumentClosure(
 
   // 1a. 竞争性解释“立靶未打”检测
   const competingCandidates: string[] = [...(spec.competing_explanations ?? [])];
-  for (const m of setupText.matchAll(/(?:相较于|不同于|有别于|既有研究多从|传统的?|单一的?)?[“「]?([\u4e00-\u9fff]{2,10}(?:决定论|霸权论|衰退论|依附论|均势论|威慑论|扩散论|制度论|惰性论|假说))[”」]?/g)) {
+  for (const m of setupText.matchAll(/(?:相较于|不同于|有别于|既有研究多从|既有研究提出|传统的?|单一的?)?[“「]?([\u4e00-\u9fff]{2,10}(?:决定论|霸权论|衰退论|依附论|均势论|威慑论|扩散论|制度论|惰性论|假说))[”」]?/g)) {
     if (m[1]) competingCandidates.push(m[1]);
   }
-  const uniqCompeting = [...new Set(competingCandidates.map((c) => c.trim()).filter((c) => c.length >= 3 && c.length <= 28))].slice(0, 8);
+  const uniqCompeting = [
+    ...new Set(
+      competingCandidates
+        .map((c) => stripCompetingDiscoursePrefix(c.trim()))
+        .filter((c) => c.length >= 3 && c.length <= 28),
+    ),
+  ].slice(0, 8);
   const unclosedCompeting: string[] = [];
 
   if (countChars(verifyCloseText) >= 40) {
@@ -665,11 +684,20 @@ const MEDIA_CITATION_HINT_RE =
   /(?:新华网|人民网|环球网|参考消息|路透社|彭博|纽约时报|华盛顿邮报|金融时报|卫报|塔斯社|俄新社|卫星通讯社|Reuters|Bloomberg|New York Times|Washington Post|Financial Times|TASS|Sputnik|BBC|CNN)/i;
 
 function splitAuditSentences(md: string): string[] {
-  return md
+  const raw = md
     .replace(/\r\n/g, '\n')
     .split(/(?<=[。！？!?])\s*|\n+/)
     .map((s) => s.trim())
-    .filter((s) => s.length >= 12 && !s.startsWith('#'));
+    .filter(Boolean);
+  const merged: string[] = [];
+  for (const part of raw) {
+    if (merged.length > 0 && /^\[\[(?:[^\]]+)\]\]/.test(part)) {
+      merged[merged.length - 1] = `${merged[merged.length - 1]}${part}`;
+    } else {
+      merged.push(part);
+    }
+  }
+  return merged.filter((s) => s.length >= 12 && !s.startsWith('#'));
 }
 
 export function auditEpistemicOverclaims(

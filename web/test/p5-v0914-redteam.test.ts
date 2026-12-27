@@ -8,7 +8,9 @@ import {
   reviewProjectArtifact,
   saveProjectArtifact,
 } from '../../src/db/projects';
+import { diagnoseRelayManuscript } from '../../src/db/relay-diagnosis';
 import { getSectionBrief } from '../../src/db/section-brief';
+import { listTrustedSources } from '../../src/db/sources';
 import { searchFulltext } from '../../src/db/search';
 import { rebuildSemanticVectors, searchSemanticIsomorphism } from '../../src/db/semantic-index';
 import { listStyleCards, saveStyleCardsBatch } from '../../src/db/style';
@@ -26,6 +28,7 @@ import {
   auditMacroArgumentClosure,
   detectMultiRoundImplicitPreferences,
 } from '../../src/domain/manuscript-coherence';
+import { resolveEvidenceEffectiveTier } from '../../src/domain/manuscript-lint';
 import { encodeIsomorphismVector } from '../../src/domain/semantic-isomorphism';
 import { runDetector, validateRegexDetector } from '../../src/domain/style-detectors';
 import { d1LikePattern } from '../../src/lib/util';
@@ -374,6 +377,43 @@ describe('P5 v0.9.14 红队回归：同构检索隔离、统稿语义边界、LI
     );
     expect(topicalGap.summary.unclosed_competing_targets).toContain(long);
 
+    const topicalSix = auditMacroArgumentClosure(
+      [
+        {
+          section_key: 's1',
+          heading: '引言',
+          section_type: 'introduction',
+          content_md: `既有研究提出${long}。本文认为该判断需要检验。补充足够字数以满足闭合文本门槛。`.repeat(2),
+        },
+        {
+          section_key: 's2',
+          heading: '案例',
+          section_type: 'case_tracing',
+          content_md: '后文介绍外部商业航天产业的年度发射次数，没有回应竞争性解释。补充足够字数以满足闭合文本门槛。'.repeat(2),
+        },
+      ],
+      { competing_explanations: [long] },
+    );
+    expect(topicalSix.summary.unclosed_competing_targets).toContain(long);
+
+    const prefixed = auditMacroArgumentClosure([
+      {
+        section_key: 's1',
+        heading: '引言',
+        section_type: 'introduction',
+        content_md: '既有研究提出技术决定论。本文认为该判断需要检验。补充足够字数以满足闭合文本门槛。'.repeat(2),
+      },
+      {
+        section_key: 's2',
+        heading: '案例',
+        section_type: 'case_tracing',
+        content_md: '后文明确反驳技术决定论。补充足够字数以满足闭合文本门槛。'.repeat(2),
+      },
+    ]);
+    expect(prefixed.summary.competing_targets_checked).toContain('技术决定论');
+    expect(prefixed.summary.competing_targets_checked).not.toContain('既有研究提出技术决定论');
+    expect(prefixed.summary.unclosed_competing_targets).toEqual([]);
+
     const quoted = auditEpistemicOverclaims([
       {
         section_key: 's2',
@@ -415,6 +455,10 @@ describe('P5 v0.9.14 红队回归：同构检索隔离、统稿语义边界、LI
     ]);
     expect(hedged.items).toEqual([]);
 
+    const mixedMap = new Map([
+      ['E1', { code: 'E1', kind: 'other', status: 'verified', source_citation: '预算公报', effective_tier: 'tier1_official' }],
+      ['E2', { code: 'E2', kind: 'other', status: 'verified', source_citation: '路透社', effective_tier: 'tier3_media' }],
+    ]);
     const mixed = auditEpistemicOverclaims(
       [
         {
@@ -424,12 +468,40 @@ describe('P5 v0.9.14 红队回归：同构检索隔离、统稿语义边界、LI
           content_md: '最新交付记录表明该国已彻底摆脱西方芯片封锁[[E1, E2]]。',
         },
       ],
-      new Map([
-        ['E1', { code: 'E1', kind: 'other', status: 'verified', source_citation: '预算公报', effective_tier: 'tier1_official' }],
-        ['E2', { code: 'E2', kind: 'other', status: 'verified', source_citation: '路透社', effective_tier: 'tier3_media' }],
-      ]),
+      mixedMap,
     );
     expect(mixed.items).toEqual([]);
+
+    const official = new Map([
+      ['E1', { code: 'E1', kind: 'other', status: 'verified', source_citation: '预算公报', effective_tier: 'tier1_official' }],
+    ]);
+    const mediaOnly = new Map([
+      ['E1', { code: 'E1', kind: 'other', status: 'verified', source_citation: '路透社报道', effective_tier: 'tier3_media' }],
+    ]);
+    expect(
+      auditEpistemicOverclaims(
+        [{ section_key: 's2', heading: '案例', section_type: 'case_tracing', content_md: '交付记录表明该国已彻底摆脱西方芯片封锁。[[E1]]' }],
+        official,
+      ).items,
+    ).toEqual([]);
+    expect(
+      auditEpistemicOverclaims(
+        [{ section_key: 's2', heading: '案例', section_type: 'case_tracing', content_md: '交付记录表明该国已彻底摆脱西方芯片封锁[[E1]]。' }],
+        official,
+      ).items,
+    ).toEqual([]);
+    expect(
+      auditEpistemicOverclaims(
+        [{ section_key: 's2', heading: '案例', section_type: 'case_tracing', content_md: '交付记录表明该国已彻底摆脱西方芯片封锁。[[E1, E2]]' }],
+        mixedMap,
+      ).items,
+    ).toEqual([]);
+    expect(
+      auditEpistemicOverclaims(
+        [{ section_key: 's2', heading: '案例', section_type: 'case_tracing', content_md: '交付记录表明该国已彻底摆脱西方芯片封锁。[[E1]]' }],
+        mediaOnly,
+      ).items[0]?.reason,
+    ).toBe('media_only');
   });
 
   it('证据 URL 仅出现在 bibliography 时仍能识别三级媒体，绝对化候选检测器豁免否定句', async () => {
@@ -724,5 +796,115 @@ describe('P5 v0.9.14 红队回归：同构检索隔离、统稿语义边界、LI
       ['capability differentiation'],
     );
     expect(englishSeed.summary.dropoff_concepts.map((d) => d.concept)).toContain('capability differentiation');
+
+    const tableOnly = auditConceptDrift([
+      {
+        section_key: 's1',
+        heading: '引言',
+        section_type: 'introduction',
+        content_md: '本文界定“能力分化”并反复使用能力分化作为核心概念。'.repeat(4),
+      },
+      {
+        section_key: 's2',
+        heading: '理论',
+        section_type: 'theory_framework',
+        content_md: '理论节继续使用能力分化解释机制传导。'.repeat(4),
+      },
+      {
+        section_key: 's3',
+        heading: '案例',
+        section_type: 'case_tracing',
+        content_md: '案例正文讨论产业政策。\n| 指标 | 表现 |\n| --- | --- |\n| 分化 | 发展不平衡 |\n后文不再出现该学术概念，并补充足够篇幅以满足漂移检测门槛。'.repeat(6),
+      },
+    ]);
+    expect(tableOnly.summary.colloquial_drifts).toEqual([]);
+  });
+
+  it('relay 诊断加载证据层级后可检出媒体满话，且 unlisted 首链不得挡住 bib_url 的三级媒体', async () => {
+    const db = new MemoryD1().asD1();
+    const sources = await listTrustedSources(db, { enabled_only: false });
+    expect(resolveEvidenceEffectiveTier('https://example.invalid/unlisted-source', 'https://www.reuters.com/world/space-chip-2025', sources)).toBe(
+      'tier3_media',
+    );
+
+    const reecas = (await findJournalByName(db, '俄罗斯东欧中亚研究'))!;
+    const created = await createWritingProject(
+      db,
+      { title: 'relay media overclaim', direction: '接力诊断证据层级', target_journal_ids: [reecas.id] },
+      USER,
+    );
+    const pid = created.project.id;
+    const outline = await saveProjectArtifact(
+      db,
+      {
+        project_id: pid,
+        kind: 'outline',
+        content_md: '# 结构',
+        content_json: {
+          target_journal: '俄罗斯东欧中亚研究',
+          total_word_budget: 1200,
+          sections: [
+            { section_key: 's1', heading: '一、问题的提出', section_type: 'introduction', purpose: '立靶', moves: ['提出研究谜题'], word_budget: 400 },
+            { section_key: 's2', heading: '二、案例追踪', section_type: 'case_tracing', purpose: '实证', moves: ['过程追踪因果检验'], word_budget: 500 },
+            { section_key: 's3', heading: '三、结语', section_type: 'conclusion', purpose: '收束', moves: ['总结理论贡献'], word_budget: 300 },
+          ],
+        },
+        skip_gate_reason: '测试直通大纲',
+      },
+      AI,
+    );
+    await reviewProjectArtifact(db, outline.artifact.id, { decision: 'approve', note: '大纲认可' }, USER);
+    const ev = await addEvidence(
+      db,
+      pid,
+      {
+        kind: 'other',
+        claim_or_summary: '媒体关于卫星发射的报道',
+        source_citation: '未登记域名报道 https://example.invalid/unlisted-source',
+        bibliography: { title: 'Space chip report', url: 'https://www.reuters.com/world/space-chip-2025', authors: ['Reuters'] },
+        skip_gate_reason: '测试直通证据',
+      },
+      AI,
+    );
+    await saveProjectArtifact(
+      db,
+      {
+        project_id: pid,
+        kind: 'section_draft',
+        section_key: 's1',
+        content_md: '本节提出研究问题并交代制裁冲击下的能力分化谜题，不作终局性产能断言。',
+        content_json: { heading: '一、问题的提出' },
+      },
+      AI,
+    );
+    await saveProjectArtifact(
+      db,
+      {
+        project_id: pid,
+        kind: 'section_draft',
+        section_key: 's2',
+        content_md: `最新一箭多星发射表明其已彻底摆脱西方电子元器件封锁。[[${ev.item.code}]] 补充论述以形成完整案例段落。`,
+        content_json: { heading: '二、案例追踪' },
+      },
+      AI,
+    );
+    await saveProjectArtifact(
+      db,
+      {
+        project_id: pid,
+        kind: 'section_draft',
+        section_key: 's3',
+        content_md: '结语回扣适用边界，指出远期目标仍受制于进口替代承载力限度。',
+        content_json: { heading: '三、结语' },
+      },
+      AI,
+    );
+    const lint = await lintManuscript(db, pid);
+    expect(lint.blocker_count).toBe(0);
+    expect(lint.issues.some((i) => i.code === 'media_backed_overclaim')).toBe(true);
+
+    const relay = await diagnoseRelayManuscript(db, { project_id: pid });
+    expect(relay.macro_coherence.epistemic_overclaims.some((o) => o.reason === 'media_only')).toBe(true);
+    expect(relay.macro_coherence.advisories.every((a) => a.severity === 'warning' || a.severity === 'info')).toBe(true);
   });
 });
