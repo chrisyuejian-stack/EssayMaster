@@ -730,6 +730,22 @@ export function isEpistemicBoundaryHedge(hit: DetectorHit): boolean {
   return EPISTEMIC_SCOPE_CLAUSE_RE.test(hit.excerpt);
 }
 
+const ABSOLUTE_ASSERTION_HIT_RE =
+  /彻底(?:扭转|打破|解决|摆脱|瓦解|消除|重塑|终结|摧毁)|全面(?:实现|建成|取代|瓦解|崩溃|掌控|重塑)|完全(?:摆脱|消除|掌控|重塑|失效|瓦解)|必然导致|足以证明/;
+
+/** 否定、疑问或存疑句中的终局性满话不计入绝对化检测命中，避免“并未彻底摆脱 / 是否足以证明”被误伤。 */
+export function isNegatedOrQuestionedAbsoluteHit(hit: DetectorHit): boolean {
+  if (!ABSOLUTE_ASSERTION_HIT_RE.test(hit.match)) return false;
+  const sent = hit.excerpt;
+  if (/(?:是否|能否|可否|难道|何以)[^。！？?]{0,28}(?:足以证明|彻底|全面|完全|必然)/.test(sent)) return true;
+  if (/(?:仍存疑问|尚待检验|值得商榷)/.test(sent) && ABSOLUTE_ASSERTION_HIT_RE.test(sent)) return true;
+  const idx = sent.indexOf(hit.match);
+  if (idx < 0) return false;
+  const prefix = sent.slice(Math.max(0, idx - 12), idx);
+  return /(?:并未|未能|未曾|难以|无法|不能|尚未|远未|绝非|并非|未必|不可能|很难|怎能|岂能|是否)$/.test(prefix)
+    || /(?:并未|未能|未曾|难以|无法|不能|尚未|远未|很难|是否).{0,8}$/.test(prefix);
+}
+
 /** 运行一个检测器；文本应为正文（可先经 normalizeForStyle）。 */
 export function runDetector(spec: DetectorSpec, text: string): DetectorResult {
   const scanned = text.length > MAX_DETECTOR_SCAN_CHARS ? text.slice(0, MAX_DETECTOR_SCAN_CHARS) : text;
@@ -745,7 +761,9 @@ export function runDetector(spec: DetectorSpec, text: string): DetectorResult {
       let n = 0;
       for (const m of scanned.matchAll(re)) {
         if (!m[0]) continue;
-        hits.push({ excerpt: sentenceAt(scanned, m.index ?? 0), index: m.index ?? 0, match: m[0] });
+        const hit = { excerpt: sentenceAt(scanned, m.index ?? 0), index: m.index ?? 0, match: m[0] };
+        if (isNegatedOrQuestionedAbsoluteHit(hit)) continue;
+        hits.push(hit);
         if (++n >= MAX_DETECTOR_HITS) break;
       }
       if (typeof spec.min_in_window === 'number' && spec.min_in_window > 1) {

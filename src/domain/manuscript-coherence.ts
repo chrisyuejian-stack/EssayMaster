@@ -135,19 +135,40 @@ function extractMatchAnchorTokens(label: string): string[] {
   const cleaned = label
     .replace(/[“”"「」『』（）()【】[\]]/g, ' ')
     .replace(/(?:假说|视角|解释|理论|路径|模型|机制|框架|观点|论)$/g, '')
+    .replace(/^(?:单纯依赖|仅仅依靠|完全依赖|一味强调)/, '')
     .trim();
   const tokens: string[] = [];
   if (cleaned.length >= 2 && cleaned.length <= 10) tokens.push(cleaned);
-  const hanChunks = cleaned.match(/[\u4e00-\u9fff]{2,12}/g) ?? [];
+  const hanChunks = cleaned.match(/[\u4e00-\u9fff]{2,}/g) ?? [];
   for (const chunk of hanChunks) {
-    if (chunk.length >= 2 && chunk.length <= 6) {
+    if (chunk.length >= 2 && chunk.length <= 10) {
       tokens.push(chunk);
-    } else if (chunk.length > 6) {
-      tokens.push(chunk.slice(0, 4), chunk.slice(-4));
+    } else if (chunk.length > 10) {
+      // 长描述性靶点改用重叠四字词根，避免只取首尾四字导致真实回扣被判“立靶未打”，
+      // 同时避免切出“市场/外部”这类过宽二字词造成假闭合。
+      for (let i = 0; i <= chunk.length - 4; i++) {
+        const gram = chunk.slice(i, i + 4);
+        if (/[的了和与及或在]/.test(gram)) continue;
+        tokens.push(gram);
+      }
     }
   }
-  const stop = new Set(['既有研究', '传统解释', '单一因素', '外部因素', '国内因素', '核心机制', '传导机制']);
-  return [...new Set(tokens.filter((t) => t.length >= 2 && !stop.has(t)))];
+  const stop = new Set([
+    '既有研究',
+    '传统解释',
+    '单一因素',
+    '外部因素',
+    '国内因素',
+    '核心机制',
+    '传导机制',
+    '市场',
+    '外部',
+    '内部',
+    '依赖',
+    '替代',
+    '观点',
+  ]);
+  return [...new Set(tokens.filter((t) => t.length >= 2 && t.length <= 12 && !stop.has(t)))];
 }
 
 // ---------------------------------------------------------------------------
@@ -563,7 +584,16 @@ const OVERCLAIM_TRIGGER_RE =
   /(?:彻底(?:扭转|打破|瓦解|解决|摆脱|消除|重塑|终结|摧毁)|全面(?:实现|建成|取代|瓦解|崩溃|掌控|重塑)|完全(?:摆脱|消除|掌控|重塑|失效|瓦解)|根本上(?:扭转|解决|重塑|改变|打破)|已成定局|毫无悬念|不可逆转地|唯一(?:动因|原因|决定因素|解释)|必然导致|足以证明|真实意图在于彻底)/;
 
 const NEGATED_OR_HEDGED_GUARD_RE =
-  /(?:并未|未能|未曾|难以|无法|不能|尚未|远未|绝非|并非|不足以|未必|不可能|很难|怎能|岂能)[^，。！？；]{0,10}(?:彻底|全面|完全|根本上|唯一|必然|足以证明)|尚不足以证明|并非唯一/;
+  /(?:并未|未能|未曾|难以|无法|不能|尚未|远未|绝非|并非|不足以|未必|不可能|很难|怎能|岂能)[^，。！？；]{0,16}(?:彻底|全面|完全|根本上|唯一|必然|足以证明)|尚不足以证明|并非唯一|是否足以证明|能否证明/;
+
+const EPISTEMIC_QUESTION_OR_DOUBT_RE =
+  /(?:是否|能否|可否|难道|何以)[^。！？?]{0,28}(?:足以证明|彻底|全面|完全|必然)|(?:彻底|全面|完全|足以证明)[^。！？?]{0,24}(?:仍存疑问|尚待检验|值得商榷)|仍存疑问/;
+
+function stripQuotedSpans(sentence: string): string {
+  return sentence
+    .replace(/[“「『][^”」』]{1,120}[”」』]/g, ' ')
+    .replace(/"[^"]{1,120}"/g, ' ');
+}
 
 const PRIMARY_DESIGNATOR_HINT_RE =
   /(?:法案|总统令|行政令|决议|白皮书|公报|预算|统计|年鉴|条款|第\s*\d+\s*(?:号|条)|《[^》]{2,36}》)/;
@@ -594,8 +624,9 @@ export function auditEpistemicOverclaims(
     const sentences = splitAuditSentences(sec.content_md);
 
     for (const sent of sentences) {
-      if (NEGATED_OR_HEDGED_GUARD_RE.test(sent)) continue;
-      const m = OVERCLAIM_TRIGGER_RE.exec(sent);
+      if (NEGATED_OR_HEDGED_GUARD_RE.test(sent) || EPISTEMIC_QUESTION_OR_DOUBT_RE.test(sent)) continue;
+      const unquoted = stripQuotedSpans(sent);
+      const m = OVERCLAIM_TRIGGER_RE.exec(unquoted);
       if (!m?.[0]) continue;
       const phrase = m[0];
 
@@ -870,7 +901,8 @@ const ATTRIBUTION_FAMILIES: readonly AttributionFamilySpec[] = [
       exceptions: '“并未彻底/难以全面/尚未完全”等否定边界限定句除外',
       detector: {
         type: 'regex',
-        pattern: '彻底(?:扭转|打破|解决|摆脱)|全面(?:实现|取代|瓦解)|完全(?:摆脱|掌控|消除)|必然导致',
+        pattern:
+          '(?<!(?:并未|未能|未曾|难以|无法|不能|尚未|远未|绝非|并非|很难|是否))(?:彻底(?:扭转|打破|解决|摆脱)|全面(?:实现|取代|瓦解)|完全(?:摆脱|掌控|消除)|必然导致)',
         min_in_window: 1,
         window_chars: 240,
       },

@@ -1,6 +1,6 @@
 import type { Actor, Env } from '../env';
 import { normalizeForExcerptMatch, verifyExcerptOnPages } from '../domain/excerpt';
-import { clip, newId, nowIso, parseJson } from '../lib/util';
+import { clip, d1LikePattern, newId, nowIso, parseJson } from '../lib/util';
 import { extractEvidenceCodesFromMarkdown } from '../domain/draft-checks';
 import type { EvidencePayload, EvidenceUpdate, ExternalBibliographyInput } from '../schemas';
 import {
@@ -1267,7 +1267,7 @@ export async function listEvidence(db: D1Database, projectId: string, filters: L
       where.push('e.rowid IN (SELECT rowid FROM evidence_items_fts WHERE evidence_items_fts MATCH ?)');
       params.push(`"${q.replace(/"/g, '""')}"`);
     } else {
-      const like = `%${q}%`;
+      const like = d1LikePattern(q);
       where.push(
         "(e.code LIKE ? OR e.claim_or_summary LIKE ? OR coalesce(e.excerpt, '') LIKE ? OR coalesce(e.source_citation, '') LIKE ? OR coalesce(e.slot_hint, '') LIKE ?)",
       );

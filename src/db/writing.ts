@@ -394,7 +394,7 @@ export async function fetchStyleCardsForWriting(db: D1Database, q: FetchWritingC
       params.push(ftsMatch);
     }
     for (const t of shortTokens) {
-      const like = `%${t}%`;
+      const like = d1LikePattern(t);
       where.push("(sc.abstract_skeleton LIKE ? OR sc.connectors LIKE ? OR coalesce(sc.usage_notes, '') LIKE ?)");
       params.push(like, like, like);
     }

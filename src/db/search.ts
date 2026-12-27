@@ -1,3 +1,4 @@
+import { d1LikePattern } from '../lib/util';
 import { PAPER_STATUSES } from '../shared/constants';
 
 export interface SearchHit {
@@ -29,7 +30,7 @@ function likeClause(termCount: number): string {
 }
 
 function likeBind(terms: string[]): string[] {
-  return terms.flatMap((t) => [`%${t}%`, `%${t}%`]);
+  return terms.flatMap((t) => [d1LikePattern(t), d1LikePattern(t)]);
 }
 
 function likeFrequencyOrder(terms: string[]): { sql: string; params: unknown[] } {

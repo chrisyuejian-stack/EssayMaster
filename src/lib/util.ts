@@ -82,7 +82,8 @@ export const clip = (s: string, n = 120): string => (s.length > n ? `${s.slice(0
  * `D1_ERROR: LIKE or GLOB pattern too complex: SQLITE_ERROR`。
  */
 export function d1LikePattern(rawTerm: string, maxInnerBytes = 42): string {
-  const trimmed = rawTerm.trim();
+  // LIKE 默认把 % / _ 当作通配符；检索词中的字面通配符必须剔除，否则 `%` / `_` 会放大成全表扫描。
+  const trimmed = rawTerm.trim().replace(/[%_\\]/g, '');
   let acc = '';
   let usedBytes = 0;
   for (const ch of trimmed) {
@@ -91,6 +92,8 @@ export function d1LikePattern(rawTerm: string, maxInnerBytes = 42): string {
     acc += ch;
     usedBytes += chBytes;
   }
+  // 剔除通配符后若已无有效字符，返回不可能命中正文的模式，避免 `%%` 匹配全表。
+  if (!acc) return '%\uE000%';
   return `%${acc}%`;
 }
 
