@@ -1,5 +1,5 @@
 import { normalizeForExcerptMatch } from '../domain/excerpt';
-import { parseJson } from '../lib/util';
+import { d1LikePattern, parseJson, splitQueryTokens } from '../lib/util';
 import type { SectionType } from '../shared/constants';
 import { SECTION_LABELS } from '../shared/constants';
 import { diversifyByJournalAndPaper } from './discourse-units';
@@ -104,11 +104,7 @@ export async function queryTheoryMatrix(db: D1Database, q: TheoryMatrixQuery) {
   const where = [...baseWhere];
   const params = [...baseParams];
 
-  const tokens = (q.topic ?? '')
-    .split(/\s+/)
-    .map((s) => s.trim())
-    .filter(Boolean)
-    .slice(0, 8);
+  const tokens = splitQueryTokens(q.topic ?? '', 8);
   const longTokens = tokens.filter((t) => [...t].length >= 3);
   const shortTokens = tokens.filter((t) => [...t].length < 3);
 
@@ -124,13 +120,13 @@ export async function queryTheoryMatrix(db: D1Database, q: TheoryMatrixQuery) {
     where.push(`(tm.rowid IN (SELECT rowid FROM theory_models_fts WHERE theory_models_fts MATCH ?) OR (${paperMetaAnd}))`);
     params.push(ftsMatch);
     for (const t of longTokens) {
-      const like = `%${t}%`;
+      const like = d1LikePattern(t);
       params.push(like, like, like, like, like, like, like, like);
     }
   }
 
   for (const t of shortTokens) {
-    const like = `%${t}%`;
+    const like = d1LikePattern(t);
     where.push(
       `(tm.label LIKE ? OR coalesce(tm.literature_critique, '') LIKE ? OR tm.independent_vars LIKE ? OR tm.mechanism_chain LIKE ? OR coalesce(tm.dependent_var, '') LIKE ? OR coalesce(tm.scope_conditions, '') LIKE ? OR tm.competing_explanations LIKE ? OR p.title LIKE ? OR p.keywords LIKE ? OR coalesce(pa.core_question, '') LIKE ?)`,
     );
@@ -342,11 +338,7 @@ export async function fetchStyleCardsForWriting(db: D1Database, q: FetchWritingC
   }
 
   const limit = Math.min(Math.max(q.limit ?? 8, 1), 20);
-  const tokens = (q.q ?? '')
-    .split(/\s+/)
-    .map((s) => s.trim())
-    .filter(Boolean)
-    .slice(0, 6);
+  const tokens = splitQueryTokens(q.q ?? '', 6);
   const longTokens = tokens.filter((t) => [...t].length >= 3);
   const shortTokens = tokens.filter((t) => [...t].length < 3);
 
@@ -1105,7 +1097,7 @@ export async function verifyCitation(db: D1Database, q: VerifyCitationQuery) {
   if (q.paper_id) (filters.push('pg.paper_id = ?'), fparams.push(q.paper_id));
   if (sourceJournalId) (filters.push('p.journal_id = ?'), fparams.push(sourceJournalId));
   if (q.pub_year) (filters.push('p.pub_year = ?'), fparams.push(q.pub_year));
-  if (q.author && q.author.trim()) (filters.push('p.authors LIKE ?'), fparams.push(`%${q.author.trim()}%`));
+  if (q.author && q.author.trim()) (filters.push('p.authors LIKE ?'), fparams.push(d1LikePattern(q.author)));
 
   const limit = Math.min(Math.max(q.limit ?? 8, 1), 20);
   let candidates: RawCitationCandidate[] = [];
@@ -1120,7 +1112,7 @@ export async function verifyCitation(db: D1Database, q: VerifyCitationQuery) {
   if (longTerms.length > 0) {
     const ftsMatch = longTerms.map((t) => `"${t.replace(/"/g, '""')}"`).join(' ');
     const shortSql = shortTerms.map(() => 'AND (pg.body_text LIKE ? OR pg.footnote_text LIKE ?)').join(' ');
-    const shortBinds = shortTerms.flatMap((t) => [`%${t}%`, `%${t}%`]);
+    const shortBinds = shortTerms.flatMap((t) => [d1LikePattern(t), d1LikePattern(t)]);
     const { results } = await db
       .prepare(
         `${selectCols}
@@ -1137,7 +1129,7 @@ export async function verifyCitation(db: D1Database, q: VerifyCitationQuery) {
     candidates = results;
   } else {
     const likeSql = terms.map(() => '(pg.body_text LIKE ? OR pg.footnote_text LIKE ?)').join(' AND ');
-    const likeBinds = terms.flatMap((t) => [`%${t}%`, `%${t}%`]);
+    const likeBinds = terms.flatMap((t) => [d1LikePattern(t), d1LikePattern(t)]);
     const { results } = await db
       .prepare(
         `${selectCols}

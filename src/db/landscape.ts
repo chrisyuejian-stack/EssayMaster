@@ -1,6 +1,6 @@
 import type { Actor } from '../env';
 import { bigrams, containment, jaccard, normalizeTitle, parseRadarText, type RadarFormat } from '../domain/radar';
-import { clip, newId, nowIso, parseJson } from '../lib/util';
+import { clip, d1LikePattern, newId, nowIso, parseJson } from '../lib/util';
 import { PAPER_STATUS_LABELS, type PaperStatus } from '../shared/constants';
 import { activityStmt } from './activity';
 import { getJournalCorpusStats, getJournalProfileBundle } from './journals';
@@ -37,7 +37,7 @@ async function recallPapers(db: D1Database, keywords: string[]): Promise<Map<str
     hits.set(id, h);
   };
   for (const kw of keywords) {
-    const like = `%${kw}%`;
+    const like = d1LikePattern(kw);
     const { results: meta } = await db
       .prepare(
         `SELECT p.id,
@@ -404,7 +404,7 @@ export async function buildTopicLandscape(db: D1Database, input: LandscapeInput)
 
   // G7 遗留问题与用户笔记
   const likeAny = keywords.map(() => 'content LIKE ?').join(' OR ');
-  const kwLikes = keywords.map((k) => `%${k}%`);
+  const kwLikes = keywords.map((k) => d1LikePattern(k));
   const [notesRes, sessRes, projNotesRes] = await db.batch([
     db.prepare(`SELECT id, target_type, target_id, kind, content, created_at FROM notes WHERE author = 'user' AND (${likeAny}) ORDER BY created_at DESC LIMIT 15`).bind(...kwLikes),
     db.prepare('SELECT id, ended_at, goal, open_questions FROM reading_sessions WHERE open_questions IS NOT NULL AND ended_at IS NOT NULL ORDER BY ended_at DESC LIMIT 12'),
@@ -602,7 +602,7 @@ export async function searchRadar(db: D1Database, keywords: string[], projectId:
     .bind(...scopeParams)
     .first<{ n: number }>();
   if (!total?.n || !keywords.length) return { pool_size: total?.n ?? 0, count: 0, items: [] as RadarHit[], year_distribution: {} };
-  const kwLikes = keywords.map((k) => `%${k}%`);
+  const kwLikes = keywords.map((k) => d1LikePattern(k));
   const anyLike = keywords.map(() => '(r.title LIKE ? OR coalesce(r.abstract, \'\') LIKE ? OR r.keywords LIKE ?)').join(' OR ');
   const { results } = await db
     .prepare(`SELECT r.id, r.title, r.authors, r.journal, r.pub_year, r.abstract, r.keywords FROM external_radar_items r WHERE ${scope} AND (${anyLike}) LIMIT 300`)

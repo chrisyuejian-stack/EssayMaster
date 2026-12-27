@@ -11,7 +11,7 @@
  */
 import type { Actor } from '../env';
 import { diagnoseWeakVerbFrames } from '../domain/discourse-topology';
-import { clip, newId, nowIso, parseJson } from '../lib/util';
+import { clip, d1LikePattern, newId, nowIso, parseJson } from '../lib/util';
 import { SECTION_LABELS, SECTION_TYPES, type SectionType } from '../shared/constants';
 import { fetchDiscourseUnitsForWriting } from './discourse-units';
 import { searchSemanticIsomorphism, type SemanticIsomorphismHit } from './semantic-index';
@@ -1259,7 +1259,11 @@ export async function listStyleRules(
   if (q.origin) (where.push('r.origin = ?'), binds.push(q.origin));
   if (q.journal_id) (where.push('r.journal_id = ?'), binds.push(q.journal_id));
   if (q.project_id) (where.push('r.project_id = ?'), binds.push(q.project_id));
-  if (q.q) (where.push('(r.statement LIKE ? OR coalesce(r.user_quote, \'\') LIKE ?)'), binds.push(`%${q.q}%`, `%${q.q}%`));
+  if (q.q) {
+    const like = d1LikePattern(q.q);
+    where.push("(r.statement LIKE ? OR coalesce(r.user_quote, '') LIKE ?)");
+    binds.push(like, like);
+  }
   const limit = Math.min(Math.max(q.limit ?? 100, 1), 300);
   const { results } = await db
     .prepare(`${RULE_SELECT} ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY r.updated_at DESC LIMIT ?`)

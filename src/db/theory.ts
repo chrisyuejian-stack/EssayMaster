@@ -1,5 +1,5 @@
 import type { Actor } from '../env';
-import { newId, nowIso, parseJson } from '../lib/util';
+import { d1LikePattern, newId, nowIso, parseJson } from '../lib/util';
 import type { Facet, ReviewStatus } from '../shared/constants';
 import type { TheoryModelPayload } from '../schemas';
 import { activityStmt } from './activity';
@@ -176,7 +176,7 @@ export async function listTheoryModels(
   const shortTerms = terms.filter((t) => [...t].length < 3);
   const likeFields = `(tm.label LIKE ? OR tm.literature_critique LIKE ? OR tm.independent_vars LIKE ? OR tm.mechanism_chain LIKE ? OR tm.dependent_var LIKE ? OR tm.scope_conditions LIKE ? OR tm.competing_explanations LIKE ? OR p.title LIKE ?)`;
   const pushLike = (term: string) => {
-    const like = `%${term}%`;
+    const like = d1LikePattern(term);
     where.push(likeFields);
     params.push(like, like, like, like, like, like, like, like);
   };
@@ -185,7 +185,7 @@ export async function listTheoryModels(
     const match = longTerms.map((t) => `"${t.replace(/"/g, '""')}"`).join(' ');
     const titleAnd = longTerms.map(() => 'p.title LIKE ?').join(' AND ');
     where.push(`(tm.rowid IN (SELECT rowid FROM theory_models_fts WHERE theory_models_fts MATCH ?) OR (${titleAnd}))`);
-    params.push(match, ...longTerms.map((t) => `%${t}%`));
+    params.push(match, ...longTerms.map((t) => d1LikePattern(t)));
   }
   for (const term of shortTerms) pushLike(term);
 

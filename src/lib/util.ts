@@ -75,3 +75,30 @@ export async function verifyPassword(password: string, stored: string): Promise<
 
 /** 将任意值裁剪为指定长度的字符串（用于日志摘要）。 */
 export const clip = (s: string, n = 120): string => (s.length > n ? `${s.slice(0, n)}…` : s);
+
+/**
+ * Cloudflare D1 线上 SQLite 编译限制 SQLITE_MAX_LIKE_PATTERN_LENGTH = 50 字节（含两侧 % 通配符）。
+ * 将检索词按完整 Unicode 码点安全截断在 maxInnerBytes（默认 42 字节，约 14 个汉字）以内，彻底杜绝长中文串触发
+ * `D1_ERROR: LIKE or GLOB pattern too complex: SQLITE_ERROR`。
+ */
+export function d1LikePattern(rawTerm: string, maxInnerBytes = 42): string {
+  const trimmed = rawTerm.trim();
+  let acc = '';
+  let usedBytes = 0;
+  for (const ch of trimmed) {
+    const chBytes = enc.encode(ch).byteLength;
+    if (usedBytes + chBytes > maxInnerBytes) break;
+    acc += ch;
+    usedBytes += chBytes;
+  }
+  return `%${acc}%`;
+}
+
+/** 按空白与中英文句读标点切分检索词（供 topic / q 多词检索使用）。 */
+export function splitQueryTokens(rawQuery: string, maxTokens = 8): string[] {
+  return rawQuery
+    .split(/[\s,，。、；;：:？！?!“”‘’"()（）【】《》—…|/]+/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .slice(0, maxTokens);
+}

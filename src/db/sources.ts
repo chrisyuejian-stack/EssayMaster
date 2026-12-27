@@ -1,5 +1,5 @@
 import type { Actor } from '../env';
-import { clip, newId, nowIso, parseJson } from '../lib/util';
+import { clip, d1LikePattern, newId, nowIso, parseJson } from '../lib/util';
 import type {
   CitationPatternPatch,
   CitationPatternPayload,
@@ -242,7 +242,7 @@ export async function listTrustedSources(
   if (opts.paywall_type) (where.push('paywall_type = ?'), params.push(opts.paywall_type));
   if (opts.enabled_only) where.push('enabled = 1');
   if (opts.q?.trim()) {
-    const like = `%${opts.q.trim()}%`;
+    const like = d1LikePattern(opts.q);
     where.push('(name LIKE ? OR domain_pattern LIKE ? OR coalesce(region, \'\') LIKE ? OR coalesce(usage_rule, \'\') LIKE ?)');
     params.push(like, like, like, like);
   }

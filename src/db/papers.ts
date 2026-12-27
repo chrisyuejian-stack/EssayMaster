@@ -1,5 +1,5 @@
 import type { Actor, Env } from '../env';
-import { newId, nowIso, parseJson } from '../lib/util';
+import { d1LikePattern, newId, nowIso, parseJson } from '../lib/util';
 import type { PaperStatus } from '../shared/constants';
 import { PAPER_STATUSES } from '../shared/constants';
 import type { BibliographicPatch, CreatePaperInput, PageInput } from '../schemas';
@@ -79,7 +79,7 @@ export async function listPapers(db: D1Database, f: PaperFilters): Promise<{ tot
   if (f.term_id) (where.push('EXISTS (SELECT 1 FROM paper_tags pt WHERE pt.paper_id = p.id AND pt.term_id = ?)'), params.push(f.term_id));
   if (f.q) {
     where.push('(p.title LIKE ? OR p.authors LIKE ? OR p.keywords LIKE ? OR p.abstract LIKE ?)');
-    const like = `%${f.q}%`;
+    const like = d1LikePattern(f.q);
     params.push(like, like, like, like);
   }
   const w = where.length ? `WHERE ${where.join(' AND ')}` : '';

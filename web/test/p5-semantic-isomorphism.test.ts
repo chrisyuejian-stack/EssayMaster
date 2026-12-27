@@ -13,11 +13,21 @@ import {
   defactualizeForIsomorphism,
   encodeIsomorphismVector,
 } from '../../src/domain/semantic-isomorphism';
+import { d1LikePattern, splitQueryTokens } from '../../src/lib/util';
 import { MemoryD1 } from './d1-memory';
 
 const USER = { actor: 'user' as const, client: 'web' };
 
 describe('P5.6 去国别化因果机制与修辞逻辑骨型语义同构向量检索（v0.9.12）', () => {
+  it('Cloudflare D1 50 字节 LIKE 安全边界：超长中文分句自动按标点切词并严格截断在 44 UTF-8 字节以内', () => {
+    const longClause = '多边芯片晶圆出口管制断供、国防财政预算挤出与子领域产能非均衡分化连续长串测试';
+    const pat = d1LikePattern(longClause);
+    expect(new TextEncoder().encode(pat).byteLength).toBeLessThanOrEqual(46);
+    expect(pat.startsWith('%') && pat.endsWith('%')).toBe(true);
+    const toks = splitQueryTokens('多边芯片晶圆出口管制断供、国防财政预算挤出与子领域产能非均衡分化');
+    expect(toks).toEqual(['多边芯片晶圆出口管制断供', '国防财政预算挤出与子领域产能非均衡分化']);
+  });
+
   it('去国别化编码器：剥离主权国名/领导人/年份表层词汇，精准对齐跨议题因果机制链与修辞骨型', () => {
     const spaceText =
       '在2024年美国与欧盟技术制裁及抗辐射元器件禁运的双重挤压下，俄罗斯联邦航天能力分化不能仅由外部封锁单向解释，而是经由普京政府国防预算优先配置与资源挤出中介筛选，虽维系了军用战术星座回补，但受制于进口替代瓶颈而压缩了民用深空投入。';
