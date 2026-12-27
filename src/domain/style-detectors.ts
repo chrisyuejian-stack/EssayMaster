@@ -714,6 +714,22 @@ export function parseDetector(raw: unknown): DetectorSpec | null {
   return null;
 }
 
+const HEDGING_MODIFIER_MATCH_RE =
+  /^(?:在一定程度上|很大程度上|某种程度上|相对|趋向|趋于|阶段性|尚|仍|仍然|较为|较|或许|可能|大致|大体)$/;
+
+const EPISTEMIC_SCOPE_CLAUSE_RE =
+  /(?:(?:公开|现有|目前|可观测|可得)(?:数据|材料|证据|信息|资料|指标)[^。！？；]{0,20}尚(?:不足以|难以|无法|未)|尚不足以(?:证明|印证|表明|支撑|推导出)|在[^，。！？；]{2,30}尚未(?:解除|明朗|成熟|定型|完结|落地)的?(?:条件|背景|阶段|前提)下|受限于(?:观测时滞|数据可得性|公开资料|样本规模|短期样本)|就目前可观测的[^，。！？；]{2,20}而言|仅在[^，。！？；]{2,20}(?:层面|范围内|阶段)呈现)/;
+
+/**
+ * 冲突协调器 1：识别服务于“证据效力边界 / 生效前提收敛”的有效学术分寸限定，
+ * 避免模型为克制满口全称断言而添加严谨边界时，与“禁虚化修饰词密集堆叠”规则左右互搏。
+ */
+export function isEpistemicBoundaryHedge(hit: DetectorHit): boolean {
+  const token = hit.match.trim();
+  if (!HEDGING_MODIFIER_MATCH_RE.test(token)) return false;
+  return EPISTEMIC_SCOPE_CLAUSE_RE.test(hit.excerpt);
+}
+
 /** 运行一个检测器；文本应为正文（可先经 normalizeForStyle）。 */
 export function runDetector(spec: DetectorSpec, text: string): DetectorResult {
   const scanned = text.length > MAX_DETECTOR_SCAN_CHARS ? text.slice(0, MAX_DETECTOR_SCAN_CHARS) : text;
@@ -734,7 +750,8 @@ export function runDetector(spec: DetectorSpec, text: string): DetectorResult {
       }
       if (typeof spec.min_in_window === 'number' && spec.min_in_window > 1) {
         const win = typeof spec.window_chars === 'number' ? spec.window_chars : 320;
-        hits = filterHitsByWindow(hits, spec.min_in_window, win);
+        const nonEpistemicHits = hits.filter((h) => !isEpistemicBoundaryHedge(h));
+        hits = filterHitsByWindow(nonEpistemicHits, spec.min_in_window, win);
       }
     } catch {
       hits = [];
@@ -1087,13 +1104,24 @@ export interface SyntacticAndCausalDensity {
   sentence_count: number;
   avg_sentence_chars: number;
   short_fragment_ratio: number;
+  max_consecutive_flat_shorts: number;
   causal_mediation_count: number;
   subordinate_clause_count: number;
   complex_frame_samples: string[];
 }
 
+function sentenceHasComplexOrBoundaryMarker(s: string): boolean {
+  return (
+    collectPatternMatches(s, CAUSAL_MEDIATION_PATTERNS).length > 0 ||
+    collectPatternMatches(s, SUBORDINATE_COMPLEX_PATTERNS).length > 0 ||
+    collectPatternMatches(s, RULING_OUT_PATTERNS).length > 0 ||
+    collectPatternMatches(s, BOUNDARY_PATTERNS).length > 0
+  );
+}
+
 /**
  * 测量段落/章节的因果传导结构与学术复句层次密度（不考核总字数，专用于识别“名词未丢但因果压扁、长复句切碎成口水短句”）。
+ * 冲突协调器 2：允许“短判断句立论（一句一核）+ 长条件因果复句展开”的长短错落节奏，仅对连续 ≥3 句无因果/从句的平铺短碎句报警。
  */
 export function measureSyntacticAndCausalDensity(md: string): SyntacticAndCausalDensity {
   const plain = normalizeForStyle(md);
@@ -1108,12 +1136,25 @@ export function measureSyntacticAndCausalDensity(md: string): SyntacticAndCausal
   const shortCount = lengths.filter((n) => n < 18).length;
   const short_fragment_ratio = sentence_count ? Math.round((shortCount / sentence_count) * 100) / 100 : 0;
 
+  let curRun = 0;
+  let maxRun = 0;
+  for (let i = 0; i < sentences.length; i++) {
+    const isFlatShort = lengths[i]! < 20 && !sentenceHasComplexOrBoundaryMarker(sentences[i]!);
+    if (isFlatShort) {
+      curRun++;
+      if (curRun > maxRun) maxRun = curRun;
+    } else {
+      curRun = 0;
+    }
+  }
+
   const causalHits = collectPatternMatches(plain, CAUSAL_MEDIATION_PATTERNS);
   const subHits = collectPatternMatches(plain, SUBORDINATE_COMPLEX_PATTERNS);
   return {
     sentence_count,
     avg_sentence_chars,
     short_fragment_ratio,
+    max_consecutive_flat_shorts: maxRun,
     causal_mediation_count: causalHits.length,
     subordinate_clause_count: subHits.length,
     complex_frame_samples: [...new Set([...causalHits, ...subHits])].slice(0, 8),
@@ -1135,6 +1176,7 @@ export interface SubstantiveDepthDiff {
     before_complex_frames: number;
     after_complex_frames: number;
     after_short_fragment_ratio: number;
+    after_max_consecutive_flat_shorts?: number;
   };
   /** 仅返回给 AI 做内部静默自查，不在前台打扰用户，也不计入阻断或篇幅考核 */
   silent_advisories: string[];
@@ -1174,12 +1216,13 @@ export function diffSubstantiveDepth(beforeMd: string, afterMd: string, projectC
     (beforeComplex >= 4 && afterComplex === 0 && effectiveAfterComplex <= 1);
 
   const syntactic_atomization =
-    beforeDensity.sentence_count >= 2 &&
-    beforeDensity.avg_sentence_chars >= 28 &&
+    ((beforeDensity.sentence_count >= 2 && beforeDensity.avg_sentence_chars >= 28) ||
+      (beforeDensity.sentence_count === 1 && beforeDensity.avg_sentence_chars >= 45)) &&
     afterDensity.sentence_count >= 4 &&
-    afterDensity.avg_sentence_chars < 22 &&
-    afterDensity.avg_sentence_chars <= beforeDensity.avg_sentence_chars * 0.62 &&
-    afterDensity.short_fragment_ratio >= 0.45;
+    afterDensity.avg_sentence_chars < 23 &&
+    afterDensity.avg_sentence_chars <= beforeDensity.avg_sentence_chars * 0.65 &&
+    afterDensity.short_fragment_ratio >= 0.45 &&
+    (afterDensity.max_consecutive_flat_shorts >= 3 || effectiveAfterComplex === 0);
 
   const silent_advisories: string[] = [];
   if (droppedEv.length > 0) {
@@ -1230,6 +1273,7 @@ export function diffSubstantiveDepth(beforeMd: string, afterMd: string, projectC
       before_complex_frames: beforeComplex,
       after_complex_frames: afterComplex,
       after_short_fragment_ratio: afterDensity.short_fragment_ratio,
+      after_max_consecutive_flat_shorts: afterDensity.max_consecutive_flat_shorts,
     },
     silent_advisories,
   };

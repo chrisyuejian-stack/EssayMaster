@@ -112,6 +112,7 @@ import {
   saveUserSectionRevision,
   updateWritingProject,
 } from '../db/projects';
+import { fetchDiscourseUnitsForWriting, mineDiscourseUnitsFromCorpus } from '../db/discourse-units';
 import { diagnoseRelayManuscript } from '../db/relay-diagnosis';
 import { getSectionBrief } from '../db/section-brief';
 import {
@@ -1278,7 +1279,42 @@ api.get('/style-memory/consolidate', async (c) => c.json(await consolidateStyleM
 api.post('/style-memory/baselines', async (c) => {
   const body = await parseBody(c, z.object({ journal_id: z.string().trim().max(64).nullable().optional() }));
   if (body instanceof Response) return body;
-  return c.json({ ok: true, ...(await computeJournalStyleMetrics(c.env.DB, { journal_id: body.journal_id ?? null })) });
+  const journalId = body.journal_id ?? null;
+  const [metrics, discourse] = await Promise.all([
+    computeJournalStyleMetrics(c.env.DB, { journal_id: journalId }),
+    mineDiscourseUnitsFromCorpus(c.env.DB, { journal_id: journalId }),
+  ]);
+  return c.json({ ok: true, ...metrics, discourse_units: discourse });
+});
+
+api.post('/style-memory/discourse-units', async (c) => {
+  const body = await parseBody(
+    c,
+    z.object({
+      journal_id: z.string().trim().max(64).nullable().optional(),
+      paper_id: z.string().trim().max(64).nullable().optional(),
+      max_per_paper: z.number().int().min(2).max(20).optional(),
+    }),
+  );
+  if (body instanceof Response) return body;
+  return c.json({ ok: true, ...(await mineDiscourseUnitsFromCorpus(c.env.DB, body)) });
+});
+
+api.get('/style-memory/discourse-units', async (c) => {
+  const q = c.req.query();
+  const sectionType = q.section_type ? z.enum(SECTION_TYPES).safeParse(q.section_type) : null;
+  if (sectionType && !sectionType.success) return bad(c, 'invalid_section_type');
+  return c.json(
+    await fetchDiscourseUnitsForWriting(c.env.DB, {
+      journal: q.journal || null,
+      journal_id: q.journal_id || null,
+      section_type: sectionType?.data ?? null,
+      rhetorical_move: q.rhetorical_move || null,
+      language: q.language === 'en' ? 'en' : 'zh',
+      limit: q.limit ? Number(q.limit) : 4,
+      project_id: q.project_id || null,
+    }),
+  );
 });
 
 api.get('/style-exemplars', async (c) => {

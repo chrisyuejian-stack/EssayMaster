@@ -1,6 +1,8 @@
+import { classifyEvidenceEpistemicTier } from '../domain/discourse-topology';
 import { clip, parseJson } from '../lib/util';
 import type { SectionType } from '../shared/constants';
 import { SECTION_TYPES } from '../shared/constants';
+import { fetchDiscourseUnitsForWriting } from './discourse-units';
 import { listEvidence, listProjectAttachments, loadProjectOutlineSections } from './evidence';
 import { getJournalProfileBundle } from './journals';
 import { getEffectiveArtifact, getWritingProject } from './projects';
@@ -262,7 +264,7 @@ export async function getSectionBrief(db: D1Database, projectId: string, rawSect
     project_id: project.id,
   });
 
-  const [evBundle, attachments, notesRes, journalCitationPatterns, empiricalCitations, sectionArchitecture] = await Promise.all([
+  const [evBundle, attachments, notesRes, journalCitationPatterns, empiricalCitations, sectionArchitecture, discourseBundle] = await Promise.all([
     listEvidence(db, project.id, { section_key: sec.section_key, include_global: true }),
     listProjectAttachments(db, project.id),
     db
@@ -277,7 +279,21 @@ export async function getSectionBrief(db: D1Database, projectId: string, rawSect
       section_type: sectionType,
       language: 'zh',
     }),
+    fetchDiscourseUnitsForWriting(db, {
+      journal_id: primaryJournalId,
+      journal: primaryJournalName,
+      section_type: sectionType,
+      limit: 3,
+      project_id: project.id,
+    }).catch(() => ({ count: 0, journals_represented: [] as string[], units: [] })),
   ]);
+
+  // 减法原则：当已有 ≥2 个完整原刊段落句群拓扑示范时，单句骨架卡自动收敛至 4 张以内作局部修辞补充，避免上下文指令膨胀
+  const slimmedCards = discourseBundle.count >= 2 ? styleCards.slice(0, 4) : styleCards;
+
+  // 写前注意力聚焦：置顶最多 6 条最关键的个人固化/强抑制规则供落笔时主动遵守，其余规则由保存时后台静默全量对账兜底
+  const priorityRules = stylePack.rules.slice(0, 6);
+  const silentBackstopCount = Math.max(0, stylePack.rules.length - priorityRules.length);
 
   const usableEvidence = evBundle.items
     .filter((e) => e.status !== 'needs_user')
@@ -295,6 +311,12 @@ export async function getSectionBrief(db: D1Database, projectId: string, rawSect
       source_citation: e.source_citation,
       printed_page: e.printed_page,
       attachment_id: e.attachment_id,
+      epistemic_bound: classifyEvidenceEpistemicTier({
+        kind: e.kind,
+        source_tier: (e as unknown as { source_tier?: string | null }).source_tier ?? null,
+        claim_or_summary: e.claim_or_summary,
+        citation_text: e.source_citation,
+      }),
     }));
 
   const sectionGaps = evBundle.items
@@ -406,12 +428,31 @@ export async function getSectionBrief(db: D1Database, projectId: string, rawSect
       },
     },
     section_architecture: sectionArchitecture,
-    style_skeletons: {
-      matched_count: styleCards.length,
-      referenced_card_ids: styleCards.map((c) => c.id),
-      cards: styleCards,
+    discourse_topologies: {
+      count: discourseBundle.count,
+      journals_represented: discourseBundle.journals_represented,
+      guidance:
+        '优先参照以下 2–3 个原刊真实自然段的句群呼吸轮廓（短判断句立论 + 长条件因果复句拆解 + 证据咬合 + 边界收束）与跨句衔接词链成段，避免单句各自像 C 刊但整段松散断气。',
+      units: discourseBundle.units,
     },
-    style_memory: stylePack,
+    style_skeletons: {
+      matched_count: slimmedCards.length,
+      referenced_card_ids: slimmedCards.map((c) => c.id),
+      cards: slimmedCards,
+    },
+    style_memory: {
+      ...stylePack,
+      focused_attention: {
+        priority_rules: priorityRules.map((r) => ({
+          id: r.id,
+          statement: r.statement,
+          suppression_level: r.suppression_level,
+          exceptions: r.exceptions,
+        })),
+        silent_backstop_count: silentBackstopCount,
+        note: `写前聚焦以上 ${priorityRules.length} 条最高优先级固化规则即可，无需过度防御牺牲自然文气；其余 ${silentBackstopCount} 条规则在保存时由后台静默全量对账。`,
+      },
+    },
     theory_models: theoryModels,
     evidence: {
       usable_count: usableEvidence.length,
@@ -431,11 +472,11 @@ export async function getSectionBrief(db: D1Database, projectId: string, rawSect
         }
       : null,
     drafting_rules: [
-      '1. 零幻觉引注：正文每一处文献引述、数据或档案出处必须标注本节可用证据编号（如 [[E1]] 或 [[E2, E5]]），严禁手写 [^1] / ① 脚注或未入账的（作者，年份），也严禁引用 status="needs_user" 的缺口项。',
+      '1. 零幻觉引注与论断分寸：正文每处引述必须标注本节可用 [[E..]]（禁引 needs_user），并对照每条证据的 epistemic_bound 控制论断分寸（官方规划/宣示文本仅证战略意图与导向，实然统计数据方证客观能力落地，切忌下满口全称断言）。',
       '2. 直接引语红线：凡加双引号直接引述库内文献原话，所挂 [[E..]] 必须是 library_quote（exact_quote_verified=true）；对 library_paraphrase 只能用自己的学术语言转述，不得伪装为直接引语。',
-      '3. 只学骨架不抄史实：借鉴 style_skeletons 时只学 abstract_skeleton 的分句逻辑与 connectors，严禁照搬 reference_only_excerpt 中的具体国家/事件或连续超过 10 个汉字的原句片段（保存时服务器将自动比对报警）；请在 content_json.style_card_ids_referenced 中如实填入参考的卡片 ID。',
-      `4. 文法第一主基准（库内 C 刊重要文章）与《世界经济与政治》跨刊隔离：参考区间约 ${Math.round(sec.word_budget * 0.85)}–${Math.round(sec.word_budget * 1.15)} 字；正面立文与去模板保深须重点学习目标期刊档案、style_skeletons 中库内 CSSCI 核心期刊重要文章的真实句法结构与 reference_only_excerpt 学术语域密度，并遵循 section_architecture.paragraph_arc 的四步论证弧线（核心判断起笔 → 中介机制展开 → 文献/一手证据咬合 → 边界限定与尾首承接）。特别注意：《世界经济与政治》风格高度理论化独特，仅在主投《世界经济与政治》时重点参考，投其他期刊时次要考虑该刊风格。`,
-      '5. 协同指令必执行、行文习惯必固化（个人文笔让位 C 刊风格，明确要求严格落实）：对话协同写作中 Jasmine 当场下达的修改指令与已固化行文规则（style_memory.rules）必须严格执行，她在对话中提到的新习惯与要求须原话留痕并沉淀固化；同时在正面文风语域与句法组织上，个人随手文笔与历史改写范例（style_memory.exemplars）次要考虑、让位于目标刊及库内主流 C 刊重要文章的成熟学术句式（即“按她的指令和固化要求改，用 C 刊的厚重学术文法写”）；确有实质学术理由保留受限句式时，在 content_json.style_overrides 中写明 rule_id 与理由。引证诚信永远居于最高优先级。',
+      '3. 整段句群拓扑优先、只学骨不抄史实：优先照着 discourse_topologies 中原刊自然段的句群衔接链与长短句节奏成段（style_skeletons 作局部句式补充），严禁照搬原段具体国家/事件或连续超过 10 字原句；参考卡片填入 content_json.style_card_ids_referenced。',
+      `4. 文法第一主基准（库内 C 刊重要文章）与《世界经济与政治》跨刊隔离：参考区间约 ${Math.round(sec.word_budget * 0.85)}–${Math.round(sec.word_budget * 1.15)} 字；正面立文与去模板保深重点学习目标刊及库内主流 CSSCI 核心期刊重要文章文法，遵循 section_architecture.paragraph_arc 的推进逻辑。《世界经济与政治》风格独特，仅在主投《世界经济与政治》时重点参考，投其他期刊时次要考虑。`,
+      '5. 协同指令必执行、行文习惯必固化（个人文笔让位 C 刊风格，明确要求严格落实）：对话协同写作中 Jasmine 当场下达的修改指令与已固化行文规则（优先聚焦 style_memory.focused_attention.priority_rules）必须严格执行，她在对话中提到的新习惯与要求须原话留痕并沉淀固化；正面文风上个人随手文笔与历史范例让位于库内主流 C 刊成熟学术句式。引证诚信永远居于最高优先级。',
     ],
   };
 }

@@ -10,8 +10,10 @@
  * 她“这里可以写”的裁决收窄规则，多次“任何情况都不能写”的裁决只提高抑制分，绝不硬性阻断。
  */
 import type { Actor } from '../env';
+import { diagnoseWeakVerbFrames } from '../domain/discourse-topology';
 import { clip, newId, nowIso, parseJson } from '../lib/util';
 import { SECTION_LABELS, SECTION_TYPES, type SectionType } from '../shared/constants';
+import { fetchDiscourseUnitsForWriting } from './discourse-units';
 import {
   aggregateStyleMetrics,
   bigramJaccard,
@@ -2762,6 +2764,7 @@ export async function suggestRewrites(
 
   const seenMoves = new Set<string>();
   const seenPapers = new Set<string>();
+  const nonTargetJournalCounts = new Map<string, number>();
   const paths: {
     card_id: string;
     match_role: '目标期刊示范' | '库内主流C刊重要文章示范' | '《世界经济与政治》次要参考';
@@ -2780,12 +2783,13 @@ export async function suggestRewrites(
     };
   }[] = [];
 
-  for (const { c, a, cardIsWep, isTarget } of scored) {
-    if (seenPapers.has(c.paper_id) && scored.length > 5) continue;
-    const mv = c.move_name ?? c.id;
-    if (seenMoves.has(mv) && scored.length > 6) continue;
+  const pushPathItem = (entry: (typeof scored)[number]) => {
+    const { c, a, cardIsWep, isTarget } = entry;
     seenPapers.add(c.paper_id);
-    seenMoves.add(mv);
+    seenMoves.add(c.move_name ?? c.id);
+    if (!isTarget && c.journal_id) {
+      nonTargetJournalCounts.set(c.journal_id, (nonTargetJournalCounts.get(c.journal_id) ?? 0) + 1);
+    }
     const matchRole = isTarget
       ? '目标期刊示范'
       : cardIsWep && !targetIsWep
@@ -2811,7 +2815,27 @@ export async function suggestRewrites(
         printed_page: c.printed_page,
       },
     });
+  };
+
+  // Pass 1：跨刊反单刊垄断（单本非目标期刊最多占 2 席），保证多本主流 C 刊均衡呈现
+  const deferredForQuota: typeof scored = [];
+  for (const entry of scored) {
+    const { c, isTarget } = entry;
+    if (seenPapers.has(c.paper_id) && scored.length > 5) continue;
+    const mv = c.move_name ?? c.id;
+    if (seenMoves.has(mv) && scored.length > 6) continue;
+    if (!isTarget && c.journal_id && (nonTargetJournalCounts.get(c.journal_id) ?? 0) >= 2) {
+      deferredForQuota.push(entry);
+      continue;
+    }
+    pushPathItem(entry);
     if (paths.length >= 5) break;
+  }
+  // Pass 2：若其他期刊无更多候选，再用顺延候选补满
+  for (const entry of deferredForQuota) {
+    if (paths.length >= 5) break;
+    if (paths.some((p) => p.card_id === entry.c.id)) continue;
+    pushPathItem(entry);
   }
 
   let candidateCheck: {
@@ -2829,7 +2853,34 @@ export async function suggestRewrites(
     };
   }
 
-  const pack = await resolveStylePack(db, ctx, { max_rules: 40, max_exemplars: 2 });
+  const [pack, discourseBundle] = await Promise.all([
+    resolveStylePack(db, ctx, { max_rules: 40, max_exemplars: 2 }),
+    fetchDiscourseUnitsForWriting(db, {
+      journal_id: journalId,
+      section_type: resolvedSectionType,
+      language: lang,
+      limit: 2,
+      project_id: input.project_id ?? null,
+    }).catch(() => ({ count: 0, journals_represented: [] as string[], units: [] })),
+  ]);
+
+  // 按需触发：仅当原段真实出现西式机翻弱动词或研报公文腔时才推送 C 刊强谓语升级表，否则静默省略不占上下文
+  const verbUpgrades = lang === 'zh' ? diagnoseWeakVerbFrames(text) : [];
+
+  // 哪痛医哪：将“本段实际触发必须修掉的规则”置顶聚焦，其余未触发的个人固化规则退为极简底线摘要，防止模型过度防御
+  const triggeredRulesToFix = evaluation.items
+    .filter((i) => !i.overridden_reason)
+    .map((i) => ({
+      rule_id: i.rule_id,
+      statement: i.statement,
+      severity: i.severity,
+      matched_hits: i.hits.slice(0, 3),
+    }));
+  const mustHonorGuardrails = pack.rules
+    .filter((r) => !triggered.has(r.id) && (r.suppression_level >= 1 || !r.origin.includes('内置')))
+    .slice(0, 6)
+    .map((r) => `${r.id}：${r.statement}${r.exceptions ? `（例外：${clip(r.exceptions, 48)}）` : ''}`);
+
   return {
     diagnosis: {
       warnings: evaluation.warnings,
@@ -2837,6 +2888,16 @@ export async function suggestRewrites(
       metrics: evaluation.metrics,
       baseline: evaluation.baseline_summary,
     },
+    focused_diagnosis: {
+      triggered_rules_to_fix: triggeredRulesToFix,
+      must_honor_solidified_guardrails: mustHonorGuardrails,
+      silent_untriggered_rules_count: Math.max(0, pack.rules.length - triggeredRulesToFix.length - mustHonorGuardrails.length),
+      note:
+        triggeredRulesToFix.length > 0
+          ? `本段改写只需针对性消除以上 ${triggeredRulesToFix.length} 项实测触发病灶，并守住 ${mustHonorGuardrails.length} 条个人固化底线，切勿为防御未触发规则而把文气改僵。`
+          : '本段未触发字面规则告警，改写重心放在对齐原刊段落句群推进气脉与强学术谓语质感。',
+    },
+    ...(verbUpgrades.length > 0 ? { verb_frame_upgrades: verbUpgrades } : {}),
     style_priority_policy: {
       primary_benchmark: targetIsWep
         ? '主投《世界经济与政治》：重点学习《世界经济与政治》及库内 C 刊重要文章的高学理密度文法与因果复句句法（个人随手文笔偏好让位于库内论文风格）。'
@@ -2861,11 +2922,12 @@ export async function suggestRewrites(
     },
     ...(candidateCheck ? { candidate_check: candidateCheck } : {}),
     paragraph_arc: archBlueprint?.paragraph_arc ?? null,
+    discourse_topologies: discourseBundle.units,
     journal_paths: paths,
     your_exemplars: pack.exemplars,
     applicable_rules: pack.rules,
     instruction:
-      '静默执行「指令与固化规则必执行 + C 刊文法主基准 + 先锁核、后换骨」：1) 严格落实 Jasmine 的当场指令与 applicable_rules 已固化要求（若她在对话中提出新习惯与要求，务必先留痕沉淀固化）；2) 在正面文风与去模板改写句法上，重点学习 journal_paths 中目标刊及库内主流 C 刊重要文章的句法骨架与 reference_only_excerpt 学术书面语复句结构（个人随手文笔与 your_exemplars 次要考虑；非投《世界经济与政治》时次要考虑该刊独特抽象风格）；3) 内部对照 academic_anchors 完整保留核心概念、技术法律限定、中介传导链与排他/边界命题，严禁切成口水短句；4) 直接输出干净改写正文，严禁向 Jasmine 贴自检核对清单。',
+      '静默执行「哪痛医哪 + 指令与固化规则必执行 + C 刊段落句群主基准 + 先锁核、后换骨」：1) 针对 focused_diagnosis.triggered_rules_to_fix 消除当前实测病灶（若有 verb_frame_upgrades 则将机翻弱动词升级为 C 刊强学术谓语），严格遵守 Jasmine 当场指令与固化底线；2) 整段改写优先对齐 discourse_topologies 中原刊真实自然段的句群衔接链与长短句呼吸节奏（允许凝练短立论句与厚重条件因果复句错落搭配），配合 journal_paths 句法骨架（非投《世界经济与政治》时次要考虑该刊独特抽象风格）；3) 内部对照 academic_anchors 守住全部概念、文号、中介传导链与排他/边界命题；4) 直接输出干净改写正文，严禁贴自检清单。',
   };
 }
 

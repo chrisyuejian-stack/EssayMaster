@@ -2,6 +2,7 @@ import { normalizeForExcerptMatch } from '../domain/excerpt';
 import { parseJson } from '../lib/util';
 import type { SectionType } from '../shared/constants';
 import { SECTION_LABELS } from '../shared/constants';
+import { diversifyByJournalAndPaper } from './discourse-units';
 import {
   findJournalByName,
   getJournal,
@@ -397,21 +398,23 @@ export async function fetchStyleCardsForWriting(db: D1Database, q: FetchWritingC
 
     if (chosen.length < limit && q.allow_group_fallback !== false) {
       const seenIds = new Set(chosen.map((c) => c.row.id));
-      // 1) 同组主流非《世界经济与政治》C刊优先补齐
-      const nonWepGroup = diversifyByPaper(
+      // 1) 同组主流非《世界经济与政治》C刊优先均衡补齐（防单刊垄断）
+      const nonWepGroup = diversifyByJournalAndPaper(
         (await runPoolQuery({ mode: 'group_non_wep' })).filter((r) => !seenIds.has(r.id)),
         limit - chosen.length,
+        { targetJournalId: targetJournal.id, maxPerNonTargetJournal: 2 },
       );
       for (const row of nonWepGroup) {
         seenIds.add(row.id);
         chosen.push({ row, match_tier: 'same_journal_group', tier_rank: 1 });
       }
 
-      // 2) 全库主流非《世界经济与政治》C刊（CSSCI / CSSCI_EXT）重要文章补齐
+      // 2) 全库主流非《世界经济与政治》C刊（CSSCI / CSSCI_EXT）重要文章跨刊均衡补齐
       if (chosen.length < limit) {
-        const nonWepCssci = diversifyByPaper(
+        const nonWepCssci = diversifyByJournalAndPaper(
           (await runPoolQuery({ mode: 'cssci_non_wep' })).filter((r) => !seenIds.has(r.id)),
           limit - chosen.length,
+          { targetJournalId: targetJournal.id, maxPerNonTargetJournal: 2 },
         );
         for (const row of nonWepCssci) {
           seenIds.add(row.id);
@@ -430,9 +433,10 @@ export async function fetchStyleCardsForWriting(db: D1Database, q: FetchWritingC
           chosen.push({ row, match_tier: 'same_journal_group', tier_rank: 3 });
         }
         if (chosen.length < limit) {
-          const allRemain = diversifyByPaper(
+          const allRemain = diversifyByJournalAndPaper(
             (await runPoolQuery({ mode: 'all' })).filter((r) => !seenIds.has(r.id)),
             limit - chosen.length,
+            { targetJournalId: targetJournal.id, maxPerNonTargetJournal: 2 },
           );
           for (const row of allRemain) {
             seenIds.add(row.id);
@@ -445,7 +449,7 @@ export async function fetchStyleCardsForWriting(db: D1Database, q: FetchWritingC
     const rawAll = await runPoolQuery({ mode: 'all' });
     const nonWepFirst = rawAll.filter((r) => !isWepJournal({ id: r.journal_id, name_zh: r.journal_name }));
     const wepTail = rawAll.filter((r) => isWepJournal({ id: r.journal_id, name_zh: r.journal_name }));
-    const pickedNonWep = diversifyByPaper(nonWepFirst, limit);
+    const pickedNonWep = diversifyByJournalAndPaper(nonWepFirst, limit, { maxPerNonTargetJournal: 2 });
     chosen = pickedNonWep.map((row) => ({
       row,
       match_tier: 'corpus' as const,
