@@ -21,6 +21,7 @@ import { saveTheoryModel } from '../../src/db/theory';
 import { fetchStyleCardsForWriting } from '../../src/db/writing';
 import { fetchDiscourseUnitsForWriting, mineDiscourseUnitsFromCorpus } from '../../src/db/discourse-units';
 import {
+  auditConceptDrift,
   auditEpistemicOverclaims,
   auditMacroArgumentClosure,
   detectMultiRoundImplicitPreferences,
@@ -335,6 +336,44 @@ describe('P5 v0.9.14 红队回归：同构检索隔离、统稿语义边界、LI
     );
     expect(stillOpen.summary.unclosed_competing_targets).toContain(long);
 
+    const topicalAerospace = auditMacroArgumentClosure(
+      [
+        {
+          section_key: 's1',
+          heading: '引言',
+          section_type: 'introduction',
+          content_md: `既有研究提出${long}。本文认为该判断需要检验。补充足够字数以满足闭合文本门槛。`.repeat(2),
+        },
+        {
+          section_key: 's2',
+          heading: '案例',
+          section_type: 'case_tracing',
+          content_md: '后文继续介绍商业航天产业的年度发射次数与发射场建设，没有讨论该竞争性解释。补充足够字数以满足闭合文本门槛。'.repeat(2),
+        },
+      ],
+      { competing_explanations: [long] },
+    );
+    expect(topicalAerospace.summary.unclosed_competing_targets).toContain(long);
+
+    const topicalGap = auditMacroArgumentClosure(
+      [
+        {
+          section_key: 's1',
+          heading: '引言',
+          section_type: 'introduction',
+          content_md: `既有研究提出${long}。本文认为该判断需要检验。补充足够字数以满足闭合文本门槛。`.repeat(2),
+        },
+        {
+          section_key: 's2',
+          heading: '案例',
+          section_type: 'case_tracing',
+          content_md: '后文只统计了军用缺口的规模变化，没有回应竞争性解释本身。补充足够字数以满足闭合文本门槛。'.repeat(2),
+        },
+      ],
+      { competing_explanations: [long] },
+    );
+    expect(topicalGap.summary.unclosed_competing_targets).toContain(long);
+
     const quoted = auditEpistemicOverclaims([
       {
         section_key: 's2',
@@ -344,6 +383,17 @@ describe('P5 v0.9.14 红队回归：同构检索隔离、统稿语义边界、LI
       },
     ]);
     expect(quoted.items).toEqual([]);
+
+    const endorsedQuoted = auditEpistemicOverclaims([
+      {
+        section_key: 's2',
+        heading: '案例',
+        section_type: 'case_tracing',
+        content_md: '本文的核心判断是“该国已彻底打破封锁”。后文继续展开机制讨论与证据安排。',
+      },
+    ]);
+    expect(endorsedQuoted.items.length).toBeGreaterThan(0);
+    expect(endorsedQuoted.items[0]?.overclaim_phrase).toContain('彻底打破');
 
     const questioned = auditEpistemicOverclaims([
       {
@@ -574,5 +624,105 @@ describe('P5 v0.9.14 红队回归：同构检索隔离、统稿语义边界、LI
       limit: 3,
     });
     expect(units.units.every((u) => u.section_type === 'theory_framework')).toBe(true);
+  });
+
+  it('概念漂移忽略围栏代码与行内代码，Markdown 链接可见文本仍计入，英文多种子不得被空格过滤丢弃', () => {
+    const fenceOnly = auditConceptDrift([
+      {
+        section_key: 's1',
+        heading: '引言',
+        section_type: 'introduction',
+        content_md: '本文界定“能力分化”并反复使用能力分化作为核心概念。'.repeat(4),
+      },
+      {
+        section_key: 's2',
+        heading: '理论',
+        section_type: 'theory_framework',
+        content_md: '理论节继续使用能力分化解释机制传导。'.repeat(4),
+      },
+      {
+        section_key: 's3',
+        heading: '案例',
+        section_type: 'case_tracing',
+        content_md: '案例正文讨论产业政策。\n```\nconst x = "发展不平衡"\n```\n后文不再出现该学术概念，并补充足够篇幅以满足漂移检测门槛。'.repeat(8),
+      },
+    ]);
+    expect(fenceOnly.summary.colloquial_drifts).toEqual([]);
+    expect(fenceOnly.summary.dropoff_concepts.map((d) => d.concept)).toContain('能力分化');
+
+    const markupOnly = auditConceptDrift(
+      [
+        {
+          section_key: 's1',
+          heading: '引言',
+          section_type: 'introduction',
+          content_md: '本文界定“能力分化”并反复使用能力分化作为核心概念。'.repeat(4),
+        },
+        {
+          section_key: 's2',
+          heading: '理论',
+          section_type: 'theory_framework',
+          content_md: '理论节继续使用能力分化解释机制传导。'.repeat(4),
+        },
+        {
+          section_key: 's3',
+          heading: '案例',
+          section_type: 'case_tracing',
+          content_md: '案例正文不再使用该概念。\n```\n能力分化\n```\n以及 `能力分化`，并补充足够篇幅以满足漂移检测门槛。'.repeat(8),
+        },
+      ],
+      ['能力分化'],
+    );
+    expect(markupOnly.summary.dropoff_concepts.map((d) => d.concept)).toContain('能力分化');
+
+    const linkVisible = auditConceptDrift(
+      [
+        {
+          section_key: 's1',
+          heading: '引言',
+          section_type: 'introduction',
+          content_md: '本文界定“能力分化”并反复使用能力分化作为核心概念。'.repeat(4),
+        },
+        {
+          section_key: 's2',
+          heading: '理论',
+          section_type: 'theory_framework',
+          content_md: '理论节继续使用能力分化解释机制传导。'.repeat(4),
+        },
+        {
+          section_key: 's3',
+          heading: '案例',
+          section_type: 'case_tracing',
+          content_md: '案例正文继续用[能力分化](https://example.com/concept)统摄经验材料，并见表格。'.repeat(6),
+        },
+      ],
+      ['能力分化'],
+    );
+    expect(linkVisible.summary.dropoff_concepts.map((d) => d.concept)).not.toContain('能力分化');
+
+    const englishSeed = auditConceptDrift(
+      [
+        {
+          section_key: 's1',
+          heading: 'Intro',
+          section_type: 'introduction',
+          content_md: 'This paper defines capability differentiation and repeats capability differentiation as the core concept. '.repeat(6),
+        },
+        {
+          section_key: 's2',
+          heading: 'Theory',
+          section_type: 'theory_framework',
+          content_md: 'The theory section continues to use capability differentiation. '.repeat(6),
+        },
+        {
+          section_key: 's3',
+          heading: 'Case',
+          section_type: 'case_tracing',
+          content_md: 'The case section discusses industrial policy without the core concept. '.repeat(8),
+        },
+      ],
+      ['capability differentiation'],
+    );
+    expect(englishSeed.summary.dropoff_concepts.map((d) => d.concept)).toContain('capability differentiation');
   });
 });

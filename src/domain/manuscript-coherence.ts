@@ -131,12 +131,16 @@ function countSub(haystack: string, needle: string): number {
   return n;
 }
 
-function extractMatchAnchorTokens(label: string): string[] {
-  const cleaned = label
+function cleanTargetLabel(label: string): string {
+  return label
     .replace(/[“”"「」『』（）()【】[\]]/g, ' ')
     .replace(/(?:假说|视角|解释|理论|路径|模型|机制|框架|观点|论)$/g, '')
     .replace(/^(?:单纯依赖|仅仅依靠|完全依赖|一味强调)/, '')
     .trim();
+}
+
+function extractMatchAnchorTokens(label: string): string[] {
+  const cleaned = cleanTargetLabel(label);
   const tokens: string[] = [];
   if (cleaned.length >= 2 && cleaned.length <= 10) tokens.push(cleaned);
   const hanChunks = cleaned.match(/[\u4e00-\u9fff]{2,}/g) ?? [];
@@ -169,6 +173,38 @@ function extractMatchAnchorTokens(label: string): string[] {
     '观点',
   ]);
   return [...new Set(tokens.filter((t) => t.length >= 2 && t.length <= 12 && !stop.has(t)))];
+}
+
+/** 短标签仍按词根命中；长描述性靶点必须出现 ≥6 字连续回扣，避免“商业航天/军用缺口”这类议题名词被当成已经打靶。 */
+function targetAnsweredInText(target: string, text: string): boolean {
+  const cleaned = cleanTargetLabel(target);
+  if (target.length >= 3 && text.includes(target)) return true;
+  if (cleaned.length >= 4 && text.includes(cleaned)) return true;
+  if (cleaned.length <= 10) {
+    const anchors = extractMatchAnchorTokens(target);
+    return anchors.some((tok) => text.includes(tok));
+  }
+  const maxSpan = Math.min(cleaned.length, 12);
+  for (let n = maxSpan; n >= 6; n--) {
+    for (let i = 0; i <= cleaned.length - n; i++) {
+      const span = cleaned.slice(i, i + n);
+      if (/[的了]/.test(span)) continue;
+      if (text.includes(span)) return true;
+    }
+  }
+  return false;
+}
+
+/** 去掉围栏代码、行内代码与图片，并把 Markdown 链接还原为可见文本，避免 markup 干扰概念追踪。 */
+function proseForConceptScan(md: string): string {
+  return md
+    .replace(/\r\n/g, '\n')
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/~~~[\s\S]*?~~~/g, ' ')
+    .replace(/`[^`\n]+`/g, ' ')
+    .replace(/!\[[^\]]*\]\([^)]+\)/g, ' ')
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/\[([^\]]+)\]\[[^\]]*\]/g, '$1');
 }
 
 // ---------------------------------------------------------------------------
@@ -221,9 +257,8 @@ export function auditMacroArgumentClosure(
   if (countChars(verifyCloseText) >= 40) {
     for (const target of uniqCompeting) {
       const anchors = extractMatchAnchorTokens(target);
-      if (anchors.length === 0) continue;
-      const hitInClosure = anchors.some((tok) => verifyCloseText.includes(tok));
-      if (!hitInClosure) {
+      if (anchors.length === 0 && cleanTargetLabel(target).length < 4) continue;
+      if (!targetAnsweredInText(target, verifyCloseText)) {
         unclosedCompeting.push(target);
       }
     }
@@ -255,9 +290,8 @@ export function auditMacroArgumentClosure(
   if (empiricalSecs.length > 0 && countChars(empiricalText) >= 40) {
     for (const step of uniqMech) {
       const anchors = extractMatchAnchorTokens(step);
-      if (anchors.length === 0) continue;
-      const landed = anchors.some((tok) => empiricalText.includes(tok));
-      if (!landed) {
+      if (anchors.length === 0 && cleanTargetLabel(step).length < 4) continue;
+      if (!targetAnsweredInText(step, empiricalText)) {
         unlandedMech.push(step);
       }
     }
@@ -494,8 +528,8 @@ export function auditConceptDrift(
     laterSecs = nonEmpty.slice(mid);
   }
 
-  const setupJoined = setupSecs.map((s) => s.content_md).join('\n');
-  const laterJoined = laterSecs.map((s) => s.content_md).join('\n');
+  const setupJoined = setupSecs.map((s) => proseForConceptScan(s.content_md)).join('\n');
+  const laterJoined = laterSecs.map((s) => proseForConceptScan(s.content_md)).join('\n');
 
   // 3a. 核心概念立论后中途断层失踪检测
   const quotedInSetup: string[] = [];
@@ -506,7 +540,13 @@ export function auditConceptDrift(
     ...new Set(
       [...seedConcepts, ...quotedInSetup]
         .map((c) => c.trim())
-        .filter((c) => c.length >= 3 && c.length <= 14 && !/[，。；、\s]/.test(c)),
+        .filter((c) => {
+          if (c.length < 3 || c.length > 48) return false;
+          if (/[，。；、]/.test(c)) return false;
+          // 中文概念保持紧凑；英文多种子允许空格，避免 capability differentiation 被整词丢弃。
+          if (/[\u4e00-\u9fff]/.test(c) && /\s/.test(c)) return false;
+          return true;
+        }),
     ),
   ].slice(0, 18);
 
@@ -516,7 +556,7 @@ export function auditConceptDrift(
       let setupHits = 0;
       const hitKeys: string[] = [];
       for (const s of setupSecs) {
-        const c = countSub(s.content_md, concept);
+        const c = countSub(proseForConceptScan(s.content_md), concept);
         if (c > 0) {
           setupHits += c;
           hitKeys.push(s.section_key);
@@ -545,9 +585,10 @@ export function auditConceptDrift(
     const activeScholarly = rule.scholarly.find((term) => setupJoined.includes(term));
     if (!activeScholarly) continue;
     for (const sec of laterSecs) {
-      const hasAnyScholarly = rule.scholarly.some((term) => sec.content_md.includes(term));
+      const prose = proseForConceptScan(sec.content_md);
+      const hasAnyScholarly = rule.scholarly.some((term) => prose.includes(term));
       if (hasAnyScholarly) continue;
-      const m = rule.colloquial_substitutes.exec(sec.content_md);
+      const m = rule.colloquial_substitutes.exec(prose);
       if (m?.[0]) {
         colloquialDrifts.push({
           scholarly_concept: activeScholarly,
@@ -592,7 +633,29 @@ const EPISTEMIC_QUESTION_OR_DOUBT_RE =
 function stripQuotedSpans(sentence: string): string {
   return sentence
     .replace(/[“「『][^”」』]{1,120}[”」』]/g, ' ')
-    .replace(/"[^"]{1,120}"/g, ' ');
+    .replace(/[‘][^’]{1,120}[’]/g, ' ')
+    .replace(/"[^"]{1,120}"/g, ' ')
+    .replace(/'[^']{1,120}'/g, ' ');
+}
+
+const REPORTED_OR_CRITIQUED_QUOTE_RE =
+  /(?:宣称|声称|扬言|报道称|公报称|官员|官方|媒体报道|这一说法|该说法|这一判断|该判断|误当作|混淆了)/;
+
+const AUTHOR_ENDORSED_QUOTE_RE =
+  /(?:本文|笔者|本研究|核心判断|我们的判断|可以认定|作者认为)/;
+
+/** 引语中的绝对化表述：作者转述/批评时豁免，作者自己背书的加引号判断仍计入。 */
+function textForOverclaimScan(sentence: string): string {
+  const stripped = stripQuotedSpans(sentence);
+  const triggerInFull = OVERCLAIM_TRIGGER_RE.test(sentence);
+  OVERCLAIM_TRIGGER_RE.lastIndex = 0;
+  const triggerOutsideQuotes = OVERCLAIM_TRIGGER_RE.test(stripped);
+  OVERCLAIM_TRIGGER_RE.lastIndex = 0;
+  if (!triggerInFull) return stripped;
+  if (triggerOutsideQuotes) return sentence;
+  if (AUTHOR_ENDORSED_QUOTE_RE.test(sentence)) return sentence;
+  if (REPORTED_OR_CRITIQUED_QUOTE_RE.test(sentence)) return stripped;
+  return sentence;
 }
 
 const PRIMARY_DESIGNATOR_HINT_RE =
@@ -625,8 +688,9 @@ export function auditEpistemicOverclaims(
 
     for (const sent of sentences) {
       if (NEGATED_OR_HEDGED_GUARD_RE.test(sent) || EPISTEMIC_QUESTION_OR_DOUBT_RE.test(sent)) continue;
-      const unquoted = stripQuotedSpans(sent);
-      const m = OVERCLAIM_TRIGGER_RE.exec(unquoted);
+      const scanText = textForOverclaimScan(sent);
+      const m = OVERCLAIM_TRIGGER_RE.exec(scanText);
+      OVERCLAIM_TRIGGER_RE.lastIndex = 0;
       if (!m?.[0]) continue;
       const phrase = m[0];
 
