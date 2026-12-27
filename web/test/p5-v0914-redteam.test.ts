@@ -455,6 +455,41 @@ describe('P5 v0.9.14 红队回归：同构检索隔离、统稿语义边界、LI
     );
     expect(absentMech.summary.unlanded_mechanism_steps).toContain(mech);
 
+    const extractedLanded = auditMacroArgumentClosure([
+      {
+        section_key: 's1',
+        heading: '理论',
+        section_type: 'theory_framework',
+        content_md: '理论框架提出经由国内制度筛选的中介传导。补充足够字数以满足闭合文本门槛。'.repeat(2),
+      },
+      {
+        section_key: 's2',
+        heading: '案例',
+        section_type: 'case_tracing',
+        content_md: '案例追踪了国内制度筛选如何改变政策响应。补充足够字数以满足闭合文本门槛。'.repeat(2),
+      },
+    ]);
+    expect(extractedLanded.summary.mechanism_steps_checked).toContain('国内制度筛选');
+    expect(extractedLanded.summary.mechanism_steps_checked).not.toContain('国内制度筛选的中介');
+    expect(extractedLanded.summary.unlanded_mechanism_steps).not.toContain('国内制度筛选');
+    expect(extractedLanded.summary.unlanded_mechanism_steps).not.toContain('国内制度筛选的中介');
+
+    const extractedAbsent = auditMacroArgumentClosure([
+      {
+        section_key: 's1',
+        heading: '理论',
+        section_type: 'theory_framework',
+        content_md: '理论框架提出经由国内制度筛选的中介传导。补充足够字数以满足闭合文本门槛。'.repeat(2),
+      },
+      {
+        section_key: 's2',
+        heading: '案例',
+        section_type: 'case_tracing',
+        content_md: '案例只罗列年度发射次数与发射场建设，没有展开该中介过程。补充足够字数以满足闭合文本门槛。'.repeat(2),
+      },
+    ]);
+    expect(extractedAbsent.summary.unlanded_mechanism_steps).toContain('国内制度筛选');
+
     const quoted = auditEpistemicOverclaims([
       {
         section_key: 's2',

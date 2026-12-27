@@ -210,6 +210,10 @@ function isNoisyExtractedMechanismFragment(fragment: string): boolean {
   return /(?:经由|依托|通过)/.test(fragment);
 }
 
+function normalizeExtractedMechanismFragment(fragment: string): string {
+  return fragment.replace(/(?:的)?中介$/, '').trim();
+}
+
 /** 去掉围栏代码、行内代码、图片与 Markdown 表格，并把链接还原为可见文本，避免 markup 干扰概念追踪。 */
 function proseForConceptScan(md: string): string {
   return md
@@ -305,9 +309,13 @@ export function auditMacroArgumentClosure(
     .map((s) => s.content_md)
     .join('\n');
   for (const m of theoryText.matchAll(/(?:经由|依托|通过)[“「]?([\u4e00-\u9fff]{3,10})(?:的)?(?:中介|筛选|传导|过滤|挤出|锁定)[”」]?/g)) {
-    if (m[1] && !isNoisyExtractedMechanismFragment(m[1])) mechCandidates.push(m[1]);
+    if (!m[1] || isNoisyExtractedMechanismFragment(m[1])) continue;
+    const normalized = normalizeExtractedMechanismFragment(m[1]);
+    if (normalized.length >= 3) mechCandidates.push(normalized);
   }
-  const uniqMech = [...new Set(mechCandidates.map((c) => c.trim()).filter((c) => c.length >= 3 && c.length <= 28))].slice(0, 8);
+  const uniqMech = [
+    ...new Set(mechCandidates.map((c) => normalizeExtractedMechanismFragment(c.trim())).filter((c) => c.length >= 3 && c.length <= 28)),
+  ].slice(0, 8);
   const unlandedMech: string[] = [];
 
   if (empiricalSecs.length > 0 && countChars(empiricalText) >= 40) {
