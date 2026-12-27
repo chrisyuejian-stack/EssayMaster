@@ -16,6 +16,13 @@ import {
   detectStyleCardCopyOverlaps,
   parseEvidenceCitationMarkers,
 } from './draft-checks';
+import {
+  runMacroManuscriptCoherenceAudit,
+  type CoherenceEvidenceBinding,
+  type JournalSectionShareBaseline,
+  type MacroArgumentSpec,
+  type MacroCoherenceReport,
+} from './manuscript-coherence';
 
 // ---------------------------------------------------------------------------
 // 1. 目标期刊引注模式解析
@@ -222,7 +229,8 @@ export type LintCategory =
   | 'anti_copy'
   | 'de_ai_style'
   | 'journal_compliance'
-  | 'term_consistency';
+  | 'term_consistency'
+  | 'argument_coherence';
 
 export interface LintIssue {
   severity: LintSeverity;
@@ -253,6 +261,7 @@ export interface LintEvidenceLite {
   exact_quote_verified: boolean;
   printed_page: string | null;
   paper_id: string | null;
+  claim_or_summary?: string | null;
   excerpt: string | null;
   source_citation: string | null;
   bib_url?: string | null;
@@ -285,6 +294,9 @@ export interface RunManuscriptLintInput {
   /** P5：按章节预先由行文记忆仲裁层算好的文风体检（提供时取代旧版内置套话检测，避免重复计数） */
   style_evaluations?: Record<string, LintStyleEvaluation>;
   core_concepts: string[];
+  /** P5.7 统稿阶段专属：跨节论证靶点规格与分刊篇幅配比基线 */
+  macro_argument_spec?: MacroArgumentSpec;
+  section_share_baseline?: JournalSectionShareBaseline | null;
   journal: {
     name: string | null;
     language: 'zh' | 'en';
@@ -336,6 +348,7 @@ export interface ManuscriptLintResult {
     cited_codes: string[];
   }[];
   term_consistency: TermConsistencyReport;
+  macro_coherence?: MacroCoherenceReport;
   /** P5：逐章文风对照（草稿指标 vs 目标期刊同章节基线 + 命中规则） */
   style_comparison?: {
     section_key: string;
@@ -930,6 +943,64 @@ export function runDeterministicManuscriptLint(input: RunManuscriptLintInput): M
     });
   }
 
+  // 8. P5.7 统稿级跨节论证靶点闭合、分刊章节篇幅配比、核心概念漂移与证据效力过载体检（仅在统稿阶段运行，零硬阻断）
+  const coherenceEvMap = new Map<string, CoherenceEvidenceBinding>();
+  for (const e of input.evidence) {
+    let effTier: string | null = null;
+    if (input.trusted_sources && input.trusted_sources.length > 0) {
+      const urls = [...new Set([...extractUrlsFromText(e.source_citation), ...(e.bib_url?.trim() ? [e.bib_url.trim()] : [])])];
+      for (const u of urls) {
+        const evaluated = evaluateUrlAgainstWhitelist(u, input.trusted_sources);
+        if (evaluated.effective_tier) {
+          effTier = evaluated.effective_tier;
+          break;
+        }
+      }
+    }
+    coherenceEvMap.set(e.code.toUpperCase(), {
+      code: e.code.toUpperCase(),
+      kind: e.kind,
+      status: e.status,
+      source_citation: e.source_citation,
+      claim_or_summary: e.claim_or_summary ?? null,
+      effective_tier: effTier,
+    });
+  }
+
+  const wordMap = new Map(sectionBreakdown.map((b) => [b.section_key, b.word_count]));
+  const macroCoherence = runMacroManuscriptCoherenceAudit({
+    sections: input.sections
+      .filter((s) => s.status !== 'missing')
+      .map((s) => ({
+        section_key: s.section_key,
+        heading: s.heading,
+        section_type: s.section_type,
+        content_md: s.content_md,
+        word_count: wordMap.get(s.section_key),
+      })),
+    core_concepts: input.core_concepts,
+    argument_spec: input.macro_argument_spec,
+    section_share_baseline: input.section_share_baseline,
+    evidence_by_code: coherenceEvMap,
+  });
+
+  for (const adv of macroCoherence.advisories) {
+    const cat: LintCategory =
+      adv.kind === 'section_proportion'
+        ? 'journal_compliance'
+        : adv.kind === 'concept_drift'
+          ? 'term_consistency'
+          : 'argument_coherence';
+    issues.push({
+      severity: adv.severity,
+      category: cat,
+      code: adv.code,
+      section_key: adv.section_key,
+      message: adv.message,
+      suggestion: adv.suggestion,
+    });
+  }
+
   // 排序：blocker → warning → info
   const sevRank: Record<LintSeverity, number> = { blocker: 0, warning: 1, info: 2 };
   issues.sort((a, b) => sevRank[a.severity] - sevRank[b.severity]);
@@ -984,6 +1055,7 @@ export function runDeterministicManuscriptLint(input: RunManuscriptLintInput): M
     citation_mode: input.journal.citation_mode,
     section_breakdown: sectionBreakdown,
     term_consistency: termConsistency,
+    macro_coherence: macroCoherence,
     ...(input.style_evaluations
       ? {
           style_comparison: input.sections

@@ -5,6 +5,7 @@ import {
   type DocxBlock,
   type DocxFootnoteItem,
 } from '../domain/docx';
+import type { MacroArgumentSpec } from '../domain/manuscript-coherence';
 import {
   resolveCitationMode,
   runDeterministicManuscriptLint,
@@ -32,6 +33,7 @@ import {
   type ArtifactRow,
   type WritingProjectRow,
 } from './projects';
+import { loadJournalSectionShareBaseline } from './section-architecture';
 import { listTrustedSources } from './sources';
 import { evaluateDraftStyle } from './style-memory';
 import { DomainValidationError } from './theory';
@@ -331,6 +333,39 @@ async function loadManuscriptContext(
   };
 }
 
+function extractMacroArgumentSpec(argument: ArtifactRow | null): MacroArgumentSpec {
+  if (!argument) return {};
+  const cj = argument.content_json;
+  const comp: string[] = [];
+  if (Array.isArray(cj.competing_explanations)) {
+    for (const item of cj.competing_explanations) {
+      if (typeof item === 'string' && item.trim()) comp.push(item.trim());
+      else if (item && typeof item === 'object') {
+        const exp = (item as { explanation?: unknown; name?: unknown }).explanation ?? (item as { name?: unknown }).name;
+        if (typeof exp === 'string' && exp.trim()) comp.push(exp.trim());
+      }
+    }
+  }
+  const mech: string[] = [];
+  if (Array.isArray(cj.mechanism)) {
+    for (const item of cj.mechanism) {
+      if (typeof item === 'string' && item.trim()) mech.push(item.trim());
+      else if (item && typeof item === 'object') {
+        const st = (item as { step?: unknown; name?: unknown }).step ?? (item as { name?: unknown }).name;
+        if (typeof st === 'string' && st.trim()) mech.push(st.trim());
+      }
+    }
+  }
+  let scope: string | null = null;
+  if (typeof cj.scope_conditions === 'string') scope = cj.scope_conditions;
+  else if (Array.isArray(cj.scope_conditions)) scope = cj.scope_conditions.map(String).join('；');
+  return {
+    competing_explanations: comp,
+    mechanism_steps: mech,
+    scope_conditions: scope,
+  };
+}
+
 // ---------------------------------------------------------------------------
 // 1. S7 全稿确定性体检（lint_manuscript）
 // ---------------------------------------------------------------------------
@@ -343,10 +378,15 @@ export async function lintManuscript(
   const project = await getWritingProject(db, projectId);
   if (!project) throw new DomainValidationError('not_found', `写作项目 ${projectId} 不存在。`);
 
-  const ctx = await loadManuscriptContext(db, project, {
-    citation_style: opts.citation_style ?? 'auto',
-    approved_sections_only: opts.approved_sections_only ?? false,
-  });
+  const [ctx, sectionShareBaseline] = await Promise.all([
+    loadManuscriptContext(db, project, {
+      citation_style: opts.citation_style ?? 'auto',
+      approved_sections_only: opts.approved_sections_only ?? false,
+    }),
+    loadJournalSectionShareBaseline(db, {
+      journal_id: project.target_journal_ids[0] ?? null,
+    }),
+  ]);
 
   // P5：逐章经行文记忆仲裁层体检（与分节简报、保存体检同一引擎）
   const styleEvaluations: Record<string, LintStyleEvaluation> = {};
@@ -395,6 +435,8 @@ export async function lintManuscript(
     trusted_sources: ctx.trustedSources,
     style_cards: ctx.styleCards,
     core_concepts: ctx.coreConcepts,
+    macro_argument_spec: extractMacroArgumentSpec(ctx.argument),
+    section_share_baseline: sectionShareBaseline,
     journal: {
       name: ctx.journal?.name_zh ?? null,
       language: ctx.journal?.language ?? 'zh',

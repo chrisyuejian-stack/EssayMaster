@@ -11,6 +11,10 @@
  */
 import type { Actor } from '../env';
 import { diagnoseWeakVerbFrames } from '../domain/discourse-topology';
+import {
+  detectMultiRoundImplicitPreferences,
+  type RevisionPairForAttribution,
+} from '../domain/manuscript-coherence';
 import { clip, d1LikePattern, newId, nowIso, parseJson } from '../lib/util';
 import { SECTION_LABELS, SECTION_TYPES, type SectionType } from '../shared/constants';
 import { fetchDiscourseUnitsForWriting } from './discourse-units';
@@ -2025,6 +2029,84 @@ export async function consolidateStyleMemory(db: D1Database) {
   const stale = rules.filter((r) => r.status !== 'candidate' && r.origin !== 'system_builtin' && r.triggered_count === 0 && r.created_at < sixtyAgo);
   const narrowing = rules.filter((r) => r.overridden_count >= NARROWING_OVERRIDE_THRESHOLD || (r.allowed_count >= 1 && r.firm_never_count >= 1));
   const candidates = rules.filter((r) => r.status === 'candidate');
+
+  // Stage ④ 专属：从多轮改稿版本链（v1 → 最终认可定稿 / 亲手改稿）与改写正反例中离线归因隐式偏好（零写时延迟）
+  const [{ results: draftChains }, { results: exemplarRows }] = await Promise.all([
+    db
+      .prepare(
+        `SELECT first_art.project_id, first_art.section_key,
+                first_art.content_md AS before_md,
+                final_art.content_md AS after_md,
+                final_art.created_by AS final_author
+         FROM project_artifacts first_art
+         JOIN project_artifacts final_art
+           ON final_art.project_id = first_art.project_id
+          AND final_art.section_key = first_art.section_key
+          AND final_art.kind = 'section_draft'
+         WHERE first_art.kind = 'section_draft'
+           AND first_art.section_key IS NOT NULL
+           AND first_art.version = 1
+           AND final_art.version > 1
+           AND (final_art.status = 'approved' OR final_art.created_by = 'user')
+           AND final_art.version = (
+             SELECT MAX(pa2.version)
+             FROM project_artifacts pa2
+             WHERE pa2.project_id = first_art.project_id
+               AND pa2.section_key = first_art.section_key
+               AND pa2.kind = 'section_draft'
+               AND (pa2.status = 'approved' OR pa2.created_by = 'user')
+           )
+         ORDER BY final_art.updated_at DESC
+         LIMIT 36`,
+      )
+      .all<{
+        project_id: string;
+        section_key: string;
+        before_md: string;
+        after_md: string;
+        final_author: string;
+      }>(),
+    db
+      .prepare(
+        `SELECT project_id, section_type, before_text, after_text, author_of_after
+         FROM style_exemplars
+         WHERE status != 'rejected' AND before_text != '' AND after_text != ''
+         ORDER BY updated_at DESC
+         LIMIT 40`,
+      )
+      .all<{
+        project_id: string | null;
+        section_type: string | null;
+        before_text: string;
+        after_text: string;
+        author_of_after: string;
+      }>(),
+  ]);
+
+  const revisionPairs: RevisionPairForAttribution[] = [
+    ...draftChains.map((r) => ({
+      source_kind: 'section_chain' as const,
+      project_id: r.project_id,
+      section_key: r.section_key,
+      is_user_authored: r.final_author === 'user',
+      before_text: r.before_md.slice(0, 6000),
+      after_text: r.after_md.slice(0, 6000),
+    })),
+    ...exemplarRows.map((e) => ({
+      source_kind: 'exemplar' as const,
+      project_id: e.project_id,
+      section_key: e.section_type,
+      is_user_authored: e.author_of_after === 'user',
+      before_text: e.before_text,
+      after_text: e.after_text,
+    })),
+  ];
+
+  const existingUserStatements = rules
+    .filter((r) => r.origin !== 'system_builtin')
+    .map((r) => r.statement);
+  const implicitAttributions = detectMultiRoundImplicitPreferences(revisionPairs, existingUserStatements);
+
   return {
     duplicates,
     kind_conflicts: conflicts,
@@ -2039,6 +2121,7 @@ export async function consolidateStyleMemory(db: D1Database) {
       suggestion: '根据豁免与“这里可以写”的裁决，补写 exceptions 或缩小作用域，提交 Jasmine 确认。',
     })),
     candidates_awaiting_scope: candidates.map((r) => ({ id: r.id, statement: r.statement, scope: scopeLabel(r), project_id: r.project_id })),
+    implicit_revision_attributions: implicitAttributions,
   };
 }
 

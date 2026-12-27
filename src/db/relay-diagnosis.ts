@@ -1,5 +1,10 @@
 import { countAcademicWords } from '../domain/draft-checks';
 import {
+  runMacroManuscriptCoherenceAudit,
+  type MacroArgumentSpec,
+  type MacroCoherenceReport,
+} from '../domain/manuscript-coherence';
+import {
   countChars,
   extractAnchorTermsFromTexts,
   extractSubstantiveMarkers,
@@ -13,7 +18,7 @@ import type { SectionType } from '../shared/constants';
 import { SECTION_LABELS, SECTION_TYPES } from '../shared/constants';
 import { findJournalByName } from './journals';
 import { getWritingProject } from './projects';
-import { buildSectionArchitectureBlueprint } from './section-architecture';
+import { buildSectionArchitectureBlueprint, loadJournalSectionShareBaseline } from './section-architecture';
 import { evaluateDraftStyle, loadProjectAcademicAnchors } from './style-memory';
 import { DomainValidationError } from './theory';
 
@@ -89,6 +94,7 @@ export interface RelayDiagnosisReport {
   sections: RelaySectionDiagnosis[];
   cross_section_redundancies: RelayRedundancyHit[];
   coherence_and_transition_gaps: RelayCoherenceGap[];
+  macro_coherence: MacroCoherenceReport;
   relay_workflow_guidance: string[];
 }
 
@@ -532,6 +538,57 @@ export async function diagnoseRelayManuscript(
   const totalWarnings = sectionDiagnoses.reduce((acc, s) => acc + s.style_warnings.length, 0);
   const hasUnfinishedTail = coherenceGaps.some((g) => g.kind === 'unfinished_tail');
 
+  const sectionShareBaseline = await loadJournalSectionShareBaseline(db, {
+    journal_id: journalId,
+    journal_name: journalName,
+  });
+
+  const macroSpec: MacroArgumentSpec = {};
+  if (anchorSeed?.argument) {
+    const rawComp = anchorSeed.argument.competing_explanations;
+    if (Array.isArray(rawComp)) {
+      macroSpec.competing_explanations = rawComp
+        .map((c) =>
+          typeof c === 'string'
+            ? c
+            : c && typeof c === 'object'
+              ? String((c as { explanation?: unknown }).explanation ?? '')
+              : '',
+        )
+        .filter(Boolean);
+    }
+    const rawMech = anchorSeed.argument.mechanism;
+    if (Array.isArray(rawMech)) {
+      macroSpec.mechanism_steps = rawMech
+        .map((m) =>
+          typeof m === 'string'
+            ? m
+            : m && typeof m === 'object'
+              ? String((m as { step?: unknown }).step ?? '')
+              : '',
+        )
+        .filter(Boolean);
+    }
+    if (typeof anchorSeed.argument.scope_conditions === 'string') {
+      macroSpec.scope_conditions = anchorSeed.argument.scope_conditions;
+    } else if (Array.isArray(anchorSeed.argument.scope_conditions)) {
+      macroSpec.scope_conditions = anchorSeed.argument.scope_conditions.map(String).join('；');
+    }
+  }
+
+  const macroCoherence = runMacroManuscriptCoherenceAudit({
+    sections: sections.map((s, idx) => ({
+      section_key: s.section_key,
+      heading: s.heading,
+      section_type: s.section_type,
+      content_md: s.content_md,
+      word_count: sectionDiagnoses[idx]?.word_count,
+    })),
+    core_concepts: globalConceptPool.slice(0, 18),
+    argument_spec: macroSpec,
+    section_share_baseline: sectionShareBaseline,
+  });
+
   return {
     overview: {
       project_id: projectId,
@@ -548,9 +605,10 @@ export async function diagnoseRelayManuscript(
     sections: sectionDiagnoses,
     cross_section_redundancies: topRedundancies,
     coherence_and_transition_gaps: coherenceGaps.slice(0, 15),
+    macro_coherence: macroCoherence,
     relay_workflow_guidance: [
       '1. 先锁核：各节 extracted_locks 中的核心概念、精确法案/项目标识、排他命题与边界限定构成改写硬约束，润色去 AI 腔时一律静默保留，严禁缩句抹平。',
-      '2. 消重复：对照 cross_section_redundancies 逐对分工——前节保留机制定义，后节删去重复事实复述并深挖传导限度。',
+      '2. 消重复与合靶点：对照 cross_section_redundancies 消除跨节重复铺垫，同时对照 macro_coherence.advisories 补齐“立靶未打”的竞争性解释排他、落地理论机制词汇、统一漂移概念并收敛过载满话。',
       '3. 补断层与续写收尾：对照 coherence_and_transition_gaps 修补段间尾首咬合，并按目标期刊结语四步弧线补全未完末节。',
       '4. 换骨不降维：逐节配合 get_section_brief / suggest_rewrites 消除 style_warnings，保持句均复句密度匹配目标刊 P50 基线，完成后直接呈现干净学术定稿。',
     ],

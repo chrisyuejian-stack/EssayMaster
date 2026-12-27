@@ -1,3 +1,4 @@
+import type { JournalSectionShareBaseline } from '../domain/manuscript-coherence';
 import type { StyleBaseline } from '../domain/style-detectors';
 import { guessSectionType } from '../domain/style-detectors';
 import { clip, parseJson } from '../lib/util';
@@ -379,4 +380,77 @@ export async function buildSectionArchitectureBlueprint(
       inter_paragraph_transition: tpl.transition,
     },
   };
+}
+
+/**
+ * 从 journal_style_metrics 语料实测统计中提取目标期刊（或主流非《世经政》C 刊语料库）的四大模块篇幅占比基线。
+ */
+export async function loadJournalSectionShareBaseline(
+  db: D1Database,
+  opts: { journal_id?: string | null; journal_name?: string | null } = {},
+): Promise<JournalSectionShareBaseline | null> {
+  let journalId = opts.journal_id ?? null;
+  let journalName = opts.journal_name ?? null;
+  if (!journalId && journalName?.trim()) {
+    const j = await findJournalByName(db, journalName.trim());
+    if (j) {
+      journalId = j.id;
+      journalName = j.name_zh;
+    }
+  }
+  const targetIsWep = isWepJournal({ id: journalId, name_zh: journalName });
+
+  const summarizeRows = (
+    rows: { section_type: string; paper_count: number; char_count: number }[],
+    label: string,
+  ): JournalSectionShareBaseline | null => {
+    let front = 0;
+    let theory = 0;
+    let emp = 0;
+    let conc = 0;
+    for (const r of rows) {
+      if (r.paper_count <= 0 || r.char_count <= 0) continue;
+      const avgPerPaper = r.char_count / r.paper_count;
+      if (r.section_type === 'introduction' || r.section_type === 'literature_review') front += avgPerPaper;
+      else if (r.section_type === 'theory_framework' || r.section_type === 'research_design') theory += avgPerPaper;
+      else if (r.section_type === 'case_tracing' || r.section_type === 'quantitative_discussion') emp += avgPerPaper;
+      else if (r.section_type === 'conclusion') conc += avgPerPaper;
+    }
+    const sum = front + theory + emp + conc;
+    if (sum < 1000 || emp <= 0) return null;
+    return {
+      source_label: label,
+      front_setup_pct: Math.round((front / sum) * 100),
+      theory_design_pct: Math.round((theory / sum) * 100),
+      empirical_pct: Math.round((emp / sum) * 100),
+      conclusion_pct: Math.max(5, Math.round((conc / sum) * 100)),
+    };
+  };
+
+  if (journalId) {
+    const { results: ownRows } = await db
+      .prepare('SELECT section_type, paper_count, char_count FROM journal_style_metrics WHERE journal_id = ?')
+      .bind(journalId)
+      .all<{ section_type: string; paper_count: number; char_count: number }>();
+    const maxPapers = ownRows.reduce((m, r) => Math.max(m, r.paper_count), 0);
+    if (ownRows.length >= 3 && maxPapers >= 2) {
+      const ownBaseline = summarizeRows(ownRows, `《${journalName ?? journalId}》库内实测章节配比`);
+      if (ownBaseline) return ownBaseline;
+    }
+  }
+
+  const wepFilter = targetIsWep ? '' : "AND m.journal_id != 'jn_zh_001' AND coalesce(j.name_zh, '') != '世界经济与政治'";
+  const { results: corpusRows } = await db
+    .prepare(
+      `SELECT m.section_type, SUM(m.paper_count) AS paper_count, SUM(m.char_count) AS char_count
+       FROM journal_style_metrics m
+       LEFT JOIN journals j ON j.id = m.journal_id
+       WHERE j.tier IN ('CSSCI', 'SSCI', 'CSSCI_EXT') ${wepFilter}
+       GROUP BY m.section_type`,
+    )
+    .all<{ section_type: string; paper_count: number; char_count: number }>();
+  if (corpusRows.length >= 3) {
+    return summarizeRows(corpusRows, '库内主流核心期刊实测章节配比');
+  }
+  return null;
 }

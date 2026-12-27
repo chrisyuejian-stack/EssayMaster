@@ -171,7 +171,7 @@ import { mineDiscourseUnitsFromCorpus } from '../db/discourse-units';
 import { rebuildSemanticVectors } from '../db/semantic-index';
 import { GUIDE_STAGES, GUIDES } from './guides';
 
-export const SERVER_VERSION = '0.9.12';
+export const SERVER_VERSION = '0.9.13';
 
 const INSTRUCTIONS = `EssayMaster：管理员兼研究者 Jasmine 的国际关系（中文 CSSCI / 英文 SSCI）论文资料库、深度解构与协同写作引擎。
 【自然语言指令路由】用户（Jasmine）只用简短日常自然语言下达指令（如“开始精读新上传的论文”“精读《某刊》一次10篇”“归纳《世界经济与政治》风格档案”“帮我按《外交评论》风格写一段文献综述”），无需用户输入工具名或流程细节。你必须自动识别意图，并在进入任一环节前主动调用 get_reading_guide(stage) 拉取内部质量标准严格执行：
@@ -2405,8 +2405,8 @@ export function buildServer(ctx: Ctx): McpServer {
   server.registerTool(
     'consolidate_style_memory',
     {
-      title: '整理行文记忆',
-      description: '收工或 Jasmine 说“整理一下我的文风规则”时调用：找出近义重复规则、同作用域下的避免 / 偏好冲突、长期未触发的规则、需要收窄的规则（多次豁免后仍获认可，或既有“这里可以写”又有“任何情况都不能写”），以及等待跨项目确认的候选规则。结果交 Jasmine 裁决。',
+      title: '整理行文记忆与多轮改稿隐式偏好归因',
+      description: '收工或 Jasmine 说“整理一下我的文风规则”时调用：1) 找出近义重复规则、同作用域下的避免/偏好冲突、长期未触发规则、需要收窄的规则以及等待跨项目确认的候选规则；2) 离线对比多轮改稿版本链（v1 → 认可定稿/亲手改稿）与改写正反例，自动归因尚未入库的隐式行文习惯（implicit_revision_attributions）并生成带检测器的候选规则草稿交 Jasmine 拍板。',
       inputSchema: {},
       annotations: { readOnlyHint: true },
     },

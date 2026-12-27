@@ -67,7 +67,7 @@ const call = (token, name, args) => mcp(token, 'tools/call', { name, arguments: 
 
 console.log('— 健康检查与登录');
 check((await api('GET', '/healthz')).json.ok, 'healthz');
-check((await api('GET', '/healthz')).json.version === '0.9.12', 'healthz 版本 0.9.12');
+check((await api('GET', '/healthz')).json.version === '0.9.13', 'healthz 版本 0.9.13');
 check((await api('GET', '/api/overview')).status === 401, '未登录访问被拒');
 check((await api('POST', '/api/projects/x/relay-diagnose', { raw_markdown: '未登录不得触发半成品接力诊断接口，这段文字足够长以满足最短长度。' })).status === 401, '未登录不得调用接力诊断');
 check((await api('GET', '/api/style-exemplars')).status === 401, '未登录不得读取改写正反例原句');
