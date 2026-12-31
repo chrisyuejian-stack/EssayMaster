@@ -33,11 +33,12 @@
 - **写清情境与推进方式，不设机械禁词表**：
   - 不合格示例：`禁止使用顿号和“本文”`。
   - 合格示例：`statement="不用三项以上抽象名词并列短语堆叠论述；能写出具体机构行动时直接以行为体作主语"`，`applies_when="中文正文各章节阐述政策过程与因果机制时"`，`exceptions="并列项用于实质性跨案例比较或正式类型学划分时不受限"`。
-- **选准作用域（`scope_level`）与检测器（`detector`）**：
+- **选准作用域（`scope_level`，“未定义范围走通用、有特别定义走特定范围”原则）与检测器（`detector`）**：
+  - **作用域判定铁律**：若 Jasmine 提出的行文或章法要求**未限定特定范围**，默认作为通用中文国关学术要求沉淀（`scope_level="language"`, `language="zh"`）；若她**明确定义了特定范围、特定期刊、特定章节或仅限当前项目**（如某刊字数上限、某刊引言体例或某篇接力稿的特定口径），则严格按对应的 `journal` / `journal_section` / `section_type`（或项目 `preferences`）记录和沉淀，绝不把单一期刊或单篇口径生搬硬套为全局死规矩；
   - 若针对某刊某节（如《现代国际关系》引言不单列方法材料段），设为 `journal_section` 并指定 `journal` + `section_type`；
   - 若针对所有中文引言（如引言少用“本文将从……层面展开”的元叙事句），设为 `section_type`（`introduction`）；
-  - 若针对全部中文学术写作，设为 `language`（`zh`）；
-  - 可绑定内置检测器（`cliche_phrases` / `shouxian_qici` / `numbered_enumeration` / `repeated_paragraph_opener` / `meta_narration` / `abstract_parallel` / `dense_enumeration` / `method_paragraph_in_intro` / `capital_metonymy`〔首都借代国家〕 / `quoted_abstract_and_vague`〔双引号抽象短语与“相关……”含混指代〕）或克制的正则检测器；若未传 `detector`，服务器也会根据规则表述自动识别匹配的内置检测器或编译禁用词表/模板句型；纯高阶语义或章法立场原则（如“一句围绕一个核心判断”“按国际政治解释需要取舍技术信息”）可显式传 `detector=null`（作为写前简报与改写保深规范注入生效，不作字面机械扫描）。
+  - 若针对全部中文学术写作（如平实表达不自造复合大词、除文献综述外学者智库入注不入正文），设为 `language`（`zh`）；
+  - 可绑定内置检测器（`cliche_phrases` / `shouxian_qici` / `numbered_enumeration` / `repeated_paragraph_opener` / `meta_narration` / `abstract_parallel` / `dense_enumeration` / `method_paragraph_in_intro` / `capital_metonymy`〔首都借代国家〕 / `quoted_abstract_and_vague`〔双引号抽象短语与“相关……”含混指代〕）或克制的正则检测器（对允许低频自然出现、仅忌连续高频堆叠的句式，务必配置 `"min_in_window": 2, "window_chars": 600`）；纯高阶语义或章法立场原则可显式传 `detector=null`。
 - **候选规则项目内即刻试行、跨项目必经确认**：
   - AI 调用 `propose_style_rule` 生成的规则默认为 `status="candidate"`；传入 `project_id` 后，它**立即在该项目内按提示级（`hint`）试行**，不影响其他项目；
   - 只有当 Jasmine 在对话中明确表态同意（如“可以，以后中文论文都按这个来”），才可调用 `review_style_rule(rule_id=..., action="activate", user_confirmation=她的原话)` 升级为跨项目生效（`active`）。
@@ -55,14 +56,15 @@
      - **`verdict="disallowed_here"`（这个情况下也不能写）**：记录具体情境原因，冲突卡片在检索中降权并加注张力提醒；
      - **`verdict="never"`（斩钉截铁任何情况都不能写）**：累计有效否定次数（`firm_never - allowed_here`）。达到 1 次升为抑制等级 1（告警 + 冲突卡明显降权）；**累计达到 3 次升为抑制等级 2**（`fetch_style_cards` 自动排除冲突卡片、简报下达强约束指令、体检醒目告警，使该写法出现概率极低，但仍不设硬性阻断）。
 
-### 第 4 步：回挂学术锚点与段落弧线、静默执行“换句法不降维”改写
-调用 `suggest_rewrites(text=待改段落, journal=..., section_type=..., project_id=..., section_key=...)`（凡属写作项目内的段落或分节改写，**必须同时传 `project_id` 与 `section_key`**，由服务器自动回挂题卡谜题、论证框架机制/竞争性解释、本节 `[[E..]]` 证据精确命题、关联理论模型、`paragraph_arc` 段落四步论证弧线，并在 `journal_paths` 中附原刊语域密度原句 `reference_only_excerpt`；若系外部导入的全篇半成品接力精修，先调 `diagnose_relay_manuscript` 一次性锁定全稿学术锚点、跨节重复段对与段间衔接断层）：
-- **局部改写静默保深四铁律（内部强制核对，不考核字数增减，严禁向 Jasmine 贴保深自检清单）**：
-  1. **不压扁中介机制（防 `causal_flattened`）**：保留 `X → M → Y` 的中间制度/认知/资源传导环节与条件/让步从句骨架，绝不为了消去长句或模板词而缩句为“X 对 Y 有显著影响”的平铺判断；
-  2. **不抹除排他与边界命题**：原段中的竞争性解释排除句（如“不能仅由……解释”“并非充分解释”）以及证据效力/条件边界限定句（如“尚不足以证明……”“受制于/有赖于……”），改写后必须完整保留学理张力；
-  3. **不泛化专业概念与一手事实颗粒度**：保留理论概念词根、引号界定术语以及法案/许可/文号的精确技术法律限定（如具体授权范围、条款号、`[[E..]]` 绑定），严禁偷懒替换为日常上位泛词；
-  4. **不把厚重学术复句切碎成口水短句（防 `syntactic_atomization`）**：消除高频连续排比与密集套话，遵循 `paragraph_arc` 的四步推进节奏与目标刊句长 P50 基线，写出**“带让步/条件/范围限定从句 + 密集专业概念主干 + 强因果谓语”**的核心期刊书面语复句。
-- 拟好改写稿后，可先传入 `suggest_rewrites(..., candidate_rewrite=改写草稿)` 做一次内部静默自检；确认文风告警消除且 `depth_retention.preserved = true`（`causal_flattened = false` 且 `syntactic_atomization = false`）后，直接向 Jasmine 输出干净学术正文（无需来回汇报“保留了哪些学术要素”）。
+### 第 4 步：回挂学术锚点与全篇上下文、静默执行“换句法不降维 + 零重复自然衔接”改写
+调用 `suggest_rewrites(text=待改段落或语句, journal=..., section_type=..., project_id=..., section_key=...)`（凡属写作项目内的分节、单段乃至单句改写，**必须同时传 `project_id` 与 `section_key`**，由服务器自动回挂题卡谜题、论证框架、本节 `[[E..]]` 证据精确命题、`paragraph_arc` 段落四步弧线，以及 **`manuscript_coherence_context`〔该段在全篇中的前后相邻段上下文与跨章节重复论述扫描〕**）：
+- **局部改写静默保深与全篇连贯五铁律（内部强制核对，不考核字数增减，严禁向 Jasmine 贴保深自检清单）**：
+  1. **不压扁中介机制（防 `causal_flattened`）**：保留 `X → M → Y` 的中间制度/认知/资源传导环节与条件/让步从句骨架，绝不缩句为平铺判断；
+  2. **不抹除排他与边界命题**：原段中的竞争性解释排除句与证据效力/条件边界限定句，改写后必须完整保留学理张力；
+  3. **不泛化专业概念与一手事实颗粒度，且不自造复合大词**：保留理论概念词根与法案/许可/文号精确限定，消除“去引号后的自造宏大复合词”，改用平实准确学术表达；
+  4. **不把厚重学术复句切碎成口水短句（防 `syntactic_atomization`）**：消除高频连续排比与密集套话，遵循 `paragraph_arc` 与目标刊句长 P50 基线；
+  5. **单段单句修改亦须上下文自然衔接且全篇零重复**：对照 `manuscript_coherence_context.surrounding_context` 确保改后句段与上一段收尾、下一段开篇自然咬合，对照 `manuscript_redundancies`（及 `candidate_check.redundancy_warnings`）确保改写未与其他章节或本节其他段落产生重复论述。
+- 拟好改写稿后，可先传入 `suggest_rewrites(..., candidate_rewrite=改写草稿)` 做一次内部静默自检；确认文风告警与跨章重复告警消除且 `depth_retention.preserved = true` 后，直接向 Jasmine 输出干净学术正文。
 
 ---
 

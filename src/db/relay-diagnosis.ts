@@ -1,9 +1,11 @@
 import { countAcademicWords } from '../domain/draft-checks';
 import {
   runMacroManuscriptCoherenceAudit,
+  type JournalWordLengthBaseline,
   type MacroArgumentSpec,
   type MacroCoherenceReport,
 } from '../domain/manuscript-coherence';
+import { hasAiSearchTrackingParam } from './sources';
 import {
   countChars,
   extractAnchorTermsFromTexts,
@@ -18,7 +20,11 @@ import type { SectionType } from '../shared/constants';
 import { SECTION_LABELS, SECTION_TYPES } from '../shared/constants';
 import { findJournalByName } from './journals';
 import { getWritingProject } from './projects';
-import { buildSectionArchitectureBlueprint, loadJournalSectionShareBaseline } from './section-architecture';
+import {
+  buildSectionArchitectureBlueprint,
+  loadJournalSectionShareBaseline,
+  loadJournalWordLengthBaseline,
+} from './section-architecture';
 import { evaluateDraftStyle, loadProjectAcademicAnchors } from './style-memory';
 import { DomainValidationError } from './theory';
 
@@ -27,6 +33,22 @@ export interface RelaySectionInput {
   heading: string;
   section_type: SectionType;
   content_md: string;
+}
+
+export interface RelayHeadingSkeletonItem {
+  level: 1 | 2 | 3;
+  heading: string;
+  section_key: string;
+}
+
+export interface RelayOriginalFootnotesInventory {
+  total_detected: number;
+  zh_count: number;
+  ru_count: number;
+  en_count: number;
+  tracking_url_count: number;
+  samples: string[];
+  inheritance_mandate: string;
 }
 
 export interface RelayRedundancyHit {
@@ -90,6 +112,12 @@ export interface RelayDiagnosisReport {
     redundancy_pairs_found: number;
     coherence_gaps_found: number;
   };
+  journal_word_baseline: JournalWordLengthBaseline;
+  original_heading_skeleton: {
+    headings: RelayHeadingSkeletonItem[];
+    preservation_mandate: string;
+  };
+  original_footnotes_inventory: RelayOriginalFootnotesInventory;
   global_concept_pool: string[];
   sections: RelaySectionDiagnosis[];
   cross_section_redundancies: RelayRedundancyHit[];
@@ -538,10 +566,109 @@ export async function diagnoseRelayManuscript(
   const totalWarnings = sectionDiagnoses.reduce((acc, s) => acc + s.style_warnings.length, 0);
   const hasUnfinishedTail = coherenceGaps.some((g) => g.kind === 'unfinished_tail');
 
-  const sectionShareBaseline = await loadJournalSectionShareBaseline(db, {
-    journal_id: journalId,
-    journal_name: journalName,
-  });
+  const [sectionShareBaseline, journalWordBaseline, attachmentRows, evidenceRows] = await Promise.all([
+    loadJournalSectionShareBaseline(db, {
+      journal_id: journalId,
+      journal_name: journalName,
+    }),
+    loadJournalWordLengthBaseline(db, {
+      journal_id: journalId,
+      journal_name: journalName,
+      language: journalLang,
+    }),
+    projectId
+      ? db
+          .prepare('SELECT filename, substr(extracted_text, 1, 120000) AS extracted_text FROM project_attachments WHERE project_id = ? ORDER BY created_at ASC LIMIT 4')
+          .bind(projectId)
+          .all<{ filename: string; extracted_text: string | null }>()
+          .catch(() => ({ results: [] as { filename: string; extracted_text: string | null }[] }))
+      : Promise.resolve({ results: [] as { filename: string; extracted_text: string | null }[] }),
+    projectId
+      ? db
+          .prepare("SELECT source_citation FROM evidence_items WHERE project_id = ? AND status != 'needs_user' AND source_citation IS NOT NULL LIMIT 200")
+          .bind(projectId)
+          .all<{ source_citation: string | null }>()
+          .catch(() => ({ results: [] as { source_citation: string | null }[] }))
+      : Promise.resolve({ results: [] as { source_citation: string | null }[] }),
+  ]);
+
+  // 提取原稿一、二、三级标题骨架（提醒接力精修默认保留原题与标题骨架，不强加 AI 二元概念大帽子）
+  const inferSemanticHeadingLevel = (h: string, fallback: 1 | 2 | 3 = 1): 1 | 2 | 3 => {
+    const clean = h.replace(/^#+\s*/, '').trim();
+    if (/^[（(][一二三四五六七八九十]+[)）]/.test(clean)) return 2;
+    if (/^\d+[.、．]\s*\S+/.test(clean)) return 3;
+    if (/^[一二三四五六七八九十]+、/.test(clean)) return 1;
+    return fallback;
+  };
+  const headingSkeleton: RelayHeadingSkeletonItem[] = [];
+  for (const sec of sections) {
+    headingSkeleton.push({
+      level: inferSemanticHeadingLevel(sec.heading, 1),
+      heading: sec.heading,
+      section_key: sec.section_key,
+    });
+    for (const rawLine of sec.content_md.split('\n')) {
+      const trimmed = rawLine.trim();
+      if (!trimmed || trimmed.length > 72) continue;
+      const mMd = /^(#{2,4})\s+(.+)$/.exec(trimmed);
+      if (mMd) {
+        const hashes = mMd[1]!.length;
+        const hText = mMd[2]!.trim();
+        const lvl: 1 | 2 | 3 = inferSemanticHeadingLevel(hText, hashes <= 2 ? 2 : 3);
+        if (hText && hText !== sec.heading) {
+          headingSkeleton.push({ level: lvl, heading: hText, section_key: sec.section_key });
+        }
+        continue;
+      }
+      if (/^[（(][一二三四五六七八九十]+[)）]\s*\S+/.test(trimmed) && !/[。！？!?；;]$/.test(trimmed)) {
+        headingSkeleton.push({ level: 2, heading: trimmed, section_key: sec.section_key });
+      } else if (/^\d+[.、．]\s*\S+/.test(trimmed) && trimmed.length <= 42 && !/[。！？!?；;]$/.test(trimmed)) {
+        headingSkeleton.push({ level: 3, heading: trimmed, section_key: sec.section_key });
+      }
+    }
+  }
+
+  // 清点原稿或项目台账中的原始引注（中/俄/英三语识别 + AI 搜索追踪链接排查）
+  const footnotePool: string[] = [];
+  const rawSourcesToScan = [
+    input.raw_markdown ?? '',
+    ...sections.map((s) => s.content_md),
+    ...(attachmentRows.results ?? []).map((a) => a.extracted_text ?? ''),
+  ].filter(Boolean);
+  const fnLineRe = /^(?:\[\^\d+\]:\s*(.+)|[①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳]\s*(.+)|\[(\d{1,3})\]\s+(.+))$/;
+  const seenFn = new Set<string>();
+  for (const src of rawSourcesToScan) {
+    for (const rawLine of src.split('\n')) {
+      const t = rawLine.trim();
+      if (t.length < 12 || t.length > 800) continue;
+      const m = fnLineRe.exec(t);
+      const body = (m?.[1] ?? m?.[2] ?? m?.[4] ?? '').trim();
+      if (!body || seenFn.has(body)) continue;
+      if (!/(?:\d{4}|http|第\s*\d+\s*页|pp?\.\s*\d+|《|“|"|[А-Яа-яЁё])/.test(body)) continue;
+      seenFn.add(body);
+      footnotePool.push(body);
+    }
+  }
+  if (footnotePool.length === 0 && (evidenceRows.results ?? []).length > 0) {
+    for (const r of evidenceRows.results ?? []) {
+      const c = r.source_citation?.trim();
+      if (c && !seenFn.has(c)) {
+        seenFn.add(c);
+        footnotePool.push(c);
+      }
+    }
+  }
+  let zhFn = 0;
+  let ruFn = 0;
+  let enFn = 0;
+  let trackingUrlCount = 0;
+  for (const fn of footnotePool) {
+    if (/[А-Яа-яЁё]/.test(fn)) ruFn++;
+    else if (/[\u4e00-\u9fff]/.test(fn)) zhFn++;
+    else if (/[A-Za-z]/.test(fn)) enFn++;
+    const urls = fn.match(/https?:\/\/[^\s)）\]>”"']+/gi) ?? [];
+    if (urls.some((u) => hasAiSearchTrackingParam(u))) trackingUrlCount++;
+  }
 
   const macroSpec: MacroArgumentSpec = {};
   if (anchorSeed?.argument) {
@@ -601,16 +728,33 @@ export async function diagnoseRelayManuscript(
       redundancy_pairs_found: topRedundancies.length,
       coherence_gaps_found: coherenceGaps.length,
     },
+    journal_word_baseline: journalWordBaseline,
+    original_heading_skeleton: {
+      headings: headingSkeleton.slice(0, 48),
+      preservation_mandate:
+        '接力改稿默认优先保留原作者题目（或仅作平实化微调，严禁擅自冠以“XX与XX：”预设二元对立概念大帽子）及原有一、二、三级标题骨架，仅对表述不准确、层级缺失或序号不统一的小标题作局部微调。',
+    },
+    original_footnotes_inventory: {
+      total_detected: footnotePool.length,
+      zh_count: zhFn,
+      ru_count: ruFn,
+      en_count: enFn,
+      tracking_url_count: trackingUrlCount,
+      samples: footnotePool.slice(0, 5).map((f) => clip(f, 140)),
+      inheritance_mandate:
+        '原稿已有的准确中/俄/英一手文献与学术引注必须优先继承并按目标期刊注释体例（含再次引用短注与访问日期规范）统一格式化；若核查发现原注页码、译名、链接追踪参数或可公开核验范围存在出入，应在保留或修正引注的同时单独附《原注核对与差异说明》。',
+    },
     global_concept_pool: globalConceptPool.slice(0, 45),
     sections: sectionDiagnoses,
     cross_section_redundancies: topRedundancies,
     coherence_and_transition_gaps: coherenceGaps.slice(0, 15),
     macro_coherence: macroCoherence,
     relay_workflow_guidance: [
-      '1. 先锁核：各节 extracted_locks 中的核心概念、精确法案/项目标识、排他命题与边界限定构成改写硬约束，润色去 AI 腔时一律静默保留，严禁缩句抹平。',
-      '2. 消重复与合靶点：对照 cross_section_redundancies 消除跨节重复铺垫，同时对照 macro_coherence.advisories 补齐“立靶未打”的竞争性解释排他、落地理论机制词汇、统一漂移概念并收敛过载满话。',
-      '3. 补断层与续写收尾：对照 coherence_and_transition_gaps 修补段间尾首咬合，并按目标期刊结语四步弧线补全未完末节。',
-      '4. 换骨不降维：逐节配合 get_section_brief / suggest_rewrites 消除 style_warnings，保持句均复句密度匹配目标刊 P50 基线，完成后直接呈现干净学术定稿。',
+      '1. 保原题骨架与继承原注：严格遵守 original_heading_skeleton 与 original_footnotes_inventory，不强套“XX与XX：”概念化副标题，完整继承原稿严谨的一手及多语种引注并单列原注核对出入说明。',
+      '2. 先锁核且平实不造词：守住各节 extracted_locks 中的概念、精确法案/项目标识、排他命题与边界限定；彻底清除“全谱系溃退/高周转轨道/体系化挤压”等自造宏大复合词（无论加不加引号），用平实厚重的学术语言直陈制度约束与因果传导。',
+      '3. 隐身学术归因与区分单方口径：除文献述评外，正文直陈经核实的政策与经验判断、将学者与智库归入页下注；对未兑现的官方规划或单方报道须显式标明主体口径，跨年度纵向统计表统一采用同一权威报告的最新回溯序列并复算合计。',
+      '4. 全文消重复与自然逻辑衔接：对照 cross_section_redundancies 与 macro_coherence 彻底消除跨章节及同节重复论述，对照 coherence_and_transition_gaps 修补章节与段落尾首实质逻辑咬合。',
+      `5. 对齐目标刊纯正文篇幅与结语上限：参照 journal_word_baseline（${journalWordBaseline.source_label}纯正文区间 ${journalWordBaseline.recommended_body_range[0]}–${journalWordBaseline.recommended_body_range[1]} 字，结语上限 ${journalWordBaseline.recommended_conclusion_max} 字，均不含页下注）收束全稿并补全凝练结语。`,
     ],
   };
 }

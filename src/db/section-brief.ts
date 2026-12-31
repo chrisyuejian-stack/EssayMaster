@@ -1,4 +1,5 @@
 import { classifyEvidenceEpistemicTier } from '../domain/discourse-topology';
+import { countAcademicWords } from '../domain/draft-checks';
 import { clip, parseJson } from '../lib/util';
 import type { SectionType } from '../shared/constants';
 import { SECTION_TYPES } from '../shared/constants';
@@ -6,7 +7,7 @@ import { fetchDiscourseUnitsForWriting } from './discourse-units';
 import { listEvidence, listProjectAttachments, loadProjectOutlineSections } from './evidence';
 import { getJournalProfileBundle } from './journals';
 import { getEffectiveArtifact, getWritingProject } from './projects';
-import { buildSectionArchitectureBlueprint } from './section-architecture';
+import { buildSectionArchitectureBlueprint, loadJournalWordLengthBaseline } from './section-architecture';
 import { analyzeEmpiricalCitations, listCitationPatterns } from './sources';
 import { resolveStylePack } from './style-memory';
 import { DomainValidationError } from './theory';
@@ -25,11 +26,20 @@ function collectLinkedPaperIds(v: unknown, out: Set<string>, key = ''): void {
   }
 }
 
+function headParagraph(md: string, maxChars = 220): string {
+  const paras = md
+    .split(/\n\s*\n/)
+    .map((p) => p.trim())
+    .filter((p) => p && !p.startsWith('#') && !p.startsWith('|'));
+  const first = paras[0] ?? md.trim();
+  return clip(first, maxChars);
+}
+
 function tailParagraph(md: string, maxChars = 280): string {
   const paras = md
     .split(/\n\s*\n/)
     .map((p) => p.trim())
-    .filter((p) => p && !p.startsWith('#'));
+    .filter((p) => p && !p.startsWith('#') && !p.startsWith('|'));
   const last = paras[paras.length - 1] ?? md.trim();
   return last.length <= maxChars ? last : `……${last.slice(-maxChars)}`;
 }
@@ -280,7 +290,18 @@ export async function getSectionBrief(db: D1Database, projectId: string, rawSect
     project_id: project.id,
   });
 
-  const [evBundle, attachments, notesRes, journalCitationPatterns, empiricalCitations, sectionArchitecture, discourseBundle] = await Promise.all([
+  const journalLanguage = journalBundle?.journal.language ?? 'zh';
+  const [
+    evBundle,
+    attachments,
+    notesRes,
+    journalCitationPatterns,
+    empiricalCitations,
+    sectionArchitecture,
+    discourseBundle,
+    journalWordBaseline,
+    otherDraftRows,
+  ] = await Promise.all([
     listEvidence(db, project.id, { section_key: sec.section_key, include_global: true }),
     listProjectAttachments(db, project.id),
     db
@@ -293,7 +314,7 @@ export async function getSectionBrief(db: D1Database, projectId: string, rawSect
       journal_id: primaryJournalId,
       journal_name: primaryJournalName,
       section_type: sectionType,
-      language: 'zh',
+      language: journalLanguage,
     }),
     fetchDiscourseUnitsForWriting(db, {
       journal_id: primaryJournalId,
@@ -303,7 +324,53 @@ export async function getSectionBrief(db: D1Database, projectId: string, rawSect
       limit: 3,
       project_id: project.id,
     }).catch(() => ({ count: 0, journals_represented: [] as string[], units: [] })),
+    loadJournalWordLengthBaseline(db, {
+      journal_id: primaryJournalId,
+      journal_name: primaryJournalName,
+      language: journalLanguage,
+    }),
+    db
+      .prepare(
+        `SELECT section_key, version, status, content_md
+         FROM project_artifacts
+         WHERE project_id = ? AND kind = 'section_draft' AND coalesce(section_key, '') != ? AND status NOT IN ('rejected', 'superseded')
+         ORDER BY CASE status WHEN 'approved' THEN 0 ELSE 1 END, version DESC`,
+      )
+      .bind(project.id, sec.section_key)
+      .all<{ section_key: string | null; version: number; status: string; content_md: string }>(),
   ]);
+
+  const outlineOrder = new Map(outline.sections.map((s, i) => [s.section_key, { order: i, heading: s.heading }]));
+  const seenOtherKeys = new Set<string>();
+  const otherDraftedSectionsDigest: {
+    section_key: string;
+    heading: string;
+    status: string;
+    word_count: number;
+    opening_thesis: string;
+    closing_thesis: string;
+    order: number;
+  }[] = [];
+  for (const r of otherDraftRows.results ?? []) {
+    const k = r.section_key ?? '';
+    if (!k || seenOtherKeys.has(k) || !r.content_md.trim()) continue;
+    seenOtherKeys.add(k);
+    const meta = outlineOrder.get(k);
+    otherDraftedSectionsDigest.push({
+      section_key: k,
+      heading: meta?.heading ?? k,
+      status: r.status,
+      word_count: countAcademicWords(r.content_md),
+      opening_thesis: headParagraph(r.content_md, 190),
+      closing_thesis: tailParagraph(r.content_md, 190),
+      order: meta?.order ?? 999,
+    });
+  }
+  otherDraftedSectionsDigest.sort((a, b) => a.order - b.order);
+
+  const prefConclusionMax =
+    typeof project.preferences.conclusion_max_words === 'number' ? project.preferences.conclusion_max_words : null;
+  const effectiveConclusionMax = prefConclusionMax ?? journalWordBaseline.recommended_conclusion_max;
 
   // 减法原则：当已有 ≥2 个完整原刊段落句群拓扑示范时，单句骨架卡自动收敛至 4 张以内作局部修辞补充，避免上下文指令膨胀
   const slimmedCards = discourseBundle.count >= 2 ? styleCards.slice(0, 4) : styleCards;
@@ -364,9 +431,25 @@ export async function getSectionBrief(db: D1Database, projectId: string, rawSect
       purpose: sec.purpose,
       moves: sec.moves,
       word_budget: sec.word_budget,
-      word_range_recommended: [Math.round(sec.word_budget * 0.85), Math.round(sec.word_budget * 1.15)],
+      word_range_recommended:
+        sectionType === 'conclusion'
+          ? [Math.min(Math.round(sec.word_budget * 0.8), effectiveConclusionMax), Math.min(Math.round(sec.word_budget * 1.1), effectiveConclusionMax)]
+          : [Math.round(sec.word_budget * 0.85), Math.round(sec.word_budget * 1.15)],
       evidence_slots: sec.evidence_slots,
       citation_slots: sec.citation_slots,
+    },
+    word_budget_policy: {
+      body_excludes_footnotes: project.preferences.body_excludes_footnotes !== false,
+      accounting_note: '全篇及各节字数统一按纯正文字数核算（不含页下注与参考文献），导出时同时汇报纯正文字数与含注总字数。',
+      scope_resolution_priority: '项目显式设定（preferences.word_target / conclusion_max_words） > 目标期刊库内实证基线 > 通用核心期刊基线',
+      project_word_target: project.preferences.word_target ?? null,
+      target_journal_empirical_baseline: journalWordBaseline,
+      ...(sectionType === 'conclusion'
+        ? {
+            effective_conclusion_max_words: effectiveConclusionMax,
+            conclusion_cap_source: prefConclusionMax ? '本项目显式设定' : journalWordBaseline.source_label,
+          }
+        : {}),
     },
     neighbors: {
       previous_section: prevSec
@@ -388,6 +471,12 @@ export async function getSectionBrief(db: D1Database, projectId: string, rawSect
             purpose: nextSec.purpose,
           }
         : null,
+    },
+    cross_section_anti_redundancy_and_flow: {
+      other_drafted_sections_count: otherDraftedSectionsDigest.length,
+      other_drafted_sections_digest: otherDraftedSectionsDigest.map(({ order: _o, ...rest }) => rest),
+      mandate:
+        '严守各章节职责边界并确保章节与段落逻辑自然衔接：1) 对照 other_drafted_sections_digest，凡其他章节已展开的历史背景、政策文件定义或相同案例事实，本节严禁重新铺陈（跨章涉及同一事实时仅以半句条件状语回指，直接切入本节增量因果环节）；2) 首段须自然承接 neighbors.previous_section 的收尾未决问题，末段须自然引出 neighbors.next_section 的分析任务，段与段之间以实质逻辑咬合推进，杜绝机械“首先/其次”堆叠。',
     },
     project_anchors: {
       topic_card: topicCard
@@ -489,11 +578,12 @@ export async function getSectionBrief(db: D1Database, projectId: string, rawSect
         }
       : null,
     drafting_rules: [
-      '1. 零幻觉引注与论断分寸：正文每处引述必须标注本节可用 [[E..]]（禁引 needs_user），并对照每条证据的 epistemic_bound 控制论断分寸（官方规划/宣示文本仅证战略意图与导向，实然统计数据方证客观能力落地，切忌下满口全称断言）。',
-      '2. 直接引语红线：凡加双引号直接引述库内文献原话，所挂 [[E..]] 必须是 library_quote（exact_quote_verified=true）；对 library_paraphrase 只能用自己的学术语言转述，不得伪装为直接引语。',
-      '3. 整段句群拓扑优先、只学骨不抄史实：优先照着 discourse_topologies 中原刊自然段的句群衔接链与长短句节奏成段（style_skeletons 作局部句式补充），严禁照搬原段具体国家/事件或连续超过 10 字原句；参考卡片填入 content_json.style_card_ids_referenced。',
-      `4. 文法第一主基准（库内 C 刊重要文章）与《世界经济与政治》跨刊隔离：参考区间约 ${Math.round(sec.word_budget * 0.85)}–${Math.round(sec.word_budget * 1.15)} 字；正面立文与去模板保深重点学习目标刊及库内主流 CSSCI 核心期刊重要文章文法，遵循 section_architecture.paragraph_arc 的推进逻辑。《世界经济与政治》风格独特，仅在主投《世界经济与政治》时重点参考，投其他期刊时次要考虑。`,
-      '5. 协同指令必执行、行文习惯必固化（个人文笔让位 C 刊风格，明确要求严格落实）：对话协同写作中 Jasmine 当场下达的修改指令与已固化行文规则（优先聚焦 style_memory.focused_attention.priority_rules）必须严格执行，她在对话中提到的新习惯与要求须原话留痕并沉淀固化；正面文风上个人随手文笔与历史范例让位于库内主流 C 刊成熟学术句式。引证诚信永远居于最高优先级。',
+      '1. 零幻觉引注与隐身归因分寸：正文每处引述必须标注本节可用 [[E..]]（禁引 needs_user）；除引言文献述评外，正文直接陈述经核实的政策与经验判断并将学者/智库姓名归入页下注，对尚未兑现的官方规划、企业预期或单方报道须显式标明主体口径（不把单方宣示写成既成事实）。',
+      '2. 直接引语与纵向同源统计红线：凡加双引号直接引述库内文献原话，所挂 [[E..]] 必须是 library_quote（exact_quote_verified=true）；跨年度纵向统计表必须采用同一权威报告的最新回溯序列并复算分项与合计，严禁将不同年份报告当期初值机械拼接。',
+      '3. 整段句群拓扑优先、平实厚重不造词：优先照着 discourse_topologies 中原刊自然段的句群衔接链成段，遵循 section_architecture.paragraph_arc 的推进逻辑，以平实准确的学术语言直接讲清制度约束与因果传导，严禁自造未经学界公认的多字复合大词（无论是否去引号），亦严禁照搬文法卡原句史实。',
+      `4. 各刊自适应纯正文篇幅与跨刊隔离：本节纯正文参考区间约 ${Math.round(sec.word_budget * 0.85)}–${Math.round(sec.word_budget * 1.15)} 字${sectionType === 'conclusion' ? `（结语上限参考 ${effectiveConclusionMax} 字，依据：${prefConclusionMax ? '本项目显式设定' : journalWordBaseline.source_label}）` : ''}；《世界经济与政治》高抽象风格仅在主投该刊时重点参考，投其他期刊时次要考虑。`,
+      '5. 全篇防重复与章节段落自然衔接：落笔前必查 cross_section_anti_redundancy_and_flow，严禁重复其他章节已论述的背景、文件或案例细节；首尾与相邻章节、段与段之间必须以实质因果或条件递进自然衔接。',
+      '6. 协同指令必执行、行文习惯必固化：Jasmine 当场指令与 style_memory.focused_attention.priority_rules 必须严格执行；对话中未指定特定范围的要求按通用规则沉淀，指定特定期刊/章节/项目范围的要求严格按对应作用域记录沉淀。',
     ],
   };
 }

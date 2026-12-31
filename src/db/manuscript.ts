@@ -1,3 +1,4 @@
+import { countAcademicWords } from '../domain/draft-checks';
 import {
   buildManuscriptDocx,
   makeInternalFootnoteToken,
@@ -33,7 +34,7 @@ import {
   type ArtifactRow,
   type WritingProjectRow,
 } from './projects';
-import { loadJournalSectionShareBaseline } from './section-architecture';
+import { loadJournalSectionShareBaseline, loadJournalWordLengthBaseline } from './section-architecture';
 import { listTrustedSources } from './sources';
 import { evaluateDraftStyle } from './style-memory';
 import { DomainValidationError } from './theory';
@@ -378,15 +379,21 @@ export async function lintManuscript(
   const project = await getWritingProject(db, projectId);
   if (!project) throw new DomainValidationError('not_found', `写作项目 ${projectId} 不存在。`);
 
+  const primaryJournalId = project.target_journal_ids[0] ?? null;
   const [ctx, sectionShareBaseline] = await Promise.all([
     loadManuscriptContext(db, project, {
       citation_style: opts.citation_style ?? 'auto',
       approved_sections_only: opts.approved_sections_only ?? false,
     }),
     loadJournalSectionShareBaseline(db, {
-      journal_id: project.target_journal_ids[0] ?? null,
+      journal_id: primaryJournalId,
     }),
   ]);
+  const journalWordBaseline = await loadJournalWordLengthBaseline(db, {
+    journal_id: primaryJournalId,
+    journal_name: ctx.journal?.name_zh ?? null,
+    language: ctx.journal?.language ?? 'zh',
+  });
 
   // P5：逐章经行文记忆仲裁层体检（与分节简报、保存体检同一引擎）
   const styleEvaluations: Record<string, LintStyleEvaluation> = {};
@@ -400,7 +407,7 @@ export async function lintManuscript(
       : {};
     const ev = await evaluateDraftStyle(db, {
       md: sec.content_md,
-      ctx: { journal_id: project.target_journal_ids[0] ?? null, section_type: sec.section_type, language: ctx.journal?.language ?? 'zh', project_id: project.id },
+      ctx: { journal_id: primaryJournalId, section_type: sec.section_type, language: ctx.journal?.language ?? 'zh', project_id: project.id },
       style_overrides: (artJson.style_overrides as { rule_id: string; reason: string }[] | undefined) ?? [],
     });
     styleEvaluations[sec.section_key] = {
@@ -411,6 +418,9 @@ export async function lintManuscript(
       triggered_rule_ids: ev.triggered_rule_ids,
     };
   }
+
+  const prefConclusionMax =
+    typeof project.preferences.conclusion_max_words === 'number' ? project.preferences.conclusion_max_words : null;
 
   return runDeterministicManuscriptLint({
     style_evaluations: styleEvaluations,
@@ -429,6 +439,7 @@ export async function lintManuscript(
     outline_approved: ctx.outline?.status === 'approved',
     total_word_budget: ctx.totalWordBudget,
     preference_word_target: project.preferences.word_target ?? null,
+    preference_conclusion_max_words: prefConclusionMax,
     sections: ctx.sections,
     orphan_section_keys: ctx.orphanSectionKeys,
     evidence: ctx.evidence,
@@ -437,6 +448,7 @@ export async function lintManuscript(
     core_concepts: ctx.coreConcepts,
     macro_argument_spec: extractMacroArgumentSpec(ctx.argument),
     section_share_baseline: sectionShareBaseline,
+    journal_word_baseline: journalWordBaseline,
     journal: {
       name: ctx.journal?.name_zh ?? null,
       language: ctx.journal?.language ?? 'zh',
@@ -815,11 +827,20 @@ export async function assembleManuscript(
     .filter((i) => i.severity === 'warning')
     .map((i) => `${i.section_key ? `[${i.section_key}] ` : ''}${i.message}`);
 
+  const bodyWordCount = lint.metrics.total_body_words;
+  const footnoteWordCount = footnotes.reduce((acc, f) => acc + countAcademicWords(f.text), 0);
+  const bibliographyWordCount = (bibliographyBlock?.entries ?? []).reduce((acc, e) => acc + countAcademicWords(e), 0);
+  const totalWithFootnotesWordCount = bodyWordCount + footnoteWordCount + bibliographyWordCount;
+
   const contentJson = {
     title: ctx.manuscriptTitle,
     target_journal: ctx.journal?.name_zh ?? null,
     citation_mode: mode,
-    word_count: lint.metrics.total_body_words,
+    word_count: bodyWordCount,
+    body_word_count: bodyWordCount,
+    footnote_word_count: footnoteWordCount,
+    bibliography_word_count: bibliographyWordCount,
+    total_with_footnotes_word_count: totalWithFootnotesWordCount,
     abstract_zh_words: lint.metrics.abstract_zh_words,
     abstract_en_words: lint.metrics.abstract_en_words,
     section_manifest: ctx.sections.map((s) => ({
@@ -879,7 +900,7 @@ export async function assembleManuscript(
         action: gateSkipped ? 'gate_skip' : 'create',
         entity_type: 'project_artifact',
         entity_id: artifactId,
-        summary: `${project.title}｜${ARTIFACT_KIND_LABELS.manuscript} v${version}（${lint.metrics.total_body_words} 字，注释 ${footnotes.length} 条，.docx ${Math.ceil(docxBytes.byteLength / 1024)} KB）`,
+        summary: `${project.title}｜${ARTIFACT_KIND_LABELS.manuscript} v${version}（纯正文 ${bodyWordCount} 字，含注总计 ${totalWithFootnotesWordCount} 字，注释 ${footnotes.length} 条，.docx ${Math.ceil(docxBytes.byteLength / 1024)} KB）`,
       }),
     ]);
   } catch (err) {

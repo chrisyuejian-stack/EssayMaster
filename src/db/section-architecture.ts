@@ -1,4 +1,4 @@
-import type { JournalSectionShareBaseline } from '../domain/manuscript-coherence';
+import type { JournalSectionShareBaseline, JournalWordLengthBaseline } from '../domain/manuscript-coherence';
 import type { StyleBaseline } from '../domain/style-detectors';
 import { guessSectionType } from '../domain/style-detectors';
 import { clip, parseJson } from '../lib/util';
@@ -454,3 +454,218 @@ export async function loadJournalSectionShareBaseline(
   }
   return null;
 }
+
+function percentileSorted(sorted: number[], q: number): number {
+  if (sorted.length === 0) return 0;
+  if (sorted.length === 1) return sorted[0]!;
+  const pos = (sorted.length - 1) * q;
+  const lo = Math.floor(pos);
+  const hi = Math.ceil(pos);
+  const frac = pos - lo;
+  return Math.round((sorted[lo] ?? 0) * (1 - frac) + (sorted[hi] ?? 0) * frac);
+}
+
+/**
+ * 从库内已精读论文的纯正文（物理剥离页下注 footnote_text 与卷末英文要目跳页）及结语章节统计中，
+ * 动态提取目标期刊（或通用核心期刊语料）的纯正文字数区间与结语篇幅上限基线。
+ *
+ * 优先级：项目显式设定（preferences.word_target / conclusion_max_words） > 目标期刊实测基线 > 通用核心期刊基线。
+ */
+export async function loadJournalWordLengthBaseline(
+  db: D1Database,
+  opts: { journal_id?: string | null; journal_name?: string | null; language?: 'zh' | 'en' } = {},
+): Promise<JournalWordLengthBaseline> {
+  let journalId = opts.journal_id ?? null;
+  let journalName = opts.journal_name ?? null;
+  let lang: 'zh' | 'en' = opts.language ?? 'zh';
+
+  if (journalId) {
+    const j = await db
+      .prepare('SELECT id, name_zh, name_en, language FROM journals WHERE id = ?')
+      .bind(journalId)
+      .first<{ id: string; name_zh: string; name_en: string | null; language: 'zh' | 'en' }>();
+    if (j) {
+      journalName = j.name_zh;
+      lang = j.language;
+    }
+  } else if (journalName?.trim()) {
+    const j = await findJournalByName(db, journalName.trim());
+    if (j) {
+      journalId = j.id;
+      journalName = j.name_zh;
+      lang = j.language;
+    }
+  }
+
+  const targetIsWep = isWepJournal({ id: journalId, name_zh: journalName });
+
+  const buildFromPaperStats = (
+    lengths: number[],
+    concMean: number | null,
+    basisLevel: 'target_journal' | 'general_corpus',
+    label: string,
+  ): JournalWordLengthBaseline => {
+    const sorted = [...lengths].sort((a, b) => a - b);
+    const p25 = percentileSorted(sorted, 0.25);
+    const p50 = percentileSorted(sorted, 0.5);
+    const p90 = percentileSorted(sorted, 0.9);
+    const minRec = Math.max(lang === 'en' ? 4500 : 3000, Math.round((p25 * 0.9) / 100) * 100);
+    const maxRec = Math.max(minRec + 2000, Math.round((p90 * 1.1) / 100) * 100);
+    const estConcP50 = concMean && concMean >= 250 ? Math.round(concMean) : Math.round(p50 * 0.065);
+    const estConcP90 = Math.round(estConcP50 * 1.28);
+    const concMax = Math.max(lang === 'en' ? 700 : 900, Math.round((estConcP50 * 1.45) / 50) * 50);
+    return {
+      source_label: label,
+      basis_level: basisLevel,
+      sample_papers: sorted.length,
+      body_excludes_footnotes: true,
+      body_words_p25: p25,
+      body_words_p50: p50,
+      body_words_p90: p90,
+      recommended_body_range: [minRec, maxRec],
+      conclusion_words_p50: estConcP50,
+      conclusion_words_p90: estConcP90,
+      recommended_conclusion_max: concMax,
+    };
+  };
+
+  // SQL 估算每篇已精读论文的纯正文学术字/词数（排除 footnote_text、排除卷末跳页英文摘要与罗马数字页）
+  const wordExpr =
+    lang === 'en'
+      ? `SUM(CASE WHEN trim(pp.body_text) = '' THEN 0 ELSE (length(trim(pp.body_text)) - length(replace(trim(pp.body_text), ' ', '')) + 1) END)`
+      : `CAST(ROUND(SUM(length(replace(replace(replace(pp.body_text, ' ', ''), char(10), ''), char(13), ''))) * 0.94) AS INTEGER)`;
+
+  const pageFilter = `
+    pp.quality != 'garbled'
+    AND NOT (lower(coalesce(pp.printed_page, '')) GLOB '[ivxlcdm]*')
+    AND NOT (
+      p.page_end IS NOT NULL
+      AND CAST(p.page_end AS INTEGER) > 0
+      AND CAST(coalesce(pp.printed_page, '0') AS INTEGER) > CAST(p.page_end AS INTEGER) + 2
+    )
+  `;
+
+  if (journalId) {
+    const [{ results: rawPapers }, concRow] = await Promise.all([
+      db
+        .prepare(
+          `SELECT p.id, p.pub_year, ${wordExpr} AS est_words
+           FROM papers p
+           JOIN paper_pages pp ON pp.paper_id = p.id
+           WHERE p.journal_id = ? AND p.status IN ('style_done', 'reviewed') AND ${pageFilter}
+           GROUP BY p.id
+           HAVING est_words >= 1200
+           ORDER BY coalesce(p.pub_year, 0) DESC
+           LIMIT 40`,
+        )
+        .bind(journalId)
+        .all<{ id: string; pub_year: number | null; est_words: number }>(),
+      db
+        .prepare(
+          `SELECT paper_count, char_count FROM journal_style_metrics
+           WHERE journal_id = ? AND section_type = 'conclusion'`,
+        )
+        .bind(journalId)
+        .first<{ paper_count: number; char_count: number }>(),
+    ]);
+
+    // 若该刊近 2023 年后有 ≥2 篇样本（如《现代国际关系》2023 扩版后），优先按现行版式统计，避免旧版短文拉低基线
+    const recent = rawPapers.filter((r) => (r.pub_year ?? 0) >= 2023);
+    const chosen = recent.length >= 2 ? recent : rawPapers;
+    if (chosen.length >= 2) {
+      const concMean =
+        concRow && concRow.paper_count > 0 && concRow.char_count > 0
+          ? concRow.char_count / concRow.paper_count
+          : null;
+      return buildFromPaperStats(
+        chosen.map((r) => r.est_words),
+        concMean,
+        'target_journal',
+        `《${journalName ?? journalId}》库内 ${chosen.length} 篇已精读样本实测纯正文基线（不含页下注）`,
+      );
+    }
+  }
+
+  // 回退：通用核心期刊实测语料基线（非投《世界经济与政治》时排除其超长篇幅样本）
+  const wepClause =
+    lang === 'zh' && !targetIsWep
+      ? "AND p.journal_id != 'jn_zh_001' AND coalesce(j.name_zh, '') != '世界经济与政治'"
+      : '';
+  const [{ results: corpusPapers }, corpusConc] = await Promise.all([
+    db
+      .prepare(
+        `SELECT p.id, ${wordExpr} AS est_words
+         FROM papers p
+         LEFT JOIN journals j ON j.id = p.journal_id
+         JOIN paper_pages pp ON pp.paper_id = p.id
+         WHERE p.language = ? AND p.status IN ('style_done', 'reviewed')
+           AND coalesce(j.tier, 'CSSCI') IN ('CSSCI', 'SSCI', 'CSSCI_EXT')
+           AND coalesce(p.pub_year, 2024) >= 2022
+           ${wepClause}
+           AND ${pageFilter}
+         GROUP BY p.id
+         HAVING est_words >= 3000
+         ORDER BY p.updated_at DESC
+         LIMIT 50`,
+      )
+      .bind(lang)
+      .all<{ id: string; est_words: number }>(),
+    db
+      .prepare(
+        `SELECT SUM(m.paper_count) AS paper_count, SUM(m.char_count) AS char_count
+         FROM journal_style_metrics m
+         LEFT JOIN journals j ON j.id = m.journal_id
+         WHERE m.section_type = 'conclusion'
+           AND coalesce(j.language, 'zh') = ?
+           AND coalesce(j.tier, 'CSSCI') IN ('CSSCI', 'SSCI', 'CSSCI_EXT')
+           ${lang === 'zh' && !targetIsWep ? "AND m.journal_id != 'jn_zh_001'" : ''}`,
+      )
+      .bind(lang)
+      .first<{ paper_count: number | null; char_count: number | null }>(),
+  ]);
+
+  if (corpusPapers.length >= 3) {
+    const concMean =
+      corpusConc && (corpusConc.paper_count ?? 0) > 0 && (corpusConc.char_count ?? 0) > 0
+        ? corpusConc.char_count! / corpusConc.paper_count!
+        : null;
+    return buildFromPaperStats(
+      corpusPapers.map((r) => r.est_words),
+      concMean,
+      'general_corpus',
+      lang === 'en'
+        ? `库内英文 SSCI 核心期刊 ${corpusPapers.length} 篇实测纯正文基线（不含注释与参考文献）`
+        : `库内主流中文 CSSCI 核心期刊 ${corpusPapers.length} 篇实测纯正文基线（不含页下注）`,
+    );
+  }
+
+  // 最小空库兜底常量
+  return lang === 'en'
+    ? {
+        source_label: '英文国际关系 SSCI 期刊通用篇幅基线（不含注释与参考文献）',
+        basis_level: 'general_corpus',
+        sample_papers: 0,
+        body_excludes_footnotes: true,
+        body_words_p25: 8000,
+        body_words_p50: 9500,
+        body_words_p90: 11500,
+        recommended_body_range: [7500, 12000],
+        conclusion_words_p50: 750,
+        conclusion_words_p90: 1000,
+        recommended_conclusion_max: 1200,
+      }
+    : {
+        source_label: '中文国际关系 CSSCI 核心期刊通用纯正文篇幅基线（不含页下注）',
+        basis_level: 'general_corpus',
+        sample_papers: 0,
+        body_excludes_footnotes: true,
+        body_words_p25: 13500,
+        body_words_p50: 16000,
+        body_words_p90: 20000,
+        recommended_body_range: [12000, 22000],
+        conclusion_words_p50: 1000,
+        conclusion_words_p90: 1300,
+        recommended_conclusion_max: 1500,
+      };
+}
+

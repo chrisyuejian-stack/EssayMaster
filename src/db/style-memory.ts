@@ -12,7 +12,9 @@
 import type { Actor } from '../env';
 import { diagnoseWeakVerbFrames } from '../domain/discourse-topology';
 import {
+  checkLocalPassageAgainstManuscript,
   detectMultiRoundImplicitPreferences,
+  type LocalPassageCoherenceCheck,
   type RevisionPairForAttribution,
 } from '../domain/manuscript-coherence';
 import { clip, d1LikePattern, newId, nowIso, parseJson } from '../lib/util';
@@ -1147,6 +1149,10 @@ export async function recordStyleAdjudication(db: D1Database, actor: Actor, inpu
   const now = nowIso();
   const exempt = new Set(rule.exempt_section_types);
   if (input.verdict === 'allowed_here' && input.applies_to_section_type) exempt.add(input.applies_to_section_type);
+  const effectiveLearnedCondition =
+    input.learned_condition?.trim() ||
+    ((input.verdict === 'allowed_here' || input.verdict === 'disallowed_here') && reason.trim() ? clip(reason.trim(), 200) : '') ||
+    null;
   const stmts: D1PreparedStatement[] = [
     existing
       ? db
@@ -1167,7 +1173,7 @@ export async function recordStyleAdjudication(db: D1Database, actor: Actor, inpu
             input.context_after ? clip(input.context_after, 600) : null,
             input.verdict,
             reason,
-            input.learned_condition ?? null,
+            effectiveLearnedCondition,
             input.applies_to_section_type ?? null,
             actor.client,
             actor.model ?? null,
@@ -1195,7 +1201,7 @@ export async function recordStyleAdjudication(db: D1Database, actor: Actor, inpu
             input.context_after ? clip(input.context_after, 600) : null,
             input.verdict,
             reason,
-            input.learned_condition ?? null,
+            effectiveLearnedCondition,
             input.applies_to_section_type ?? null,
             actor.client,
             actor.model ?? null,
@@ -1406,15 +1412,15 @@ export async function getJournalStyleBaseline(db: D1Database, journalId: string 
 }
 
 function baselineSummary(b: NonNullable<Awaited<ReturnType<typeof getJournalStyleBaseline>>>): string {
-  const d = b.densities;
+  const d = b.densities ?? {};
   return [
-    `样本 ${b.samples} 个章节（${b.paper_count} 篇）`,
-    `平均句长约 ${Math.round(b.avg_sentence_len.mean)} 字`,
+    `样本 ${b.samples ?? b.paper_count} 个章节（${b.paper_count} 篇）`,
+    `平均句长约 ${Math.round(b.avg_sentence_len?.mean ?? 0)} 字`,
     `顿号三项以上并列 P90 ≈ ${d.dense_enumeration?.p90 ?? 0} 处/千字`,
     `抽象名词并列 P90 ≈ ${d.abstract_parallel?.p90 ?? 0} 处/千字`,
     `元叙事句 P90 ≈ ${d.meta_narration?.p90 ?? 0} 处/千字`,
-    `含“第一……第二”枚举的章节占 ${Math.round(b.numbered_enumeration_ratio * 100)}%`,
-    `含方法/材料交代的章节占 ${Math.round(b.method_paragraph_ratio * 100)}%`,
+    `含“第一……第二”枚举的章节占 ${Math.round((b.numbered_enumeration_ratio ?? 0) * 100)}%`,
+    `含方法/材料交代的章节占 ${Math.round((b.method_paragraph_ratio ?? 0) * 100)}%`,
   ].join('；');
 }
 
@@ -2977,18 +2983,97 @@ export async function suggestRewrites(
     pushPathItem(entry);
   }
 
+  // 全篇防重复与上下文衔接感知：即便只修改单段或单句，也自动对齐前后相邻段衔接并扫描全篇各章避免引入重复论述
+  let projectSectionsForCoherence: { section_key: string; heading: string; section_type?: string; content_md: string }[] = [];
+  if (input.project_id) {
+    const [outlineRow, draftRows] = await Promise.all([
+      db
+        .prepare(
+          `SELECT content_json FROM project_artifacts
+           WHERE project_id = ? AND kind = 'outline' AND status NOT IN ('rejected', 'superseded')
+           ORDER BY CASE status WHEN 'approved' THEN 0 ELSE 1 END, version DESC LIMIT 1`,
+        )
+        .bind(input.project_id)
+        .first<{ content_json: string }>(),
+      db
+        .prepare(
+          `SELECT section_key, content_md, content_json
+           FROM project_artifacts
+           WHERE project_id = ? AND kind = 'section_draft' AND status NOT IN ('rejected', 'superseded')
+           ORDER BY CASE status WHEN 'approved' THEN 0 ELSE 1 END, version DESC`,
+        )
+        .bind(input.project_id)
+        .all<{ section_key: string | null; content_md: string; content_json: string }>(),
+    ]);
+    const outlineSecs = outlineRow
+      ? ((parseJson<Record<string, unknown>>(outlineRow.content_json, {}).sections as Record<string, unknown>[] | undefined) ?? [])
+      : [];
+    const orderMap = new Map<string, { idx: number; heading: string; section_type: string }>();
+    outlineSecs.forEach((s, idx) => {
+      const k = typeof s.section_key === 'string' ? s.section_key : '';
+      if (k) orderMap.set(k, { idx, heading: String(s.heading ?? k), section_type: String(s.section_type ?? '') });
+    });
+    const seenSec = new Set<string>();
+    const ordered: { section_key: string; heading: string; section_type?: string; content_md: string; order: number }[] = [];
+    for (const r of draftRows.results ?? []) {
+      const k = r.section_key ?? '';
+      if (!k || seenSec.has(k) || !r.content_md.trim()) continue;
+      seenSec.add(k);
+      const meta = orderMap.get(k);
+      const cj = parseJson<Record<string, unknown>>(r.content_json, {});
+      ordered.push({
+        section_key: k,
+        heading: String(cj.heading ?? meta?.heading ?? k),
+        section_type: meta?.section_type || undefined,
+        content_md: r.content_md,
+        order: meta?.idx ?? 999,
+      });
+    }
+    ordered.sort((a, b) => a.order - b.order);
+    projectSectionsForCoherence = ordered.map(({ order: _o, ...rest }) => rest);
+  }
+
+  const sourcePassageCoherence: LocalPassageCoherenceCheck | null =
+    projectSectionsForCoherence.length > 0
+      ? checkLocalPassageAgainstManuscript({
+          passage_text: text,
+          current_section_key: input.section_key ?? projectAnchors?.section_plan?.section_key ?? null,
+          sections: projectSectionsForCoherence,
+          core_concepts: conceptPool,
+        })
+      : null;
+
   let candidateCheck: {
     style_warnings: string[];
     style_hints: string[];
     depth_retention: SubstantiveDepthDiff;
+    redundancy_warnings?: string[];
+    transition_advisory?: string | null;
   } | null = null;
   if (input.candidate_rewrite?.trim()) {
     const candEval = await evaluateDraftStyle(db, { md: input.candidate_rewrite, ctx });
     const depth = diffSubstantiveDepth(text, input.candidate_rewrite, conceptPool);
+    const candCoherence =
+      projectSectionsForCoherence.length > 0
+        ? checkLocalPassageAgainstManuscript({
+            passage_text: input.candidate_rewrite,
+            reference_source_text: text,
+            current_section_key: input.section_key ?? projectAnchors?.section_plan?.section_key ?? null,
+            sections: projectSectionsForCoherence,
+            core_concepts: conceptPool,
+          })
+        : null;
+    const candRedundancyWarnings = (candCoherence?.manuscript_redundancies ?? []).map((r) => r.warning);
     candidateCheck = {
-      style_warnings: candEval.warnings,
+      style_warnings: [...candEval.warnings, ...candRedundancyWarnings],
       style_hints: candEval.hints,
       depth_retention: depth,
+      ...(candCoherence
+        ? {
+            redundancy_warnings: candRedundancyWarnings,
+            transition_advisory: candCoherence.surrounding_context.transition_advisory,
+          }
+        : {}),
     };
   }
 
@@ -3060,6 +3145,15 @@ export async function suggestRewrites(
         : null,
       non_degradation_rules: SILENT_NON_DEGRADATION_RULES,
     },
+    ...(sourcePassageCoherence
+      ? {
+          manuscript_coherence_context: {
+            ...sourcePassageCoherence,
+            guidance:
+              '局部改写单段或单句时，必须同时检查全文连贯性：1) 对照 surrounding_context 的上一段收尾与下一段开篇保持自然逻辑咬合（切忌改后与上下段脱节）；2) 对照 manuscript_redundancies 消除或规避与其他章节、本节其他段落重复的背景铺陈或相同论断。',
+          },
+        }
+      : {}),
     ...(candidateCheck ? { candidate_check: candidateCheck } : {}),
     paragraph_arc: archBlueprint?.paragraph_arc ?? null,
     discourse_topologies: discourseBundle.units,
@@ -3067,7 +3161,7 @@ export async function suggestRewrites(
     your_exemplars: pack.exemplars,
     applicable_rules: pack.rules,
     instruction:
-      '静默执行「哪痛医哪 + 指令与固化规则必执行 + C 刊段落句群主基准 + 先锁核、后换骨」：1) 针对 focused_diagnosis.triggered_rules_to_fix 消除当前实测病灶（若有 verb_frame_upgrades 则将机翻弱动词升级为 C 刊强学术谓语），严格遵守 Jasmine 当场指令与固化底线；2) 整段改写优先对齐 discourse_topologies 中原刊真实自然段的句群衔接链与长短句呼吸节奏（允许凝练短立论句与厚重条件因果复句错落搭配），配合 journal_paths 句法骨架（非投《世界经济与政治》时次要考虑该刊独特抽象风格）；3) 内部对照 academic_anchors 守住全部概念、文号、中介传导链与排他/边界命题；4) 直接输出干净改写正文，严禁贴自检清单。',
+      '静默执行「哪痛医哪 + 指令与固化规则必执行 + 全篇防重复与上下段自然衔接 + C 刊段落句群主基准 + 先锁核、后换骨」：1) 针对 focused_diagnosis.triggered_rules_to_fix 消除当前实测病灶（避免去引号自造复合大词，必要时将机翻弱动词升级为 C 刊强学术谓语），严格遵守 Jasmine 当场指令与固化底线；2) 若存在 manuscript_coherence_context，确保改写句段与 surrounding_context 上下相邻自然段顺滑咬合，且绝不引入或保留与其他章节重复的论述；3) 整段改写优先对齐 discourse_topologies 中原刊真实自然段的句群衔接链与长短句呼吸节奏，内部对照 academic_anchors 守住全部概念、文号、中介传导链与排他/边界命题；4) 直接输出干净改写正文，严禁贴自检清单。',
   };
 }
 

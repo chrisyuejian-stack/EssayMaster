@@ -171,7 +171,7 @@ import { mineDiscourseUnitsFromCorpus } from '../db/discourse-units';
 import { rebuildSemanticVectors } from '../db/semantic-index';
 import { GUIDE_STAGES, GUIDES } from './guides';
 
-export const SERVER_VERSION = '0.9.13';
+export const SERVER_VERSION = '0.9.14';
 
 const INSTRUCTIONS = `EssayMaster：管理员兼研究者 Jasmine 的国际关系（中文 CSSCI / 英文 SSCI）论文资料库、深度解构与协同写作引擎。
 【自然语言指令路由】用户（Jasmine）只用简短日常自然语言下达指令（如“开始精读新上传的论文”“精读《某刊》一次10篇”“归纳《世界经济与政治》风格档案”“帮我按《外交评论》风格写一段文献综述”），无需用户输入工具名或流程细节。你必须自动识别意图，并在进入任一环节前主动调用 get_reading_guide(stage) 拉取内部质量标准严格执行：
@@ -1966,7 +1966,7 @@ export function buildServer(ctx: Ctx): McpServer {
             warnings: res.artifact.warnings,
             content_md: res.artifact.content_md,
           },
-          `已生成成稿快照 v${res.artifact.version}（正文 ${res.summary.word_count} 字，注释 ${res.summary.footnote_count} 条，参考文献 ${res.summary.bibliography_count} 条，Word .docx ${Math.ceil(res.summary.docx_size / 1024)} KB）。Jasmine 可在管理后台「写作项目」页一键下载 .docx 与 .md 文件。`,
+          `已生成成稿快照 v${res.artifact.version}（纯正文 ${res.summary.body_word_count} 字，含注释/参考文献总计 ${res.summary.total_with_footnotes_word_count} 字；注释 ${res.summary.footnote_count} 条/${res.summary.footnote_word_count} 字，参考文献 ${res.summary.bibliography_count} 条，Word .docx ${Math.ceil(res.summary.docx_size / 1024)} KB）。Jasmine 可在管理后台「写作项目」页一键下载 .docx 与 .md 文件。`,
         );
       }),
   );

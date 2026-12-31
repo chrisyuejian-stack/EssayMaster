@@ -20,6 +20,7 @@ import {
   countChars,
   measureSyntacticAndCausalDensity,
   normalizeForStyle,
+  splitParagraphs,
   type DetectorSpec,
 } from './style-detectors';
 
@@ -53,7 +54,8 @@ export interface MacroCoherenceAdvisory {
     | 'argument_closure'
     | 'section_proportion'
     | 'concept_drift'
-    | 'epistemic_overclaim';
+    | 'epistemic_overclaim'
+    | 'redundancy_and_transition';
   code:
     | 'unclosed_competing_target'
     | 'unlanded_mechanism_step'
@@ -64,7 +66,12 @@ export interface MacroCoherenceAdvisory {
     | 'concept_dropoff_after_setup'
     | 'concept_colloquial_drift'
     | 'media_backed_overclaim'
-    | 'unsupported_absolute_overclaim';
+    | 'unsupported_absolute_overclaim'
+    | 'cross_section_duplicate_argument'
+    | 'within_section_duplicate_argument'
+    | 'inter_section_transition_gap'
+    | 'inter_paragraph_transition_gap'
+    | 'mechanical_paragraph_openers';
   section_key: string | null;
   message: string;
   suggestion: string;
@@ -76,6 +83,66 @@ export interface JournalSectionShareBaseline {
   theory_design_pct: number;
   empirical_pct: number;
   conclusion_pct: number;
+}
+
+export interface JournalWordLengthBaseline {
+  source_label: string;
+  basis_level: 'target_journal' | 'general_corpus';
+  sample_papers: number;
+  body_excludes_footnotes: true;
+  body_words_p25: number;
+  body_words_p50: number;
+  body_words_p90: number;
+  recommended_body_range: [number, number];
+  conclusion_words_p50: number;
+  conclusion_words_p90: number;
+  recommended_conclusion_max: number;
+}
+
+export interface ManuscriptRedundancyHit {
+  section_a: string;
+  heading_a: string;
+  paragraph_index_a: number;
+  preview_a: string;
+  section_b: string;
+  heading_b: string;
+  paragraph_index_b: number;
+  preview_b: string;
+  similarity_score: number;
+  shared_concepts: string[];
+  matched_sentence_preview?: string;
+  suggestion: string;
+}
+
+export interface ManuscriptTransitionGap {
+  kind: 'inter_section_jump' | 'inter_paragraph_jump' | 'mechanical_openers';
+  section_key: string;
+  heading: string;
+  location: string;
+  detail: string;
+  suggestion: string;
+}
+
+export interface LocalPassageCoherenceCheck {
+  located_in_section: string | null;
+  located_paragraph_index: number | null;
+  surrounding_context: {
+    preceding_tail: string | null;
+    following_head: string | null;
+    has_bridge_from_prev: boolean;
+    has_bridge_to_next: boolean;
+    transition_advisory: string | null;
+  };
+  manuscript_redundancies: {
+    section_key: string;
+    heading: string;
+    paragraph_index: number;
+    preview: string;
+    matched_sentence: string | null;
+    similarity_score: number;
+    shared_concepts: string[];
+    warning: string;
+  }[];
 }
 
 export interface MacroCoherenceReport {
@@ -113,6 +180,8 @@ export interface MacroCoherenceReport {
     cited_codes: string[];
     reason: 'media_only' | 'uncited_and_unbounded';
   }[];
+  redundancies?: ManuscriptRedundancyHit[];
+  transition_gaps?: ManuscriptTransitionGap[];
   advisories: MacroCoherenceAdvisory[];
 }
 
@@ -666,6 +735,478 @@ export function auditEpistemicOverclaims(
   return { items, advisories };
 }
 
+// ---------------------------------------------------------------------------
+// 4b. 全篇跨节/跨段重复论述与章节/段落自然逻辑衔接体检（覆盖整篇统稿、分节落稿与单段/单句局部改写）
+// ---------------------------------------------------------------------------
+
+const COHERENCE_PIVOT_OPENER_RE =
+  /^(?:然而|但|不过|与此同时|在此基础上|与上述|相较而言|进一步|从|就|在|围绕|针对|伴随|随着|尽管|虽然|固然|受制于|依托|除|这一|上述|由此|因此|可见|正是|对此|面对|鉴于|反观|至于|此后|随后|其间|相应地|换言之|总的来看|总体而言)/;
+
+const COHERENCE_MECH_ENUM_RE =
+  /^(?:第一[，,、]|第二[，,、]|第三[，,、]|第四[，,、]|首先[，,、]|其次[，,、]|再次[，,、]|最后[，,、]|其一[，,、]|其二[，,、]|一是|二是|三是)/;
+
+function coherenceTrigrams(text: string): Set<string> {
+  const clean = text.replace(/\[\[[^\]]*\]\]/g, '').replace(/[^\u4e00-\u9fffA-Za-z0-9]/g, '');
+  const set = new Set<string>();
+  for (let i = 0; i + 3 <= clean.length; i++) {
+    set.add(clean.slice(i, i + 3));
+  }
+  return set;
+}
+
+function coherenceContentBigrams(text: string): Set<string> {
+  const clean = text.replace(/\[\[[^\]]*\]\]/g, '').replace(/[^\u4e00-\u9fff]/g, '');
+  const stop = new Set([
+    '的是', '是在', '这一', '一种', '一个', '以及', '及其', '可以', '能够',
+    '通过', '对于', '关于', '成为', '具有', '进行', '实现', '推动', '提供',
+  ]);
+  const set = new Set<string>();
+  for (let i = 0; i + 2 <= clean.length; i++) {
+    const bg = clean.slice(i, i + 2);
+    if (!stop.has(bg)) set.add(bg);
+  }
+  return set;
+}
+
+function trigramJaccard(a: Set<string>, b: Set<string>): number {
+  if (a.size === 0 || b.size === 0) return 0;
+  let inter = 0;
+  const [small, large] = a.size <= b.size ? [a, b] : [b, a];
+  for (const x of small) if (large.has(x)) inter++;
+  return inter / (a.size + b.size - inter);
+}
+
+function trigramContainment(smallCandidate: Set<string>, target: Set<string>): number {
+  if (smallCandidate.size === 0 || target.size === 0) return 0;
+  let inter = 0;
+  for (const x of smallCandidate) if (target.has(x)) inter++;
+  return inter / smallCandidate.size;
+}
+
+function extractProseParagraphs(md: string): string[] {
+  const lines = md
+    .replace(/\r\n/g, '\n')
+    .split('\n')
+    .filter((raw) => {
+      const t = raw.trim();
+      if (!t) return true;
+      if (/^#{1,6}\s+/.test(t)) return false;
+      if (/^\|/.test(t)) return false;
+      if (/^(?:表|图)\s*\d+[\s　:：]/.test(t)) return false;
+      if (/^资料来源[\s　:：]/.test(t)) return false;
+      return true;
+    })
+    .join('\n');
+  return splitParagraphs(normalizeForStyle(lines)).filter((p) => countChars(p) >= 24);
+}
+
+function countSharedBigrams(a: Set<string>, b: Set<string>, cap = 3): number {
+  let shared = 0;
+  for (const bg of a) {
+    if (b.has(bg)) {
+      shared++;
+      if (shared >= cap) break;
+    }
+  }
+  return shared;
+}
+
+function maxSentenceLevelOverlap(textA: string, textB: string): { score: number; sentence: string | null } {
+  const sentsA = splitAuditSentences(textA).filter((s) => countChars(s) >= 24);
+  const sentsB = splitAuditSentences(textB).filter((s) => countChars(s) >= 24);
+  if (sentsA.length === 0 || sentsB.length === 0) return { score: 0, sentence: null };
+  const trisB = sentsB.map((s) => coherenceTrigrams(s));
+  let best = 0;
+  let bestSent: string | null = null;
+  for (const sa of sentsA) {
+    const triA = coherenceTrigrams(sa);
+    if (triA.size < 10) continue;
+    for (const tb of trisB) {
+      const sim = Math.max(trigramJaccard(triA, tb), Math.min(trigramContainment(triA, tb), trigramContainment(tb, triA)));
+      if (sim > best) {
+        best = sim;
+        bestSent = sa;
+      }
+    }
+  }
+  return { score: Math.round(best * 100) / 100, sentence: bestSent };
+}
+
+export function auditManuscriptRedundancyAndTransitions(
+  sections: CoherenceSectionSlice[],
+  coreConcepts: string[] = [],
+): {
+  redundancies: ManuscriptRedundancyHit[];
+  transition_gaps: ManuscriptTransitionGap[];
+  advisories: MacroCoherenceAdvisory[];
+} {
+  const nonEmpty = sections.filter((s) => s.content_md.trim().length > 0);
+  const validConcepts = [...new Set(coreConcepts.map((c) => c.trim()).filter((c) => c.length >= 3))];
+  const allParas: {
+    section_key: string;
+    heading: string;
+    para_idx: number;
+    text: string;
+    trigrams: Set<string>;
+    concepts: string[];
+  }[] = [];
+  const transitionGaps: ManuscriptTransitionGap[] = [];
+
+  let prevSectionTail: { section_key: string; heading: string; lastPara: string; bigrams: Set<string> } | null = null;
+
+  for (const sec of nonEmpty) {
+    const paras = extractProseParagraphs(sec.content_md);
+    if (paras.length === 0) continue;
+
+    // 1. 跨章节尾首逻辑衔接检查（上一节末段 + 本节标题 -> 本节首段）
+    const firstPara = paras[0]!;
+    if (prevSectionTail && countChars(firstPara) >= 34 && countChars(prevSectionTail.lastPara) >= 34) {
+      const firstBg = coherenceContentBigrams(firstPara);
+      const headingBg = coherenceContentBigrams(`${prevSectionTail.heading} ${sec.heading}`);
+      const sharedWithPrevTail = countSharedBigrams(firstBg, prevSectionTail.bigrams, 2);
+      const sharedWithHeading = countSharedBigrams(firstBg, headingBg, 2);
+      if (sharedWithPrevTail === 0 && sharedWithHeading === 0 && !COHERENCE_PIVOT_OPENER_RE.test(firstPara)) {
+        transitionGaps.push({
+          kind: 'inter_section_jump',
+          section_key: sec.section_key,
+          heading: sec.heading,
+          location: `跨章衔接（${prevSectionTail.section_key} 末段 → ${sec.section_key} 首段）`,
+          detail: `章节「${sec.heading}」开篇与上一节「${prevSectionTail.heading}」收尾缺乏核心概念回指或过渡逻辑钩子（首句：「${firstPara.slice(0, 34)}…」）`,
+          suggestion: '在上一节末句埋设未决约束/传导后果，或在本节首句以条件/范围从句自然承接上节结论再切入本节命题。',
+        });
+      }
+    }
+
+    // 2. 节内相邻自然段逻辑衔接与机械段首检查
+    let consecutiveEnum = 0;
+    for (let pIdx = 0; pIdx < paras.length; pIdx++) {
+      const pText = paras[pIdx]!;
+      if (countChars(pText) >= 38) {
+        allParas.push({
+          section_key: sec.section_key,
+          heading: sec.heading,
+          para_idx: pIdx + 1,
+          text: pText,
+          trigrams: coherenceTrigrams(pText),
+          concepts: validConcepts.filter((c) => pText.includes(c)),
+        });
+      }
+
+      if (COHERENCE_MECH_ENUM_RE.test(pText)) {
+        consecutiveEnum++;
+        if (consecutiveEnum >= 2) {
+          transitionGaps.push({
+            kind: 'mechanical_openers',
+            section_key: sec.section_key,
+            heading: sec.heading,
+            location: `第 ${pIdx}–${pIdx + 1} 段`,
+            detail: `相邻自然段连续以序号或“首先/其次”机械起首（「${pText.slice(0, 26)}…」）`,
+            suggestion: '改用上一段揭示的未决张力回指或阶段性实质机制命题直接起段，保持段落间自然逻辑流。',
+          });
+        }
+      } else {
+        consecutiveEnum = 0;
+      }
+
+      if (pIdx > 0) {
+        const prevP = paras[pIdx - 1]!;
+        if (countChars(prevP) >= 38 && countChars(pText) >= 38) {
+          const shared = countSharedBigrams(coherenceContentBigrams(pText), coherenceContentBigrams(prevP), 2);
+          if (shared === 0 && !COHERENCE_PIVOT_OPENER_RE.test(pText)) {
+            transitionGaps.push({
+              kind: 'inter_paragraph_jump',
+              section_key: sec.section_key,
+              heading: sec.heading,
+              location: `第 ${pIdx} 段 → 第 ${pIdx + 1} 段`,
+              detail: `相邻自然段零核心词回指且无递进/转折衔接逻辑（后段起首：「${pText.slice(0, 30)}…」）`,
+              suggestion: '在前段末句点明因果推论，或在后段首句补入承上启下的实质问题/条件锚点。',
+            });
+          }
+        }
+      }
+    }
+
+    const lastPara = paras[paras.length - 1]!;
+    prevSectionTail = {
+      section_key: sec.section_key,
+      heading: sec.heading,
+      lastPara,
+      bigrams: coherenceContentBigrams(lastPara),
+    };
+  }
+
+  // 3. 全篇跨章节与节内非相邻段落/语句重复论述扫描
+  const MAX_PARAS = 160;
+  const parasToCompare =
+    allParas.length <= MAX_PARAS
+      ? allParas
+      : [...allParas].sort((a, b) => countChars(b.text) - countChars(a.text)).slice(0, MAX_PARAS);
+
+  const redundancies: ManuscriptRedundancyHit[] = [];
+  for (let i = 0; i < parasToCompare.length; i++) {
+    for (let j = i + 1; j < parasToCompare.length; j++) {
+      const A = parasToCompare[i]!;
+      const B = parasToCompare[j]!;
+      if (A.section_key === B.section_key && Math.abs(A.para_idx - B.para_idx) < 1) continue;
+
+      const triSim = trigramJaccard(A.trigrams, B.trigrams);
+      const setBConcepts = new Set(B.concepts);
+      const sharedConcepts = A.concepts.filter((c) => setBConcepts.has(c));
+      const conceptRatio =
+        A.concepts.length && B.concepts.length ? sharedConcepts.length / Math.min(A.concepts.length, B.concepts.length) : 0;
+      const sentOverlap = triSim >= 0.08 ? maxSentenceLevelOverlap(A.text, B.text) : { score: 0, sentence: null };
+      const combined = Math.round(Math.max(triSim * 0.72 + conceptRatio * 0.28, sentOverlap.score * 0.85) * 100) / 100;
+
+      if (
+        triSim >= 0.23 ||
+        (triSim >= 0.15 && sharedConcepts.length >= 3 && combined >= 0.31) ||
+        sentOverlap.score >= 0.48
+      ) {
+        const previewA = A.text.length > 82 ? `${A.text.slice(0, 82)}…` : A.text;
+        const previewB = B.text.length > 82 ? `${B.text.slice(0, 82)}…` : B.text;
+        redundancies.push({
+          section_a: A.section_key,
+          heading_a: A.heading,
+          paragraph_index_a: A.para_idx,
+          preview_a: previewA,
+          section_b: B.section_key,
+          heading_b: B.heading,
+          paragraph_index_b: B.para_idx,
+          preview_b: previewB,
+          similarity_score: combined,
+          shared_concepts: sharedConcepts.slice(0, 6),
+          ...(sentOverlap.sentence ? { matched_sentence_preview: sentOverlap.sentence.slice(0, 72) } : {}),
+          suggestion:
+            A.section_key === B.section_key
+              ? '同节前后段出现重复论述：建议合并重复背景或机制重述，前段立论、后段直接推进新证据与深层推论。'
+              : '跨章节重复论述：各章须严守职责分工——前章已交代的历史背景、政策界定或案例事实，后章仅以半句回指并直接展开本章新增机制与限度分析。',
+        });
+      }
+    }
+  }
+  redundancies.sort((a, b) => b.similarity_score - a.similarity_score);
+  const topRedundancies = redundancies.slice(0, 10);
+  const topTransitions = transitionGaps.slice(0, 10);
+
+  const advisories: MacroCoherenceAdvisory[] = [];
+  for (const r of topRedundancies.slice(0, 6)) {
+    const isCross = r.section_a !== r.section_b;
+    advisories.push({
+      severity: 'warning',
+      kind: 'redundancy_and_transition',
+      code: isCross ? 'cross_section_duplicate_argument' : 'within_section_duplicate_argument',
+      section_key: r.section_b,
+      message: isCross
+        ? `跨章节重复论述（相似度 ${r.similarity_score}）：「${r.heading_a}」第 ${r.paragraph_index_a} 段与「${r.heading_b}」第 ${r.paragraph_index_b} 段重复铺陈相近论断（${r.matched_sentence_preview ? `重合句：「${r.matched_sentence_preview}…」` : `「${r.preview_b}」`}）。`
+        : `节内重复论述（相似度 ${r.similarity_score}）：「${r.heading_a}」第 ${r.paragraph_index_a} 段与第 ${r.paragraph_index_b} 段存在重复表达（「${r.preview_b}」）。`,
+      suggestion: r.suggestion,
+    });
+  }
+
+  for (const g of topTransitions.slice(0, 6)) {
+    advisories.push({
+      severity: g.kind === 'mechanical_openers' ? 'warning' : 'info',
+      kind: 'redundancy_and_transition',
+      code:
+        g.kind === 'inter_section_jump'
+          ? 'inter_section_transition_gap'
+          : g.kind === 'mechanical_openers'
+            ? 'mechanical_paragraph_openers'
+            : 'inter_paragraph_transition_gap',
+      section_key: g.section_key,
+      message: `${g.location}：${g.detail}`,
+      suggestion: g.suggestion,
+    });
+  }
+
+  return {
+    redundancies: topRedundancies,
+    transition_gaps: topTransitions,
+    advisories,
+  };
+}
+
+/**
+ * 局部段落或语句改写（suggest_rewrites）专用：
+ * 1) 在当前章节定位被修改段落的原位置（将其自身排除出查重池），提取上一段收尾与下一段开头供自然逻辑衔接校验；
+ * 2) 将待改写片段（或 candidate_rewrite）与全篇所有其他章节、以及本节其余非自身段落做段级 + 单句级双重查重，防止局部改写时无意间重复其他章节已展开的论述。
+ */
+export function checkLocalPassageAgainstManuscript(input: {
+  passage_text: string;
+  /** 若当前校验的是 candidate_rewrite，传入改写前的原始片段用于精准定位并排除原自身段落 */
+  reference_source_text?: string | null;
+  current_section_key?: string | null;
+  sections: { section_key: string; heading: string; content_md: string }[];
+  core_concepts?: string[];
+}): LocalPassageCoherenceCheck {
+  const anchorForLocate = normalizeForStyle((input.reference_source_text?.trim() || input.passage_text).trim());
+  const evalText = normalizeForStyle(input.passage_text.trim());
+  const anchorTri = coherenceTrigrams(anchorForLocate);
+  const evalTri = coherenceTrigrams(evalText);
+  const evalSents = splitAuditSentences(evalText).filter((s) => countChars(s) >= 20);
+  const evalSentTris = evalSents.map((s) => ({ sent: s, tri: coherenceTrigrams(s) })).filter((x) => x.tri.size >= 8);
+  const validConcepts = [...new Set((input.core_concepts ?? []).map((c) => c.trim()).filter((c) => c.length >= 3))];
+  const evalConcepts = validConcepts.filter((c) => evalText.includes(c));
+
+  const parsedSections = input.sections
+    .filter((s) => s.content_md.trim().length > 0)
+    .map((s) => ({
+      section_key: s.section_key,
+      heading: s.heading,
+      paras: extractProseParagraphs(s.content_md),
+    }));
+
+  // 1. 定位被改写语句所在的原章节与原自然段索引
+  let locatedSecIdx = -1;
+  let locatedParaIdx = -1;
+  let bestLocateSim = 0;
+
+  for (let sIdx = 0; sIdx < parsedSections.length; sIdx++) {
+    const sec = parsedSections[sIdx]!;
+    if (input.current_section_key && sec.section_key !== input.current_section_key) continue;
+    for (let pIdx = 0; pIdx < sec.paras.length; pIdx++) {
+      const p = sec.paras[pIdx]!;
+      if (anchorForLocate.length >= 16 && (p.includes(anchorForLocate) || anchorForLocate.includes(p))) {
+        locatedSecIdx = sIdx;
+        locatedParaIdx = pIdx;
+        bestLocateSim = 1;
+        break;
+      }
+      const pTri = coherenceTrigrams(p);
+      const sim = Math.max(trigramJaccard(anchorTri, pTri), trigramContainment(anchorTri, pTri));
+      if (sim > bestLocateSim && sim >= 0.34) {
+        bestLocateSim = sim;
+        locatedSecIdx = sIdx;
+        locatedParaIdx = pIdx;
+      }
+    }
+    if (bestLocateSim === 1) break;
+  }
+
+  // 若指定了 current_section_key 未命中精确段，退回全篇搜索定位
+  if (locatedSecIdx < 0 && input.current_section_key) {
+    for (let sIdx = 0; sIdx < parsedSections.length; sIdx++) {
+      const sec = parsedSections[sIdx]!;
+      for (let pIdx = 0; pIdx < sec.paras.length; pIdx++) {
+        const p = sec.paras[pIdx]!;
+        const pTri = coherenceTrigrams(p);
+        const sim = Math.max(trigramJaccard(anchorTri, pTri), trigramContainment(anchorTri, pTri));
+        if (sim > bestLocateSim && sim >= 0.42) {
+          bestLocateSim = sim;
+          locatedSecIdx = sIdx;
+          locatedParaIdx = pIdx;
+        }
+      }
+    }
+  }
+
+  // 2. 提取前后相邻段落（或跨章首尾）并评估逻辑衔接
+  let precedingTail: string | null = null;
+  let followingHead: string | null = null;
+  if (locatedSecIdx >= 0 && locatedParaIdx >= 0) {
+    const curSec = parsedSections[locatedSecIdx]!;
+    if (locatedParaIdx > 0) {
+      const prevP = curSec.paras[locatedParaIdx - 1]!;
+      precedingTail = prevP.length <= 140 ? prevP : `…${prevP.slice(-140)}`;
+    } else if (locatedSecIdx > 0) {
+      const prevSec = parsedSections[locatedSecIdx - 1]!;
+      const prevLast = prevSec.paras[prevSec.paras.length - 1];
+      if (prevLast) {
+        precedingTail = `【上章「${prevSec.heading}」收尾】${prevLast.length <= 130 ? prevLast : `…${prevLast.slice(-130)}`}`;
+      }
+    }
+    if (locatedParaIdx + 1 < curSec.paras.length) {
+      const nextP = curSec.paras[locatedParaIdx + 1]!;
+      followingHead = nextP.length <= 140 ? nextP : `${nextP.slice(0, 140)}…`;
+    } else if (locatedSecIdx + 1 < parsedSections.length) {
+      const nextSec = parsedSections[locatedSecIdx + 1]!;
+      const nextFirst = nextSec.paras[0];
+      followingHead = `【下章「${nextSec.heading}」开篇】${nextFirst ? (nextFirst.length <= 120 ? nextFirst : `${nextFirst.slice(0, 120)}…`) : ''}`;
+    }
+  }
+
+  const evalBg = coherenceContentBigrams(evalText);
+  const hasBridgeFromPrev =
+    !precedingTail ||
+    countSharedBigrams(evalBg, coherenceContentBigrams(precedingTail), 1) > 0 ||
+    COHERENCE_PIVOT_OPENER_RE.test(evalText);
+  const hasBridgeToNext =
+    !followingHead ||
+    countSharedBigrams(evalBg, coherenceContentBigrams(followingHead), 1) > 0 ||
+    COHERENCE_PIVOT_OPENER_RE.test(followingHead.replace(/^【[^】]+】/, ''));
+
+  let transitionAdvisory: string | null = null;
+  if (!hasBridgeFromPrev && precedingTail) {
+    transitionAdvisory = '当前改写起首与上一段收尾缺少核心概念回指或因果过渡钩子，请用条件/范围从句或指代锚点自然承接上文。';
+  } else if (!hasBridgeToNext && followingHead) {
+    transitionAdvisory = '当前改写收尾与下一段开篇衔接偏生硬，建议在段末点出引向下一段命题的约束或传导后果。';
+  }
+
+  // 3. 跨全文（所有其他章节 + 本节其余段落）扫描段级与句级重复论述
+  const hits: LocalPassageCoherenceCheck['manuscript_redundancies'] = [];
+  for (let sIdx = 0; sIdx < parsedSections.length; sIdx++) {
+    const sec = parsedSections[sIdx]!;
+    for (let pIdx = 0; pIdx < sec.paras.length; pIdx++) {
+      if (sIdx === locatedSecIdx && pIdx === locatedParaIdx) continue;
+      const p = sec.paras[pIdx]!;
+      const pTri = coherenceTrigrams(p);
+      const paraJaccard = trigramJaccard(evalTri, pTri);
+      const paraContain = evalTri.size >= 12 ? trigramContainment(evalTri, pTri) : 0;
+
+      // 单句级查重：即便只改写一两句话，只要与其他章节某句高度重复即刻捕获
+      let bestSentSim = 0;
+      let matchedSent: string | null = null;
+      if (evalSentTris.length > 0 && (paraJaccard >= 0.06 || paraContain >= 0.18)) {
+        const targetSents = splitAuditSentences(p).filter((s) => countChars(s) >= 20);
+        const targetSentTris = targetSents.map((s) => coherenceTrigrams(s));
+        for (const es of evalSentTris) {
+          for (const tt of targetSentTris) {
+            const sSim = Math.max(trigramJaccard(es.tri, tt), trigramContainment(es.tri, tt));
+            if (sSim > bestSentSim) {
+              bestSentSim = sSim;
+              matchedSent = es.sent;
+            }
+          }
+        }
+      }
+
+      const sharedConcepts = evalConcepts.filter((c) => p.includes(c));
+      const score = Math.round(Math.max(paraJaccard, paraContain * 0.85, bestSentSim * 0.88) * 100) / 100;
+
+      if (paraJaccard >= 0.22 || paraContain >= 0.42 || bestSentSim >= 0.45 || (paraJaccard >= 0.15 && sharedConcepts.length >= 3)) {
+        const isOtherSec = locatedSecIdx < 0 || sIdx !== locatedSecIdx;
+        hits.push({
+          section_key: sec.section_key,
+          heading: sec.heading,
+          paragraph_index: pIdx + 1,
+          preview: p.length > 88 ? `${p.slice(0, 88)}…` : p,
+          matched_sentence: matchedSent ? (matchedSent.length > 72 ? `${matchedSent.slice(0, 72)}…` : matchedSent) : null,
+          similarity_score: score,
+          shared_concepts: sharedConcepts.slice(0, 5),
+          warning: isOtherSec
+            ? `与章节「${sec.heading}」第 ${pIdx + 1} 段存在重复论述（相似度 ${score}）：请删去在其他章节已展开的相同背景/事实重述，仅保留本处新增的因果环节。`
+            : `与本节第 ${pIdx + 1} 段存在重复论述（相似度 ${score}）：请合并或删去同节内重复判断，保持单向递进。`,
+        });
+      }
+    }
+  }
+
+  hits.sort((a, b) => b.similarity_score - a.similarity_score);
+
+  return {
+    located_in_section: locatedSecIdx >= 0 ? parsedSections[locatedSecIdx]!.section_key : (input.current_section_key ?? null),
+    located_paragraph_index: locatedParaIdx >= 0 ? locatedParaIdx + 1 : null,
+    surrounding_context: {
+      preceding_tail: precedingTail,
+      following_head: followingHead,
+      has_bridge_from_prev: hasBridgeFromPrev,
+      has_bridge_to_next: hasBridgeToNext,
+      transition_advisory: transitionAdvisory,
+    },
+    manuscript_redundancies: hits.slice(0, 5),
+  };
+}
+
 export function runMacroManuscriptCoherenceAudit(input: {
   sections: CoherenceSectionSlice[];
   core_concepts?: string[];
@@ -677,17 +1218,21 @@ export function runMacroManuscriptCoherenceAudit(input: {
   const proportions = auditSectionProportions(input.sections, input.section_share_baseline);
   const drift = auditConceptDrift(input.sections, input.core_concepts ?? []);
   const overclaims = auditEpistemicOverclaims(input.sections, input.evidence_by_code);
+  const redAndTrans = auditManuscriptRedundancyAndTransitions(input.sections, input.core_concepts ?? []);
 
   return {
     argument_closure: closure.summary,
     section_proportions: proportions.summary,
     concept_drift: drift.summary,
     epistemic_overclaims: overclaims.items,
+    redundancies: redAndTrans.redundancies,
+    transition_gaps: redAndTrans.transition_gaps,
     advisories: [
       ...closure.advisories,
       ...proportions.advisories,
       ...drift.advisories,
       ...overclaims.advisories,
+      ...redAndTrans.advisories,
     ],
   };
 }

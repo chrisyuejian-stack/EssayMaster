@@ -33,7 +33,8 @@ import {
   onSectionDraftReviewed,
   type FrameworkLandingCheck,
 } from './style-memory';
-import type { SubstantiveDepthDiff } from '../domain/style-detectors';
+import { auditManuscriptRedundancyAndTransitions } from '../domain/manuscript-coherence';
+import { guessSectionType, type SubstantiveDepthDiff } from '../domain/style-detectors';
 import { DomainValidationError } from './theory';
 
 // ---------------------------------------------------------------------------
@@ -810,6 +811,66 @@ async function assertLandscapeExternalScan(db: D1Database, projectId: string, in
   }
 }
 
+async function runCrossSectionDraftCoherenceCheck(
+  db: D1Database,
+  projectId: string,
+  sectionKey: string | null,
+  currentHeading: string,
+  currentMd: string,
+) {
+  if (!sectionKey || !currentMd.trim()) return null;
+  const outlineSecs = (await readOutlineSectionsLite(db, projectId)) ?? [];
+  const orderMap = new Map(outlineSecs.map((s, idx) => [s.section_key, { idx, heading: s.heading, section_type: s.section_type }]));
+
+  const { results: rows } = await db
+    .prepare(
+      `SELECT section_key, content_md, content_json
+       FROM project_artifacts
+       WHERE project_id = ? AND kind = 'section_draft' AND coalesce(section_key, '') != ? AND status NOT IN ('rejected', 'superseded')
+       ORDER BY CASE status WHEN 'approved' THEN 0 ELSE 1 END, version DESC`,
+    )
+    .bind(projectId, sectionKey)
+    .all<{ section_key: string | null; content_md: string; content_json: string }>();
+
+  const seen = new Set<string>();
+  const ordered: { section_key: string; heading: string; section_type: string; content_md: string; order: number }[] = [];
+  for (const r of rows ?? []) {
+    const k = r.section_key ?? '';
+    if (!k || seen.has(k) || !r.content_md.trim()) continue;
+    seen.add(k);
+    const meta = orderMap.get(k);
+    const cj = parseJson<Record<string, unknown>>(r.content_json, {});
+    const h = String(cj.heading ?? meta?.heading ?? k);
+    ordered.push({
+      section_key: k,
+      heading: h,
+      section_type: meta?.section_type ?? guessSectionType(h) ?? 'case_tracing',
+      content_md: r.content_md,
+      order: meta?.idx ?? 999,
+    });
+  }
+  if (ordered.length === 0) return null;
+
+  const curMeta = orderMap.get(sectionKey);
+  const curHeading = currentHeading || curMeta?.heading || sectionKey;
+  ordered.push({
+    section_key: sectionKey,
+    heading: curHeading,
+    section_type: curMeta?.section_type ?? guessSectionType(curHeading) ?? 'case_tracing',
+    content_md: currentMd,
+    order: curMeta?.idx ?? 998,
+  });
+  ordered.sort((a, b) => a.order - b.order);
+
+  const audit = auditManuscriptRedundancyAndTransitions(ordered.map(({ order: _o, ...rest }) => rest));
+  const sectionRedundancies = audit.redundancies.filter((r) => r.section_a === sectionKey || r.section_b === sectionKey);
+  const sectionTransitions = audit.transition_gaps.filter((g) => g.section_key === sectionKey);
+  return {
+    redundancies: sectionRedundancies,
+    transition_gaps: sectionTransitions,
+  };
+}
+
 export async function saveProjectArtifact(db: D1Database, input: SaveArtifactInput, actor: Actor) {
   const project = await getWritingProject(db, input.project_id);
   if (!project) throw new DomainValidationError('not_found', `写作项目 ${input.project_id} 不存在。`);
@@ -822,6 +883,31 @@ export async function saveProjectArtifact(db: D1Database, input: SaveArtifactInp
   const { content, warnings } = await validateArtifactContent(db, project, input.kind, sectionKey, input.content_json, input.content_md);
   warnings.push(...(input.extra_warnings ?? []));
   const now = nowIso();
+
+  // 分节稿全篇跨节防重复与衔接检查（任何分节新建或局部修改保存时均实时扫描其他已写章节）
+  if (input.kind === 'section_draft' && sectionKey) {
+    const crossCheck = await runCrossSectionDraftCoherenceCheck(
+      db,
+      project.id,
+      sectionKey,
+      typeof content.heading === 'string' ? content.heading : sectionKey,
+      input.content_md,
+    );
+    if (crossCheck) {
+      if (content.style_check && typeof content.style_check === 'object') {
+        (content.style_check as Record<string, unknown>).cross_section_coherence = crossCheck;
+      }
+      for (const hit of crossCheck.redundancies.slice(0, 3)) {
+        if (hit.section_a !== hit.section_b && hit.similarity_score >= 0.34) {
+          const otherHeading = hit.section_a === sectionKey ? hit.heading_b : hit.heading_a;
+          const otherPara = hit.section_a === sectionKey ? hit.paragraph_index_b : hit.paragraph_index_a;
+          warnings.push(
+            `跨章节重复论述提示：本节与章节「${otherHeading}」第 ${otherPara} 段存在较高重合（相似度 ${hit.similarity_score}），请删去跨章重复铺垫并保持章节逻辑递进。`,
+          );
+        }
+      }
+    }
+  }
 
   // 原地更新草稿
   if (input.artifact_id) {
@@ -1570,13 +1656,29 @@ export async function getProjectState(db: D1Database, projectId: string) {
   const manuscriptExports = msRows.map((m) => {
     const cj = parseJson<Record<string, unknown>>(m.content_json, {});
     const cm = (cj.citation_mode ?? {}) as Record<string, unknown>;
+    const bodyWords =
+      typeof cj.body_word_count === 'number'
+        ? cj.body_word_count
+        : typeof cj.word_count === 'number'
+          ? cj.word_count
+          : null;
+    const fnWords = typeof cj.footnote_word_count === 'number' ? cj.footnote_word_count : null;
+    const totalWithFn =
+      typeof cj.total_with_footnotes_word_count === 'number'
+        ? cj.total_with_footnotes_word_count
+        : bodyWords !== null && fnWords !== null
+          ? bodyWords + fnWords
+          : null;
     return {
       id: m.id,
       version: m.version,
       status: m.status,
       created_at: m.created_at,
       reviewed_at: m.reviewed_at,
-      word_count: typeof cj.word_count === 'number' ? cj.word_count : null,
+      word_count: bodyWords,
+      body_word_count: bodyWords,
+      footnote_word_count: fnWords,
+      total_with_footnotes_word_count: totalWithFn,
       footnote_count: typeof cj.footnote_count === 'number' ? cj.footnote_count : 0,
       bibliography_count: typeof cj.bibliography_count === 'number' ? cj.bibliography_count : 0,
       citation_mode: typeof cm.mode === 'string' ? cm.mode : null,

@@ -20,6 +20,7 @@ import {
   runMacroManuscriptCoherenceAudit,
   type CoherenceEvidenceBinding,
   type JournalSectionShareBaseline,
+  type JournalWordLengthBaseline,
   type MacroArgumentSpec,
   type MacroCoherenceReport,
 } from './manuscript-coherence';
@@ -286,6 +287,7 @@ export interface RunManuscriptLintInput {
   outline_approved: boolean;
   total_word_budget: number | null;
   preference_word_target: number | null;
+  preference_conclusion_max_words?: number | null;
   sections: LintSectionInput[];
   orphan_section_keys: string[];
   evidence: LintEvidenceLite[];
@@ -294,9 +296,10 @@ export interface RunManuscriptLintInput {
   /** P5：按章节预先由行文记忆仲裁层算好的文风体检（提供时取代旧版内置套话检测，避免重复计数） */
   style_evaluations?: Record<string, LintStyleEvaluation>;
   core_concepts: string[];
-  /** P5.7 统稿阶段专属：跨节论证靶点规格与分刊篇幅配比基线 */
+  /** P5.7 统稿阶段专属：跨节论证靶点规格、分刊篇幅配比与各刊实证纯正文字数基线 */
   macro_argument_spec?: MacroArgumentSpec;
   section_share_baseline?: JournalSectionShareBaseline | null;
+  journal_word_baseline?: JournalWordLengthBaseline | null;
   journal: {
     name: string | null;
     language: 'zh' | 'en';
@@ -780,20 +783,37 @@ export function runDeterministicManuscriptLint(input: RunManuscriptLintInput): M
     });
   }
 
-  // 6. 期刊合规与封面前置元数据检查（篇幅、摘要、关键词、英文题要）
+  // 6. 期刊合规与封面前置元数据检查（各刊自适应纯正文篇幅、结语上限、摘要、关键词、英文题要）
   const fm = input.front_matter;
   const targetWordBudget = input.preference_word_target ?? input.total_word_budget ?? null;
+  const jwb = input.journal_word_baseline ?? null;
   if (targetWordBudget && totalBodyWords > 0) {
     const totalDev = (totalBodyWords - targetWordBudget) / targetWordBudget;
     if (Math.abs(totalDev) > 0.15) {
       const pct = Math.round(totalDev * 100);
+      const budgetSource = input.preference_word_target ? '本项目显式设定目标篇幅' : '当前期刊化结构纯正文总预算';
       issues.push({
         severity: 'warning',
         category: 'journal_compliance',
         code: 'total_word_budget_deviation',
         section_key: null,
-        message: `全稿正文实测约 ${totalBodyWords} 字，偏离目标总篇幅（${targetWordBudget} 字）${pct > 0 ? `+${pct}` : pct}%（超过 ±15%）。`,
-        suggestion: '对照各节字数分布调整详略，契合目标期刊版面容量。',
+        message: `全稿纯正文字数（不含页下注与参考文献）实测约 ${totalBodyWords} 字，偏离${budgetSource}（${targetWordBudget} 字）${pct > 0 ? `+${pct}` : pct}%（超过 ±15%）。`,
+        suggestion: jwb
+          ? `对照各节字数分布调整详略（${jwb.source_label}纯正文参考区间为 ${jwb.recommended_body_range[0]}–${jwb.recommended_body_range[1]} 字）。`
+          : '对照各节字数分布调整详略，契合目标期刊版面容量。',
+      });
+    }
+  } else if (!targetWordBudget && totalBodyWords > 0 && jwb) {
+    const [minBody, maxBody] = jwb.recommended_body_range;
+    const isTargetJournal = jwb.basis_level === 'target_journal';
+    if (totalBodyWords < minBody || totalBodyWords > maxBody) {
+      issues.push({
+        severity: isTargetJournal ? 'warning' : 'info',
+        category: 'journal_compliance',
+        code: isTargetJournal ? 'journal_word_range_deviation' : 'atypical_cssci_length',
+        section_key: null,
+        message: `全稿纯正文字数（不含页下注与参考文献）实测约 ${totalBodyWords} 字，超出${jwb.source_label}纯正文常见区间（${minBody}–${maxBody} 字，中位数 ${jwb.body_words_p50} 字）。`,
+        suggestion: '依据目标期刊实际版面容量调整纯正文篇幅；若本项目有特殊篇幅约定，可在项目偏好设置 word_target。',
       });
     }
   } else if (!targetWordBudget && totalBodyWords > 0) {
@@ -801,9 +821,41 @@ export function runDeterministicManuscriptLint(input: RunManuscriptLintInput): M
       issues.push({
         severity: 'info',
         category: 'journal_compliance',
-        code: ' atypical_cssci_length',
+        code: 'atypical_cssci_length',
         section_key: null,
-        message: `当前中文正文约 ${totalBodyWords} 字（国内国关主流 CSSCI 期刊常见篇幅为 12,000–22,000 字）。`,
+        message: `当前中文纯正文（不含页下注与参考文献）约 ${totalBodyWords} 字（国内国关主流 CSSCI 期刊常见纯正文篇幅为 11,000–22,000 字）。`,
+      });
+    }
+  }
+
+  // 结语篇幅上限检查（项目显式设定 > 目标期刊库内结语实证上限 > 通用结语上限）
+  const conclusionCap =
+    input.preference_conclusion_max_words ??
+    jwb?.recommended_conclusion_max ??
+    (input.journal.language === 'en' ? 1200 : 1500);
+  const conclusionCapSource = input.preference_conclusion_max_words
+    ? '本项目显式设定'
+    : jwb
+      ? jwb.source_label
+      : input.journal.language === 'en'
+        ? '英文 SSCI 通用结语上限'
+        : '中文核心期刊通用结语上限';
+  const activeNonMissing = input.sections.filter((s) => s.status !== 'missing');
+  const lastActiveSec = activeNonMissing[activeNonMissing.length - 1] ?? null;
+  for (const sec of activeNonMissing) {
+    const isConclusion =
+      sec.section_type === 'conclusion' ||
+      (sec === lastActiveSec && /(?:结语|结论|余论|conclusion)/i.test(sec.heading));
+    if (!isConclusion) continue;
+    const secWords = sectionBreakdown.find((b) => b.section_key === sec.section_key)?.word_count ?? countAcademicWords(sec.content_md);
+    if (secWords > conclusionCap) {
+      issues.push({
+        severity: 'warning',
+        category: 'journal_compliance',
+        code: 'conclusion_length_exceeded',
+        section_key: sec.section_key,
+        message: `结语章节「${sec.heading}」纯正文实测 ${secWords} 字，超出结语精炼上限 ${conclusionCap} 字（基准：${conclusionCapSource}）。`,
+        suggestion: '结语应凝练回扣核心因果命题、点明理论边界与现实战略意涵，删去与前文经验章节重复的事实铺陈。',
       });
     }
   }
